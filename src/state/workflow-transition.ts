@@ -1,11 +1,13 @@
 import { existsSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { getAuthoritativeActiveStatePaths } from '../mcp/state-paths.js';
+import { readNeutralizedRoutingOverlay } from '../ralplan/documented-leader-preflight.js';
 
 export const TRACKED_WORKFLOW_MODES = [
   'autopilot',
   'autoresearch',
   'team',
+  'ultragoal',
   'ralph',
   'ultrawork',
   'ultraqa',
@@ -15,34 +17,22 @@ export const TRACKED_WORKFLOW_MODES = [
 
 export type TrackedWorkflowMode = (typeof TRACKED_WORKFLOW_MODES)[number];
 export type WorkflowTransitionAction = 'activate' | 'start' | 'write';
-export type WorkflowTransitionKind = 'allow' | 'overlap' | 'auto-complete' | 'deny';
-
-const ALLOWED_OVERLAP_PAIRS = new Set([
-  'ralph|team',
-]);
+export type WorkflowTransitionKind = 'allow' | 'overlap' | 'auto-complete';
 
 const AUTO_COMPLETE_TRANSITIONS = new Set([
-  'deep-interview->ralplan',
+  'deep-interview->autopilot',
   'deep-interview->autoresearch',
+  'deep-interview->ralph',
+  'deep-interview->team',
+  'deep-interview->ultragoal',
+  'deep-interview->ultrawork',
+  'deep-interview->ralplan',
   'ralplan->team',
+  'ralplan->ultragoal',
   'ralplan->ralph',
   'ralplan->autopilot',
   'ralplan->autoresearch',
-  'autopilot->ralplan',
-]);
-
-const PLANNING_LIKE_MODES = new Set<TrackedWorkflowMode>([
-  'deep-interview',
-  'ralplan',
-]);
-
-const EXECUTION_LIKE_MODES = new Set<TrackedWorkflowMode>([
-  'autopilot',
-  'autoresearch',
-  'team',
-  'ralph',
-  'ultrawork',
-  'ultraqa',
+  'ultragoal->ultraqa',
 ]);
 
 function safeString(value: unknown): string {
@@ -59,15 +49,6 @@ function normalizeTrackedModes(modes: Iterable<string>): TrackedWorkflowMode[] {
   return [...deduped];
 }
 
-function buildPairKey(a: string, b: string): string {
-  return [a, b].sort((left, right) => left.localeCompare(right)).join('|');
-}
-
-function isAllowedOverlap(a: TrackedWorkflowMode, b: TrackedWorkflowMode): boolean {
-  if (a === 'ultrawork' || b === 'ultrawork') return true;
-  return ALLOWED_OVERLAP_PAIRS.has(buildPairKey(a, b));
-}
-
 function buildAutoCompleteKey(a: TrackedWorkflowMode, b: TrackedWorkflowMode): string {
   return `${a}->${b}`;
 }
@@ -76,26 +57,11 @@ function isAutoCompleteTransition(a: TrackedWorkflowMode, b: TrackedWorkflowMode
   return AUTO_COMPLETE_TRANSITIONS.has(buildAutoCompleteKey(a, b));
 }
 
-function isRollbackTransition(
-  currentModes: readonly TrackedWorkflowMode[],
-  requestedMode: TrackedWorkflowMode,
-): boolean {
-  return PLANNING_LIKE_MODES.has(requestedMode)
-    && currentModes.some((mode) => EXECUTION_LIKE_MODES.has(mode));
-}
-
 export function buildWorkflowTransitionMessage(
   sourceMode: TrackedWorkflowMode,
   requestedMode: TrackedWorkflowMode,
 ): string {
   return `mode transiting: ${sourceMode} -> ${requestedMode}`;
-}
-
-function formatActiveModes(modes: readonly string[]): string {
-  if (modes.length === 0) return 'no tracked workflows';
-  if (modes.length === 1) return `${modes[0]} is already active`;
-  if (modes.length === 2) return `${modes[0]} and ${modes[1]} are already active`;
-  return `${modes.slice(0, -1).join(', ')}, and ${modes[modes.length - 1]} are already active`;
 }
 
 export interface WorkflowTransitionDecision {
@@ -106,7 +72,6 @@ export interface WorkflowTransitionDecision {
   resultingModes: TrackedWorkflowMode[];
   autoCompleteModes: TrackedWorkflowMode[];
   transitionMessage?: string;
-  denialReason?: 'rollback';
 }
 
 export function isTrackedWorkflowMode(mode: string): mode is TrackedWorkflowMode {
@@ -141,10 +106,12 @@ export function evaluateWorkflowTransition(
     };
   }
 
-  const autoCompleteModes = currentModes.filter((mode) => isAutoCompleteTransition(mode, requestedMode));
+  const autoCompleteModes = currentModes.filter((mode) => (
+    isAutoCompleteTransition(mode, requestedMode)
+  ));
   const survivableModes = currentModes.filter((mode) => !autoCompleteModes.includes(mode));
 
-  if (autoCompleteModes.length > 0 && survivableModes.every((mode) => isAllowedOverlap(mode, requestedMode))) {
+  if (autoCompleteModes.length > 0) {
     return {
       allowed: true,
       kind: 'auto-complete',
@@ -156,60 +123,14 @@ export function evaluateWorkflowTransition(
     };
   }
 
-  if (currentModes.every((mode) => isAllowedOverlap(mode, requestedMode))) {
-    return {
-      allowed: true,
-      kind: 'overlap',
-      currentModes,
-      requestedMode,
-      resultingModes: normalizeTrackedModes([...currentModes, requestedMode]),
-      autoCompleteModes: [],
-    };
-  }
-
   return {
-    allowed: false,
-    kind: 'deny',
+    allowed: true,
+    kind: 'overlap',
     currentModes,
     requestedMode,
-    resultingModes: currentModes,
+    resultingModes: normalizeTrackedModes([...currentModes, requestedMode]),
     autoCompleteModes: [],
-    ...(isRollbackTransition(currentModes, requestedMode) ? { denialReason: 'rollback' as const } : {}),
   };
-}
-
-export function buildWorkflowTransitionError(
-  currentActiveModes: Iterable<string>,
-  requestedMode: TrackedWorkflowMode,
-  action: WorkflowTransitionAction = 'activate',
-): string {
-  const decision = evaluateWorkflowTransition(currentActiveModes, requestedMode);
-  const activeModesMessage = formatActiveModes(decision.currentModes);
-  const overlap = [...decision.currentModes, requestedMode].join(' + ');
-  if (decision.denialReason === 'rollback') {
-    return [
-      `Cannot ${action} ${requestedMode}: ${activeModesMessage}.`,
-      'Execution-to-planning rollback auto-complete is not allowed.',
-      'First clear current state first and retry if this action is intended.',
-      `Clear incompatible workflow state yourself via \`omx state clear --input '{"mode":"<mode>"}' --json\`; if explicit MCP compatibility is enabled, \`omx_state.*\` tools are also acceptable.`,
-    ].join(' ');
-  }
-  return [
-    `Cannot ${action} ${requestedMode}: ${activeModesMessage}.`,
-    `Unsupported workflow overlap: ${overlap}.`,
-    'Current state is unchanged.',
-    `Clear incompatible workflow state yourself via \`omx state clear --input '{"mode":"<mode>"}' --json\`; if explicit MCP compatibility is enabled, \`omx_state.*\` tools are also acceptable.`,
-  ].join(' ');
-}
-
-export function assertWorkflowTransitionAllowed(
-  currentActiveModes: Iterable<string>,
-  requestedMode: TrackedWorkflowMode,
-  action: WorkflowTransitionAction = 'activate',
-): void {
-  const decision = evaluateWorkflowTransition(currentActiveModes, requestedMode);
-  if (decision.allowed) return;
-  throw new Error(buildWorkflowTransitionError(currentActiveModes, requestedMode, action));
 }
 
 export async function readActiveWorkflowModes(
@@ -224,7 +145,8 @@ export async function readActiveWorkflowModes(
       if (!existsSync(candidatePath)) continue;
       try {
         const parsed = JSON.parse(await readFile(candidatePath, 'utf-8')) as { active?: unknown };
-        if (parsed.active === true) {
+        const overlay = mode === 'ralplan' ? await readNeutralizedRoutingOverlay(candidatePath, 'ralplan') : null;
+        if ((overlay ?? parsed).active === true) {
           activeModes.push(mode);
         }
         break;

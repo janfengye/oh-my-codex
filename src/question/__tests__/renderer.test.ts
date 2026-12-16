@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  buildQuestionUiTmuxArgs,
+  closeQuestionRenderer,
   computeAdaptiveQuestionPaneHeight,
-  formatQuestionAnswerForInjection,
-  formatQuestionAnswersForInjection,
-  injectQuestionAnswerToPane,
-  injectQuestionAnswersToPane,
+  findLiveQuestionsForSession,
   launchQuestionRenderer,
   resolveQuestionRendererStrategy,
+  estimateQuestionRenderFootprint,
+  shouldOpenQuestionInNewWindow,
+  supersedeLiveQuestionsForSession,
 } from '../renderer.js';
-import { buildSendPaneArgvs } from '../../notifications/tmux-detector.js';
 
 describe('resolveQuestionRendererStrategy', () => {
   it('prefers inside-tmux when TMUX is present', () => {
@@ -51,15 +53,26 @@ describe('resolveQuestionRendererStrategy', () => {
     );
   });
 
-  it('uses a detached Windows console for native psmux return bridges', () => {
+  it('uses an interactive shell pane for native Windows psmux sessions', () => {
     assert.equal(
       resolveQuestionRendererStrategy(
         { TMUX: 'psmux-session', TMUX_PANE: '%44' } as NodeJS.ProcessEnv,
         'C:/Program Files/psmux/psmux.exe',
         { platform: 'win32' },
       ),
-      'windows-console',
+      'windows-psmux-shell-pane',
     );
+    assert.equal(
+      resolveQuestionRendererStrategy(
+        { TMUX: 'socket,1,0', TMUX_PANE: '%45' } as NodeJS.ProcessEnv,
+        'C:/Program Files/psmux/psmux.exe',
+        { platform: 'win32' },
+      ),
+      'windows-psmux-shell-pane',
+    );
+  });
+
+  it('keeps the detached Windows console path for explicit non-psmux return bridges', () => {
     assert.equal(
       resolveQuestionRendererStrategy(
         { OMX_QUESTION_RETURN_PANE: '%45' } as NodeJS.ProcessEnv,
@@ -114,6 +127,41 @@ describe('resolveQuestionRendererStrategy', () => {
 });
 
 
+describe('question renderer cleanup', () => {
+  it('kills tmux pane renderers by target pane id', () => {
+    const calls: string[][] = [];
+    const closed = closeQuestionRenderer({
+      renderer: 'tmux-pane',
+      target: '%42',
+      launched_at: '2026-05-11T00:00:00.000Z',
+    }, (args) => {
+      calls.push(args);
+      return '';
+    });
+
+    assert.equal(closed, true);
+    assert.deepEqual(calls, [['kill-pane', '-t', '%42']]);
+  });
+
+  it('ignores invalid, noop, and Windows process renderers during cleanup', () => {
+    const calls: string[][] = [];
+    assert.equal(closeQuestionRenderer(undefined, (args) => { calls.push(args); return ''; }), false);
+    assert.equal(closeQuestionRenderer({
+      renderer: 'tmux-session',
+      target: 'test-noop-renderer',
+      launched_at: '2026-05-11T00:00:00.000Z',
+    }, (args) => { calls.push(args); return ''; }), false);
+    assert.equal(closeQuestionRenderer({
+      renderer: 'windows-console',
+      target: 'pid:1234',
+      pid: 1234,
+      launched_at: '2026-05-11T00:00:00.000Z',
+    }, (args) => { calls.push(args); return ''; }), false);
+    assert.deepEqual(calls, []);
+  });
+});
+
+
 describe('adaptive question pane sizing', () => {
   it('computes large adaptive heights with caps and fallback-sized terminals', () => {
     assert.equal(computeAdaptiveQuestionPaneHeight(50, 10), 30);
@@ -124,13 +172,202 @@ describe('adaptive question pane sizing', () => {
   });
 });
 
+describe('question window topology selection', () => {
+  it('switches to a new tmux window only after the split height budget is exceeded', () => {
+    assert.equal(shouldOpenQuestionInNewWindow(20, 18), false);
+    assert.equal(shouldOpenQuestionInNewWindow(20, 19), true);
+    assert.equal(shouldOpenQuestionInNewWindow(5, 3), false);
+    assert.equal(shouldOpenQuestionInNewWindow(5, 4), true);
+  });
+
+  it('counts wrapped question text more conservatively in narrow panes', () => {
+    const record = {
+      kind: 'omx.question/v1',
+      question_id: 'question-1',
+      created_at: '2026-05-01T10:08:52.523Z',
+      updated_at: '2026-05-01T10:08:52.523Z',
+      status: 'pending',
+      question: 'x'.repeat(180),
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'y'.repeat(140),
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+      source: 'deep-interview',
+      questions: [{
+        id: 'q-1',
+        question: 'x'.repeat(180),
+        options: [{
+          label: 'Only option',
+          value: 'only',
+          description: 'y'.repeat(140),
+        }],
+        allow_other: false,
+        multi_select: false,
+        type: 'single-answerable',
+      }],
+    } as any;
+
+    assert.ok(estimateQuestionRenderFootprint(record, 20) > estimateQuestionRenderFootprint(record, 80));
+  });
+
+  it('sizes multi-question records from the largest visible screen rather than summing every question', () => {
+    const longQuestion = {
+      id: 'q-2',
+      question: 'x'.repeat(220),
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'y'.repeat(180),
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    const shortQuestion = {
+      id: 'q-1',
+      question: 'Short question?',
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'Short description.',
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    const shared = {
+      kind: 'omx.question/v1',
+      question_id: 'question-1',
+      created_at: '2026-05-01T10:08:52.523Z',
+      updated_at: '2026-05-01T10:08:52.523Z',
+      status: 'pending',
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+      source: 'deep-interview',
+    };
+    const multiQuestionRecord = {
+      ...shared,
+      questions: [shortQuestion, longQuestion],
+    } as any;
+    const shortRecord = {
+      ...shared,
+      questions: [shortQuestion],
+    } as any;
+    const longRecord = {
+      ...shared,
+      questions: [longQuestion],
+    } as any;
+
+    const multiFootprint = estimateQuestionRenderFootprint(multiQuestionRecord, 20);
+    const shortFootprint = estimateQuestionRenderFootprint(shortRecord, 20);
+    const longFootprint = estimateQuestionRenderFootprint(longRecord, 20);
+
+    assert.ok(multiFootprint >= longFootprint);
+    assert.ok(multiFootprint < shortFootprint + longFootprint);
+  });
+
+  it('includes the review screen when sizing multi-question records', () => {
+    const shortQuestion = {
+      id: 'q-1',
+      question: 'First short question?',
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'Short description.',
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    const shortSecondQuestion = {
+      id: 'q-2',
+      question: 'Second short question?',
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'Short description.',
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    const shortThirdQuestion = {
+      id: 'q-3',
+      question: 'Third short question?',
+      options: [{
+        label: 'Only option',
+        value: 'only',
+        description: 'Short description.',
+      }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    const shared = {
+      kind: 'omx.question/v1',
+      question_id: 'question-1',
+      created_at: '2026-05-01T10:08:52.523Z',
+      updated_at: '2026-05-01T10:08:52.523Z',
+      status: 'pending',
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+      source: 'deep-interview',
+    };
+    const singleScreenRecord = {
+      ...shared,
+      questions: [shortQuestion],
+    } as any;
+    const reviewScreenRecord = {
+      ...shared,
+      questions: [shortQuestion, shortSecondQuestion, shortThirdQuestion],
+    } as any;
+
+    assert.ok(estimateQuestionRenderFootprint(reviewScreenRecord, 80) > estimateQuestionRenderFootprint(singleScreenRecord, 80));
+  });
+
+  it('sizes review screens from selected answers when multi-select summaries wrap', () => {
+    const questions = Array.from({ length: 5 }, (_, index) => ({
+      id: `q-${index + 1}`,
+      question: `Question ${index + 1}?`,
+      options: [
+        { label: 'Alpha option', value: 'alpha' },
+        { label: 'Beta option', value: 'beta' },
+        { label: 'Gamma option', value: 'gamma' },
+      ],
+      allow_other: false,
+      multi_select: true,
+      type: 'multi-answerable',
+    }));
+    const record = {
+      kind: 'omx.question/v1',
+      question_id: 'question-1',
+      created_at: '2026-05-01T10:08:52.523Z',
+      updated_at: '2026-05-01T10:08:52.523Z',
+      status: 'pending',
+      allow_other: false,
+      multi_select: true,
+      type: 'multi-answerable',
+      source: 'deep-interview',
+      questions,
+    } as any;
+
+    assert.equal(shouldOpenQuestionInNewWindow(20, estimateQuestionRenderFootprint(record, 20)), true);
+  });
+});
+
 describe('launchQuestionRenderer', () => {
-  it('fails before building UI argv or invoking tmux when no visible renderer is available', () => {
+  it('fails before building UI argv or invoking tmux when no visible renderer is available', async () => {
     const calls: string[][] = [];
     const originalArgv1 = process.argv[1];
     process.argv[1] = '';
     try {
-      assert.throws(
+      await assert.rejects(
         () => launchQuestionRenderer(
           {
             cwd: '/repo',
@@ -162,9 +399,9 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(calls, []);
   });
 
-  it('opens an interactive foreground split when already inside an attached tmux session', () => {
+  it('opens an interactive foreground split when already inside an attached tmux session', async () => {
     const calls: string[][] = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/.omx/state/sessions/s1/questions/question-1.json',
@@ -176,7 +413,8 @@ describe('launchQuestionRenderer', () => {
         strategy: 'inside-tmux',
         execTmux: (args) => {
           calls.push(args);
-          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message') return '1\n';
           if (args[0] === 'split-window') return '%42\n';
           if (args[0] === 'list-panes') return '0\t%42\n';
           return '';
@@ -211,9 +449,243 @@ describe('launchQuestionRenderer', () => {
     assert.ok(calls.some((call) => call.join(' ') === 'list-panes -t %42 -F #{pane_dead}\t#{pane_id}'));
   });
 
-  it('targets the explicit leader pane even when the caller is already inside tmux', () => {
+  it('opens a new tmux window when the HUD leader pane is too short for the question frame', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-new-window-'));
+    try {
+      const stateDir = join(cwd, '.omx', 'state', 'sessions', 's1', 'questions');
+      mkdirSync(stateDir, { recursive: true });
+      const recordPath = join(stateDir, 'question-1.json');
+      writeFileSync(recordPath, JSON.stringify({
+        kind: 'omx.question/v1',
+        question_id: 'question-1',
+        created_at: '2026-05-01T10:08:52.523Z',
+        updated_at: '2026-05-01T10:08:52.523Z',
+        status: 'pending',
+        question: 'Round 1 | Target: definition-boundary | Ambiguity: 42%\n\nСамая важная неоднозначность: что именно считать системной метрикой скорости для TTS / Image / Voice, чтобы прогресс-бар и карточки не врали оператору?',
+        options: [
+          { label: 'Stage timings', value: 'stage-timings', description: 'Считать отдельно реальные этапы: TTS synthesis, image/still generation, voice/video final generation; для каждого нужны stage timestamps/metadata.' },
+          { label: 'Wall-clock by artifact', value: 'wall-clock-by-artifact', description: 'Брать общий wall-clock от createdAt до completed и нормализовать по типу результата: 1 image / N sec, 1s video / N sec.' },
+          { label: 'Hybrid recommended', value: 'hybrid', description: 'Сначала использовать wall-clock fallback, но добавлять stage timings для новых генераций, когда этапы можно инструментировать.' },
+        ],
+        allow_other: true,
+        other_label: 'Other',
+        multi_select: false,
+        type: 'single-answerable',
+        questions: [{
+          id: 'q-1',
+          question: 'Round 1 | Target: definition-boundary | Ambiguity: 42%\n\nСамая важная неоднозначность: что именно считать системной метрикой скорости для TTS / Image / Voice, чтобы прогресс-бар и карточки не врали оператору?',
+          options: [
+            { label: 'Stage timings', value: 'stage-timings', description: 'Считать отдельно реальные этапы: TTS synthesis, image/still generation, voice/video final generation; для каждого нужны stage timestamps/metadata.' },
+            { label: 'Wall-clock by artifact', value: 'wall-clock-by-artifact', description: 'Брать общий wall-clock от createdAt до completed и нормализовать по типу результата: 1 image / N sec, 1s video / N sec.' },
+            { label: 'Hybrid recommended', value: 'hybrid', description: 'Сначала использовать wall-clock fallback, но добавлять stage timings для новых генераций, когда этапы можно инструментировать.' },
+          ],
+          allow_other: true,
+          other_label: 'Other',
+          multi_select: false,
+          type: 'single-answerable',
+        }],
+        source: 'deep-interview',
+      }, null, 2));
+
+      const calls: string[][] = [];
+      const result = await launchQuestionRenderer(
+        {
+          cwd,
+          recordPath,
+          sessionId: 's1',
+          env: {
+            TMUX: '/tmp/tmux-demo',
+            TMUX_PANE: '%12',
+            OMX_TMUX_HUD_LEADER_PANE: '%11',
+          } as NodeJS.ProcessEnv,
+        },
+        {
+          strategy: 'inside-tmux',
+          execTmux: (args) => {
+            calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{session_attached}')) return '1\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '5\n';
+            if (args[0] === 'display-message' && args.includes('#{session_id}')) return '$1\n';
+            if (args[0] === 'new-window') return '%42\n';
+            if (args[0] === 'list-panes' && args[2] === '%42') return '0\t%42\n';
+            return '';
+          },
+          sleepSync: () => {},
+        },
+      );
+
+      assert.equal(result.renderer, 'tmux-pane');
+      assert.equal(result.target, '%42');
+      assert.equal(result.return_target, '%11');
+      assert.equal(result.return_transport, 'tmux-send-keys');
+      const newWindowCall = calls.find((call) => call[0] === 'new-window');
+      assert.ok(newWindowCall);
+      const targetIndex = newWindowCall.indexOf('-t');
+      assert.notEqual(targetIndex, -1);
+      assert.deepEqual(newWindowCall.slice(targetIndex, targetIndex + 2), ['-t', '$1']);
+      assert.equal(calls.some((call) => call[0] === 'split-window'), false);
+      assert.equal(calls.some((call) => call[0] === 'display-message' && call.includes('#{session_id}')), true);
+    } finally {
+      rmSync(cwd, { recursive: true });
+    }
+  });
+
+  it('opens a new tmux window when wrapped content would exceed the split budget in a narrow pane', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-wrapped-window-'));
+    try {
+      const stateDir = join(cwd, '.omx', 'state', 'sessions', 's1', 'questions');
+      mkdirSync(stateDir, { recursive: true });
+      const recordPath = join(stateDir, 'question-1.json');
+      writeFileSync(recordPath, JSON.stringify({
+        kind: 'omx.question/v1',
+        question_id: 'question-1',
+        created_at: '2026-05-01T10:08:52.523Z',
+        updated_at: '2026-05-01T10:08:52.523Z',
+        status: 'pending',
+        question: 'x'.repeat(220),
+        options: [{
+          label: 'Only option',
+          value: 'only',
+          description: 'y'.repeat(180),
+        }],
+        allow_other: false,
+        multi_select: false,
+        type: 'single-answerable',
+        source: 'deep-interview',
+        questions: [{
+          id: 'q-1',
+          question: 'x'.repeat(220),
+          options: [{
+            label: 'Only option',
+            value: 'only',
+            description: 'y'.repeat(180),
+          }],
+          allow_other: false,
+          multi_select: false,
+          type: 'single-answerable',
+        }],
+      }, null, 2));
+
+      const calls: string[][] = [];
+      const result = await launchQuestionRenderer(
+        {
+          cwd,
+          recordPath,
+          sessionId: 's1',
+          env: { TMUX: '/tmp/tmux-demo', TMUX_PANE: '%11' } as NodeJS.ProcessEnv,
+        },
+        {
+          strategy: 'inside-tmux',
+          execTmux: (args) => {
+            calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{session_attached}')) return '1\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '20\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '20\n';
+            if (args[0] === 'display-message' && args.includes('#{session_id}')) return '$1\n';
+            if (args[0] === 'new-window') return '%99\n';
+            if (args[0] === 'list-panes' && args[2] === '%99') return '0\t%99\n';
+            return '';
+          },
+          sleepSync: () => {},
+        },
+      );
+
+      assert.equal(result.renderer, 'tmux-pane');
+      assert.equal(result.target, '%99');
+      assert.equal(result.return_target, '%11');
+      assert.equal(result.return_transport, 'tmux-send-keys');
+      const newWindowCall = calls.find((call) => call[0] === 'new-window');
+      assert.ok(newWindowCall);
+      const targetIndex = newWindowCall.indexOf('-t');
+      assert.notEqual(targetIndex, -1);
+      assert.deepEqual(newWindowCall.slice(targetIndex, targetIndex + 2), ['-t', '$1']);
+      assert.equal(calls.some((call) => call[0] === 'split-window'), false);
+    } finally {
+      rmSync(cwd, { recursive: true });
+    }
+  });
+
+  it('falls back to the default tmux width when the width probe fails', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-width-fallback-'));
+    try {
+      const stateDir = join(cwd, '.omx', 'state', 'sessions', 's1', 'questions');
+      mkdirSync(stateDir, { recursive: true });
+      const recordPath = join(stateDir, 'question-1.json');
+      writeFileSync(recordPath, JSON.stringify({
+        kind: 'omx.question/v1',
+        question_id: 'question-1',
+        created_at: '2026-05-01T10:08:52.523Z',
+        updated_at: '2026-05-01T10:08:52.523Z',
+        status: 'pending',
+        question: 'x'.repeat(2000),
+        options: [{
+          label: 'Only option',
+          value: 'only',
+          description: 'y'.repeat(1000),
+        }],
+        allow_other: false,
+        multi_select: false,
+        type: 'single-answerable',
+        source: 'deep-interview',
+        questions: [{
+          id: 'q-1',
+          question: 'x'.repeat(2000),
+          options: [{
+            label: 'Only option',
+            value: 'only',
+            description: 'y'.repeat(1000),
+          }],
+          allow_other: false,
+          multi_select: false,
+          type: 'single-answerable',
+        }],
+      }, null, 2));
+
+      const calls: string[][] = [];
+      const result = await launchQuestionRenderer(
+        {
+          cwd,
+          recordPath,
+          sessionId: 's1',
+          env: { TMUX: '/tmp/tmux-demo', TMUX_PANE: '%11' } as NodeJS.ProcessEnv,
+        },
+        {
+          strategy: 'inside-tmux',
+          execTmux: (args) => {
+            calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{session_attached}')) return '1\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '20\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}') && args.includes('-t')) throw new Error('width query failed');
+            if (args[0] === 'display-message' && args.includes('#{pane_width}') && !args.includes('-t')) return '3\n';
+            if (args[0] === 'display-message' && args.includes('#{session_id}')) return '$1\n';
+            if (args[0] === 'new-window') return '%88\n';
+            if (args[0] === 'list-panes' && args[2] === '%88') return '0\t%88\n';
+            return '';
+          },
+          sleepSync: () => {},
+        },
+      );
+
+      assert.equal(result.renderer, 'tmux-pane');
+      assert.equal(result.target, '%88');
+      assert.equal(result.return_target, '%11');
+      assert.equal(result.return_transport, 'tmux-send-keys');
+      const newWindowCall = calls.find((call) => call[0] === 'new-window');
+      assert.ok(newWindowCall);
+      const targetIndex = newWindowCall.indexOf('-t');
+      assert.notEqual(targetIndex, -1);
+      assert.deepEqual(newWindowCall.slice(targetIndex, targetIndex + 2), ['-t', '$1']);
+      assert.equal(calls.some((call) => call[0] === 'display-message' && call.includes('#{pane_height}')), false);
+      assert.equal(calls.some((call) => call[0] === 'display-message' && call.includes('#{pane_width}') && !call.includes('-t')), false);
+      assert.equal(calls.some((call) => call[0] === 'split-window'), false);
+    } finally {
+      rmSync(cwd, { recursive: true });
+    }
+  });
+
+  it('targets the explicit leader pane even when the caller is already inside tmux', async () => {
     const calls: string[][] = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/.omx/state/sessions/s1/questions/question-leader.json',
@@ -229,7 +701,7 @@ describe('launchQuestionRenderer', () => {
         execTmux: (args) => {
           calls.push(args);
           if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
-          if (args[0] === 'display-message') return '1\n';
+            if (args[0] === 'display-message') return '1\n';
           if (args[0] === 'split-window') return '%45\n';
           if (args[0] === 'list-panes') return '0\t%45\n';
           return '';
@@ -245,9 +717,111 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(splitCall.slice(0, 6), ['split-window', '-v', '-l', '24', '-t', '%44']);
   });
 
-  it('fails closed before splitting when inside a detached tmux session', () => {
+  it('uses the HUD leader pane before the HUD pane as the question return target', async () => {
+    const questionFootprint = estimateQuestionRenderFootprint(undefined, 209);
+    assert.equal(shouldOpenQuestionInNewWindow(49, questionFootprint), false);
+    assert.equal(shouldOpenQuestionInNewWindow(2, questionFootprint), true);
     const calls: string[][] = [];
-    assert.throws(
+    const result = await launchQuestionRenderer(
+      {
+        cwd: '/repo',
+        recordPath: '/repo/.omx/state/sessions/s1/questions/question-hud.json',
+        sessionId: 's1',
+        env: {
+          TMUX: '/tmp/tmux-demo',
+          TMUX_PANE: '%22',
+          OMX_TMUX_HUD_LEADER_PANE: '%44',
+        } as NodeJS.ProcessEnv,
+      },
+      {
+        strategy: 'inside-tmux',
+        execTmux: (args) => {
+          calls.push(args);
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '49\n';
+          if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '209\n';
+          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'split-window') return '%45\n';
+          if (args[0] === 'list-panes') return '0\t%45\n';
+          return '';
+        },
+        sleepSync: () => {},
+      },
+    );
+
+    assert.equal(result.return_target, '%44');
+    assert.deepEqual(calls[0], ['display-message', '-p', '-t', '%44', '#{session_attached}']);
+    const splitCall = calls.find((call) => call[0] === 'split-window');
+    assert.ok(splitCall);
+    assert.ok(splitCall.includes('%44'));
+    assert.equal(calls.some((call) => call[0] === 'new-window'), false);
+  });
+
+  it('keeps explicit return-target overrides ahead of the HUD leader pane', async () => {
+    const calls: string[][] = [];
+    const result = await launchQuestionRenderer(
+      {
+        cwd: '/repo',
+        recordPath: '/repo/.omx/state/sessions/s1/questions/question-hud-override.json',
+        sessionId: 's1',
+        env: {
+          TMUX: '/tmp/tmux-demo',
+          TMUX_PANE: '%22',
+          OMX_TMUX_HUD_LEADER_PANE: '%44',
+          OMX_QUESTION_RETURN_PANE: '%55',
+        } as NodeJS.ProcessEnv,
+      },
+      {
+        strategy: 'inside-tmux',
+        execTmux: (args) => {
+          calls.push(args);
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'split-window') return '%56\n';
+          if (args[0] === 'list-panes') return '0\t%56\n';
+          return '';
+        },
+        sleepSync: () => {},
+      },
+    );
+
+    assert.equal(result.return_target, '%55');
+    assert.deepEqual(calls[0], ['display-message', '-p', '-t', '%55', '#{session_attached}']);
+  });
+
+  it('uses the normal TMUX_PANE fallback when the HUD leader hint is invalid', async () => {
+    const calls: string[][] = [];
+    const result = await launchQuestionRenderer(
+      {
+        cwd: '/repo',
+        recordPath: '/repo/.omx/state/sessions/s1/questions/question-hud-fallback.json',
+        sessionId: 's1',
+        env: {
+          TMUX: '/tmp/tmux-demo',
+          TMUX_PANE: '%22',
+          OMX_TMUX_HUD_LEADER_PANE: 'not-a-pane',
+        } as NodeJS.ProcessEnv,
+      },
+      {
+        strategy: 'inside-tmux',
+        execTmux: (args) => {
+          calls.push(args);
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'split-window') return '%23\n';
+          if (args[0] === 'list-panes') return '0\t%23\n';
+          return '';
+        },
+        sleepSync: () => {},
+      },
+    );
+
+    assert.equal(result.return_target, '%22');
+    assert.deepEqual(calls[0], ['display-message', '-p', '-t', '%22', '#{session_attached}']);
+  });
+
+  it('fails closed before splitting when inside a detached tmux session', async () => {
+    const calls: string[][] = [];
+    await assert.rejects(
       () => launchQuestionRenderer(
         {
           cwd: '/repo',
@@ -278,9 +852,70 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(calls, [['display-message', '-p', '-t', '%11', '#{session_attached}']]);
   });
 
-  it('targets an explicit host pane when launching from a container without TMUX', () => {
+  it('reports tmux permission failures without claiming the session is detached', async () => {
+    const probeError = Object.assign(
+      new Error('connect /private/tmp/tmux-501/default: Operation not permitted'),
+      { code: 'EPERM' },
+    );
+
+    await assert.rejects(
+      () => launchQuestionRenderer(
+        {
+          cwd: '/repo',
+          recordPath: '/repo/.omx/state/sessions/s1/questions/question-permission-denied.json',
+          sessionId: 's1',
+          env: { TMUX: '/private/tmp/tmux-501/default,3190,44', TMUX_PANE: '%11' } as NodeJS.ProcessEnv,
+        },
+        {
+          strategy: 'inside-tmux',
+          execTmux: () => { throw probeError; },
+          sleepSync: () => {},
+        },
+      ),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { code?: string }).code, 'question_tmux_access_denied');
+        assert.equal(error.cause, probeError);
+        assert.match(error.message, /attachment probe/i);
+        assert.match(error.message, /access.*denied|permission/i);
+        assert.doesNotMatch(error.message, /no attached client/i);
+        return true;
+      },
+    );
+  });
+
+  it('preserves unexpected tmux attachment probe failures', async () => {
+    const probeError = new Error('tmux server returned malformed output');
+
+    await assert.rejects(
+      () => launchQuestionRenderer(
+        {
+          cwd: '/repo',
+          recordPath: '/repo/.omx/state/sessions/s1/questions/question-probe-failed.json',
+          sessionId: 's1',
+          env: { TMUX: '/tmp/tmux-demo', TMUX_PANE: '%11' } as NodeJS.ProcessEnv,
+        },
+        {
+          strategy: 'inside-tmux',
+          execTmux: () => { throw probeError; },
+          sleepSync: () => {},
+        },
+      ),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal((error as Error & { code?: string }).code, 'question_tmux_probe_failed');
+        assert.equal(error.cause, probeError);
+        assert.match(error.message, /tmux attachment probe failed/i);
+        assert.match(error.message, /malformed output/i);
+        assert.doesNotMatch(error.message, /no attached client/i);
+        return true;
+      },
+    );
+  });
+
+  it('targets an explicit host pane when launching from a container without TMUX', async () => {
     const calls: string[][] = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/.omx/state/sessions/s1/questions/question-bridge.json',
@@ -288,13 +923,15 @@ describe('launchQuestionRenderer', () => {
         nowIso: '2026-04-19T00:00:00.000Z',
         env: { OMX_QUESTION_RETURN_PANE: '%77' } as NodeJS.ProcessEnv,
       },
-      {
-        execTmux: (args) => {
-          calls.push(args);
-          if (args[0] === 'split-window') return '%78\n';
-          if (args[0] === 'list-panes') return '0\t%78\n';
-          return '';
-        },
+        {
+          execTmux: (args) => {
+            calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '80\n';
+            if (args[0] === 'split-window') return '%78\n';
+            if (args[0] === 'list-panes') return '0\t%78\n';
+            return '';
+          },
         sleepSync: () => {},
       },
     );
@@ -313,16 +950,70 @@ describe('launchQuestionRenderer', () => {
     assert.ok(calls.some((call) => call.join(' ') === 'list-panes -t %78 -F #{pane_dead}\t#{pane_id}'));
   });
 
-  it('opens a detached Windows console instead of a psmux split pane when a return bridge is present', () => {
+  it('opens a visible Windows psmux shell pane and injects the question UI command literally', async () => {
     const tmuxCalls: string[][] = [];
     const spawnCalls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
+      {
+        cwd: '/repo',
+        recordPath: '/repo/.omx/state/sessions/s1/questions/question-bridge.json',
+        sessionId: 's1',
+        nowIso: '2026-04-24T00:00:00.000Z',
+        env: { TMUX: 'psmux-session', TMUX_PANE: '%44' } as NodeJS.ProcessEnv,
+        platform: 'win32',
+      },
+      {
+        execTmux: (args) => {
+          tmuxCalls.push(args);
+          if (args[0] === 'new-window') return '%55\n';
+          if (args[0] === 'list-panes' && args[2] === '%55') return '0\t%55\n';
+          return '';
+        },
+        spawnDetachedRenderer: (command, args, options) => {
+          spawnCalls.push({ command, args, options: options as Record<string, unknown> });
+          return { pid: 1234, unref: () => {} };
+        },
+        sleepSync: () => {},
+      },
+    );
+
+    assert.equal(result.renderer, 'tmux-pane');
+    assert.equal(result.target, '%55');
+    assert.equal(result.return_target, '%44');
+    assert.equal(result.return_transport, 'tmux-send-keys');
+    assert.deepEqual(spawnCalls, []);
+    assert.equal(tmuxCalls.some((call) => call[0] === 'split-window'), false);
+    assert.deepEqual(tmuxCalls[0], [
+      'new-window',
+      '-n',
+      'OMX Question',
+      '-P',
+      '-F',
+      '#{pane_id}',
+      '-c',
+      '/repo',
+    ]);
+    assert.deepEqual(tmuxCalls[1], ['list-panes', '-t', '%55', '-F', '#{pane_dead}\t#{pane_id}']);
+    const literalSend = tmuxCalls.find((call) => call[0] === 'send-keys' && call.includes('-l'));
+    assert.ok(literalSend);
+    assert.deepEqual(literalSend.slice(0, 6), ['send-keys', '-t', '%55', '-l', '--', literalSend[5] ?? '']);
+    assert.match(literalSend[5] ?? '', /^set "OMX_SESSION_ID=s1" && set "OMX_QUESTION_RETURN_TARGET=%%44" && set "OMX_QUESTION_RETURN_TRANSPORT=tmux-send-keys" && /);
+    assert.match(literalSend[5] ?? '', /"question" "--ui" "--state-path" "\/repo\/\.omx\/state\/sessions\/s1\/questions\/question-bridge\.json"$/);
+    assert.deepEqual(tmuxCalls.filter((call) => call[0] === 'send-keys' && call.includes('C-m')), [
+      ['send-keys', '-t', '%55', 'C-m'],
+    ]);
+  });
+
+  it('keeps the detached Windows console path for explicit non-psmux return bridges', async () => {
+    const tmuxCalls: string[][] = [];
+    const spawnCalls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = [];
+    const result = await launchQuestionRenderer(
       {
         cwd: 'C:/repo',
         recordPath: 'C:/repo/.omx/state/sessions/s1/questions/question-bridge.json',
         sessionId: 's1',
         nowIso: '2026-04-24T00:00:00.000Z',
-        env: { TMUX: 'psmux-session', TMUX_PANE: '%44' } as NodeJS.ProcessEnv,
+        env: { OMX_QUESTION_RETURN_PANE: '%44' } as NodeJS.ProcessEnv,
         platform: 'win32',
       },
       {
@@ -359,7 +1050,7 @@ describe('launchQuestionRenderer', () => {
     assert.equal(env.OMX_QUESTION_RETURN_TRANSPORT, 'tmux-send-keys');
   });
 
-  it('targets a persisted workflow pane when launching from a container without TMUX', () => {
+  it('targets a persisted workflow pane when launching from a container without TMUX', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-persisted-'));
     try {
       const stateDir = join(cwd, '.omx', 'state', 'sessions', 'sess-stateful');
@@ -372,7 +1063,7 @@ describe('launchQuestionRenderer', () => {
       }, null, 2));
 
       const calls: string[][] = [];
-      const result = launchQuestionRenderer(
+      const result = await launchQuestionRenderer(
         {
           cwd,
           recordPath: join(stateDir, 'questions', 'question-bridge.json'),
@@ -382,6 +1073,8 @@ describe('launchQuestionRenderer', () => {
         {
           execTmux: (args) => {
             calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '80\n';
             if (args[0] === 'split-window') return '%92\n';
             if (args[0] === 'list-panes') return '0\t%92\n';
             return '';
@@ -404,9 +1097,9 @@ describe('launchQuestionRenderer', () => {
     }
   });
 
-  it('fails before prompting state when a reported split pane is already gone', () => {
+  it('fails before prompting state when a reported split pane is already gone', async () => {
     const calls: string[][] = [];
-    assert.throws(
+    await assert.rejects(
       () => launchQuestionRenderer(
         {
           cwd: '/repo',
@@ -419,6 +1112,7 @@ describe('launchQuestionRenderer', () => {
           strategy: 'inside-tmux',
           execTmux: (args) => {
             calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
             if (args[0] === 'display-message') return '1\n';
             if (args[0] === 'split-window') return '%42\n';
             throw new Error("can't find pane: %42");
@@ -443,9 +1137,9 @@ describe('launchQuestionRenderer', () => {
     assert.ok(calls.some((call) => call.join(' ') === 'list-panes -t %42 -F #{pane_dead}\t#{pane_id}'));
   });
 
-  it('uses inline-tty on Windows without invoking tmux when no attached tmux pane is available', () => {
+  it('uses inline-tty on Windows without invoking tmux when no attached tmux pane is available', async () => {
     const calls: string[][] = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/.omx/state/sessions/s1/questions/question-inline.json',
@@ -470,7 +1164,7 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(calls, []);
   });
 
-  it('falls back to the persisted session mode pane when Bash/tool env lost TMUX_PANE', () => {
+  it('falls back to the persisted session mode pane when Bash/tool env lost TMUX_PANE', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-state-'));
     try {
       const stateDir = join(cwd, '.omx', 'state', 'sessions', 'sess-stateful');
@@ -483,7 +1177,7 @@ describe('launchQuestionRenderer', () => {
       }, null, 2));
 
       const calls: string[][] = [];
-      const result = launchQuestionRenderer(
+      const result = await launchQuestionRenderer(
         {
           cwd,
           recordPath: join(cwd, '.omx', 'state', 'sessions', 'sess-stateful', 'questions', 'question-3.json'),
@@ -494,6 +1188,8 @@ describe('launchQuestionRenderer', () => {
           strategy: 'inside-tmux',
           execTmux: (args) => {
             calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '80\n';
             if (args[0] === 'display-message') return '1\n';
             if (args[0] === 'split-window') return '%77\n';
             if (args[0] === 'list-panes') return '0\t%77\n';
@@ -512,7 +1208,7 @@ describe('launchQuestionRenderer', () => {
     }
   });
 
-  it('prefers session-scoped persisted panes over root workflow fallback panes', () => {
+  it('prefers session-scoped persisted panes over root workflow fallback panes', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omx-question-renderer-precedence-'));
     try {
       const rootStateDir = join(cwd, '.omx', 'state');
@@ -531,7 +1227,7 @@ describe('launchQuestionRenderer', () => {
         tmux_pane_id: '%91',
       }, null, 2));
 
-      const result = launchQuestionRenderer(
+      const result = await launchQuestionRenderer(
         {
           cwd,
           recordPath: join(sessionStateDir, 'questions', 'question-4.json'),
@@ -541,6 +1237,8 @@ describe('launchQuestionRenderer', () => {
         {
           strategy: 'inside-tmux',
           execTmux: (args) => {
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '80\n';
             if (args[0] === 'display-message') return '1\n';
             if (args[0] === 'split-window') return '%77\n';
             if (args[0] === 'list-panes') return '0\t%77\n';
@@ -556,9 +1254,9 @@ describe('launchQuestionRenderer', () => {
     }
   });
 
-  it('passes direct tmux argv so non-POSIX default shells do not parse a shell string', () => {
+  it('passes direct tmux argv so non-POSIX default shells do not parse a shell string', async () => {
     const calls: string[][] = [];
-    launchQuestionRenderer(
+    await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/question with spaces.json',
@@ -569,7 +1267,8 @@ describe('launchQuestionRenderer', () => {
         strategy: 'inside-tmux',
         execTmux: (args) => {
           calls.push(args);
-          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+            if (args[0] === 'display-message') return '1\n';
           if (args[0] === 'split-window') return '%77\n';
           if (args[0] === 'list-panes') return '0\t%77\n';
           return '';
@@ -593,14 +1292,14 @@ describe('launchQuestionRenderer', () => {
     ]);
   });
 
-  it('resolves the leader return target before opening the question pane', () => {
+  it('resolves the leader return target before opening the question pane', async () => {
     const calls: string[][] = [];
     const originalTmuxPane = process.env.TMUX_PANE;
     const originalTmux = process.env.TMUX;
     process.env.TMUX_PANE = '%200';
     process.env.TMUX = '/tmp/tmux-leader';
     try {
-      const result = launchQuestionRenderer(
+      const result = await launchQuestionRenderer(
         {
           cwd: '/repo',
           recordPath: '/repo/question-4.json',
@@ -611,6 +1310,7 @@ describe('launchQuestionRenderer', () => {
           strategy: 'inside-tmux',
           execTmux: (args) => {
             calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
             if (args[0] === 'display-message') return '1\n';
             if (args[0] === 'split-window') {
               process.env.TMUX_PANE = '%201';
@@ -633,9 +1333,9 @@ describe('launchQuestionRenderer', () => {
     }
   });
 
-  it('uses detached sessions outside tmux', () => {
+  it('uses detached sessions outside tmux', async () => {
     const calls: string[][] = [];
-    const result = launchQuestionRenderer(
+    const result = await launchQuestionRenderer(
       {
         cwd: '/repo',
         recordPath: '/repo/.omx/state/sessions/s1/questions/question-2.json',
@@ -668,9 +1368,9 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(calls[1], ['has-session', '-t', 'omx-question-question-2']);
   });
 
-  it('fails when a detached tmux session disappears immediately after launch', () => {
+  it('fails when a detached tmux session disappears immediately after launch', async () => {
     const calls: string[][] = [];
-    assert.throws(
+    await assert.rejects(
       () => launchQuestionRenderer(
         {
           cwd: '/repo',
@@ -696,12 +1396,12 @@ describe('launchQuestionRenderer', () => {
     assert.deepEqual(calls[1], ['has-session', '-t', 'omx-question-question-2']);
   });
 
-  it('prefers the current launcher path over a stale ambient OMX_ENTRY_PATH when spawning the UI', () => {
+  it('prefers the current launcher path over a stale ambient OMX_ENTRY_PATH when spawning the UI', async () => {
     const calls: string[][] = [];
     const originalArgv1 = process.argv[1];
     process.argv[1] = '/repo/dist/cli/omx.js';
     try {
-      const result = launchQuestionRenderer(
+      const result = await launchQuestionRenderer(
         {
           cwd: '/repo',
           recordPath: '/repo/.omx/state/sessions/s1/questions/question-3.json',
@@ -717,6 +1417,7 @@ describe('launchQuestionRenderer', () => {
           strategy: 'inside-tmux',
           execTmux: (args) => {
             calls.push(args);
+            if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
             if (args[0] === 'display-message') return '1\n';
             if (args[0] === 'split-window') return '%42\n';
             if (args[0] === 'list-panes') return '0\t%42\n';
@@ -738,109 +1439,323 @@ describe('launchQuestionRenderer', () => {
   });
 });
 
-describe('question answer injection', () => {
-  it('formats other answers into a single-line continuation-safe prompt', () => {
-    assert.equal(
-      formatQuestionAnswerForInjection({
-        kind: 'other',
-        value: 'hello\nworld',
-        selected_labels: ['Other'],
-        selected_values: ['hello\nworld'],
-        other_text: 'hello\nworld',
-      }),
-      '[omx question answered] hello world',
-    );
+describe('question renderer in-flight dedupe', () => {
+  function writeQuestionRecord(path: string, overrides: Record<string, unknown>): void {
+    writeFileSync(path, JSON.stringify({
+      kind: 'omx.question/v1',
+      question_id: 'question-default',
+      session_id: 'sess-dedupe',
+      created_at: '2026-05-27T00:00:00.000Z',
+      updated_at: '2026-05-27T00:00:00.000Z',
+      status: 'prompting',
+      question: 'Pick one',
+      options: [{ label: 'A', value: 'a' }],
+      allow_other: false,
+      other_label: 'Other',
+      multi_select: false,
+      type: 'single-answerable',
+      questions: [{
+        id: 'q-1',
+        question: 'Pick one',
+        options: [{ label: 'A', value: 'a' }],
+        allow_other: false,
+        other_label: 'Other',
+        multi_select: false,
+        type: 'single-answerable',
+      }],
+      renderer: {
+        renderer: 'tmux-pane',
+        target: '%41',
+        launched_at: '2026-05-27T00:00:00.000Z',
+      },
+      ...overrides,
+    }, null, 2));
+  }
+
+  it('finds only live prompting question renderers for the same session', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-dedupe-find-'));
+    try {
+      const dir = join(cwd, '.omx', 'state', 'sessions', 'sess-dedupe', 'questions');
+      mkdirSync(dir, { recursive: true });
+      writeQuestionRecord(join(dir, 'question-live.json'), {
+        question_id: 'question-live',
+        created_at: '2026-05-27T00:00:01.000Z',
+        renderer: { renderer: 'tmux-pane', target: '%41', launched_at: '2026-05-27T00:00:01.000Z' },
+      });
+      writeQuestionRecord(join(dir, 'question-dead.json'), {
+        question_id: 'question-dead',
+        created_at: '2026-05-27T00:00:02.000Z',
+        renderer: { renderer: 'tmux-pane', target: '%42', launched_at: '2026-05-27T00:00:02.000Z' },
+      });
+      writeQuestionRecord(join(dir, 'question-answered.json'), {
+        question_id: 'question-answered',
+        status: 'answered',
+        created_at: '2026-05-27T00:00:03.000Z',
+        renderer: { renderer: 'tmux-pane', target: '%43', launched_at: '2026-05-27T00:00:03.000Z' },
+      });
+
+      const live = findLiveQuestionsForSession(cwd, 'sess-dedupe', (args) => {
+        if (args[0] === 'list-panes' && args[2] === '%41') return '0\t%41\n';
+        if (args[0] === 'list-panes' && args[2] === '%42') throw new Error('missing pane');
+        if (args[0] === 'list-panes' && args[2] === '%43') return '0\t%43\n';
+        return '';
+      });
+
+      assert.deepEqual(live.map((item) => item.record.question_id), ['question-live']);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
-  it('formats batch answers into one continuation-safe prompt', () => {
-    assert.equal(
-      formatQuestionAnswersForInjection([
-        {
-          question_id: 'first',
-          answer: {
-            kind: 'option',
-            value: 'a',
-            selected_labels: ['A'],
-            selected_values: ['a'],
-          },
+  it('marks prior live prompting panes superseded and kills them before a new tmux split', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-dedupe-launch-'));
+    try {
+      const dir = join(cwd, '.omx', 'state', 'sessions', 'sess-dedupe', 'questions');
+      mkdirSync(dir, { recursive: true });
+      const priorPath = join(dir, 'question-prior.json');
+      const nextPath = join(dir, 'question-next.json');
+      writeQuestionRecord(priorPath, {
+        question_id: 'question-prior',
+        renderer: {
+          renderer: 'tmux-pane',
+          target: '%41',
+          launched_at: '2026-05-27T00:00:00.000Z',
         },
-        {
-          question_id: 'second',
-          answer: {
-            kind: 'multi',
-            value: ['b', 'custom\nvalue'],
-            selected_labels: ['B', 'Other'],
-            selected_values: ['b', 'custom\nvalue'],
-            other_text: 'custom\nvalue',
-          },
+      });
+      writeQuestionRecord(nextPath, {
+        question_id: 'question-next',
+        status: 'pending',
+        renderer: undefined,
+      });
+
+      const calls: string[][] = [];
+      const result = await launchQuestionRenderer({
+        cwd,
+        recordPath: nextPath,
+        sessionId: 'sess-dedupe',
+        nowIso: '2026-05-27T00:01:00.000Z',
+        env: { TMUX: '/tmp/tmux-demo', TMUX_PANE: '%11' } as NodeJS.ProcessEnv,
+      }, {
+        strategy: 'inside-tmux',
+        execTmux: (args) => {
+          calls.push(args);
+          if (args[0] === 'display-message' && args.includes('#{session_attached}')) return '1\n';
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+          if (args[0] === 'display-message' && args.includes('#{pane_width}')) return '80\n';
+          if (args[0] === 'list-panes' && args[2] === '%41') return '0\t%41\n';
+          if (args[0] === 'kill-pane') return '';
+          if (args[0] === 'split-window') return '%44\n';
+          if (args[0] === 'list-panes' && args[2] === '%44') return '0\t%44\n';
+          return '';
         },
-      ]),
-      '[omx question answered] first: a; second: b, custom value',
-    );
+        sleepSync: () => {},
+      });
+
+      assert.equal(result.target, '%44');
+      const prior = JSON.parse(readFileSync(priorPath, 'utf-8')) as { status: string; error?: { code?: string }; updated_at?: string };
+      assert.equal(prior.status, 'superseded');
+      assert.equal(prior.error?.code, 'question_superseded');
+      assert.equal(prior.updated_at, '2026-05-27T00:01:00.000Z');
+      const killIndex = calls.findIndex((call) => call.join(' ') === 'kill-pane -t %41');
+      const splitIndex = calls.findIndex((call) => call[0] === 'split-window');
+      assert.ok(killIndex >= 0);
+      assert.ok(splitIndex > killIndex);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
-  it('injects the answered text back into the requester pane and submits with isolated double C-m', () => {
+  it('does not supersede answered records when launching a replacement renderer', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-dedupe-answered-'));
+    try {
+      const dir = join(cwd, '.omx', 'state', 'sessions', 'sess-dedupe', 'questions');
+      mkdirSync(dir, { recursive: true });
+      const answeredPath = join(dir, 'question-answered.json');
+      writeQuestionRecord(answeredPath, {
+        question_id: 'question-answered',
+        status: 'answered',
+        renderer: {
+          renderer: 'tmux-pane',
+          target: '%41',
+          launched_at: '2026-05-27T00:00:00.000Z',
+        },
+      });
+
+      const superseded = await supersedeLiveQuestionsForSession(cwd, 'sess-dedupe', (args) => {
+        if (args[0] === 'list-panes') return '0\t%41\n';
+        throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+      });
+
+      assert.deepEqual(superseded, []);
+      const answered = JSON.parse(readFileSync(answeredPath, 'utf-8')) as { status: string };
+      assert.equal(answered.status, 'answered');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves an answer committed after reading the live renderer snapshot', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omx-question-dedupe-answer-race-'));
+    try {
+      const dir = join(cwd, '.omx', 'state', 'sessions', 'sess-dedupe', 'questions');
+      mkdirSync(dir, { recursive: true });
+      const recordPath = join(dir, 'question-prior.json');
+      writeQuestionRecord(recordPath, { question_id: 'question-prior' });
+      const stateModule = new URL('../state.js', import.meta.url).href;
+      let answered = false;
+      let accepted = '';
+      const superseded = await supersedeLiveQuestionsForSession(cwd, 'sess-dedupe', (args) => {
+        if (args[0] === 'list-panes' && !answered) {
+          answered = true;
+          execFileSync(process.execPath, ['--input-type=module', '-e', `
+            import { submitQuestionAnswerById } from ${JSON.stringify(stateModule)};
+            await submitQuestionAnswerById(${JSON.stringify(cwd)}, 'question-prior', {
+              answer: { kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'] },
+            }, { sessionId: 'sess-dedupe', closeQuestionRenderer: () => true });
+          `]);
+          accepted = readFileSync(recordPath, 'utf8');
+        }
+        assert.notEqual(args[0], 'kill-pane', 'The superseding caller must not close an answered renderer');
+        return '0\t%41\n';
+      });
+      assert.equal(answered, true);
+      assert.equal(JSON.parse(accepted).status, 'answered');
+      assert.deepEqual(superseded, []);
+      assert.equal(readFileSync(recordPath, 'utf8'), accepted);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildQuestionUiTmuxArgs', () => {
+  const recordPath = '/repo/.omx/state/sessions/s1/questions/question-1.json';
+
+  it('passes env via tmux -e flags on real tmux (no cmux)', () => {
+    const args = buildQuestionUiTmuxArgs(recordPath, {
+      cwd: '/repo',
+      sessionId: 's1',
+      returnTarget: '%11',
+      underCmux: false,
+    });
+    assert.ok(args.includes('-e'));
+    assert.ok(args.includes('OMX_SESSION_ID=s1'));
+    assert.ok(args.includes('OMX_QUESTION_RETURN_TARGET=%11'));
+    assert.ok(args.includes('OMX_QUESTION_RETURN_TRANSPORT=tmux-send-keys'));
+    // tmux execs the command argv directly, so command tokens stay raw/unquoted.
+    assert.ok(args.includes(process.execPath));
+    assert.equal(args.includes('export'), false);
+    assert.equal(args.includes('&&'), false);
+    assert.equal(args.some((token) => /^'.*'$/.test(token)), false);
+  });
+
+  it('delivers env via a single shell-neutral env-prefixed command and never emits a bare -e under cmux', () => {
+    const args = buildQuestionUiTmuxArgs(recordPath, {
+      cwd: '/repo',
+      sessionId: 's1',
+      returnTarget: '%11',
+      underCmux: true,
+    });
+    // A single shell-command argument: stays correct on both the cmux shim and a
+    // real tmux that inherits cmux env vars (single arg -> run via the shell).
+    assert.equal(args.length, 1);
+    const command = args[0];
+    // `env` keeps it shell-neutral (works in fish/zsh/sh); no POSIX-only `export`/`&&`.
+    assert.match(command, /^env /);
+    assert.equal(command.includes('export'), false);
+    assert.equal(command.includes('&&'), false);
+    assert.equal(command.startsWith('-e'), false);
+    assert.equal(command.includes(' -e '), false);
+    assert.ok(command.includes("OMX_SESSION_ID='s1'"));
+    assert.ok(command.includes("OMX_QUESTION_RETURN_TARGET='%11'"));
+    assert.ok(command.includes("OMX_QUESTION_RETURN_TRANSPORT='tmux-send-keys'"));
+    // The executable env runs is the real command (quoted node), never `-e`.
+    assert.ok(command.includes(`'tmux-send-keys' '${process.execPath}' `));
+    assert.ok(command.endsWith(`'${recordPath}'`));
+  });
+
+  it('single-quotes values containing =, % and spaces so they survive the cmux shell command', () => {
+    const trickyReturnTarget = 'pane=%5 with spaces';
+    const trickySessionId = 'sess=a%b c';
+    const args = buildQuestionUiTmuxArgs(recordPath, {
+      cwd: '/repo',
+      sessionId: trickySessionId,
+      returnTarget: trickyReturnTarget,
+      underCmux: true,
+    });
+    const command = args[0];
+    // `=`, `%`, and spaces round-trip intact inside single quotes.
+    assert.match(command, /^env /);
+    assert.ok(command.includes(`OMX_SESSION_ID='${trickySessionId}'`));
+    assert.ok(command.includes(`OMX_QUESTION_RETURN_TARGET='${trickyReturnTarget}'`));
+    assert.equal(command.includes(' -e '), false);
+  });
+
+  it('escapes embedded single quotes in env values under cmux', () => {
+    const args = buildQuestionUiTmuxArgs(recordPath, {
+      cwd: '/repo',
+      sessionId: "a'b=c",
+      underCmux: true,
+    });
+    // POSIX single-quote escaping: a'b=c -> 'a'\''b=c'
+    assert.ok(args[0].includes("OMX_SESSION_ID='a'\\''b=c'"));
+  });
+
+  it('omits the env prefix entirely when there are no env vars under cmux', () => {
+    const args = buildQuestionUiTmuxArgs(recordPath, { cwd: '/repo', underCmux: true });
+    assert.equal(args.length, 1);
+    assert.equal(args[0].startsWith('env '), false);
+    assert.equal(args[0].includes('export'), false);
+    assert.equal(args[0].includes('&&'), false);
+    assert.ok(args[0].startsWith(`'${process.execPath}' `));
+  });
+});
+
+describe('launchQuestionRenderer under cmux', () => {
+  it('drops bare -e and exports env so the cmux split pane runs the real command', async () => {
     const calls: string[][] = [];
-    const sleeps: number[] = [];
-    const ok = injectQuestionAnswerToPane(
-      '%11',
+    const result = await launchQuestionRenderer(
       {
-        kind: 'option',
-        value: 'proceed',
-        selected_labels: ['Proceed'],
-        selected_values: ['proceed'],
+        cwd: '/repo',
+        recordPath: '/repo/.omx/state/sessions/s1/questions/question-cmux.json',
+        sessionId: 's1',
+        env: {
+          TMUX: '/tmp/tmux-demo',
+          TMUX_PANE: '%11',
+          CMUX_SOCKET_PATH: '/tmp/cmux.sock',
+        } as NodeJS.ProcessEnv,
       },
-      (args) => {
-        calls.push(args);
-        return '';
-      },
-      (ms) => {
-        sleeps.push(ms);
+      {
+        strategy: 'inside-tmux',
+        execTmux: (args) => {
+          calls.push(args);
+          if (args[0] === 'display-message' && args.includes('#{pane_height}')) return '40\n';
+          if (args[0] === 'display-message') return '1\n';
+          if (args[0] === 'split-window') return '%55\n';
+          if (args[0] === 'list-panes') return '0\t%55\n';
+          return '';
+        },
+        sleepSync: () => {},
       },
     );
 
-    assert.equal(ok, true);
-    assert.deepEqual(calls, buildSendPaneArgvs('%11', '[omx question answered] proceed', true));
-    assert.deepEqual(sleeps, [120, 100]);
-    assert.equal(calls.some((argv) => argv.includes('Enter')), false);
-  });
-
-  it('injects all batch answers back into the requester pane', () => {
-    const calls: string[][] = [];
-    const sleeps: number[] = [];
-    const ok = injectQuestionAnswersToPane(
-      '%11',
-      [
-        {
-          question_id: 'first',
-          answer: {
-            kind: 'option',
-            value: 'a',
-            selected_labels: ['A'],
-            selected_values: ['a'],
-          },
-        },
-        {
-          question_id: 'second',
-          answer: {
-            kind: 'option',
-            value: 'd',
-            selected_labels: ['D'],
-            selected_values: ['d'],
-          },
-        },
-      ],
-      (args) => {
-        calls.push(args);
-        return '';
-      },
-      (ms) => {
-        sleeps.push(ms);
-      },
-    );
-
-    assert.equal(ok, true);
-    assert.deepEqual(calls, buildSendPaneArgvs('%11', '[omx question answered] first: a; second: d', true));
-    assert.deepEqual(sleeps, [120, 100]);
+    assert.equal(result.target, '%55');
+    const splitCall = calls.find((call) => call[0] === 'split-window');
+    assert.ok(splitCall);
+    // cwd (-c) and pane flags are preserved exactly as on real tmux.
+    assert.ok(splitCall.includes('-c'));
+    assert.ok(splitCall.includes('/repo'));
+    assert.ok(splitCall.includes('-P'));
+    // No bare `-e` leaks into the cmux pane command (the original bug).
+    assert.equal(splitCall.includes('-e'), false);
+    // The pane command is a single shell-neutral env-prefixed shell-command argument.
+    const paneCommand = splitCall[splitCall.length - 1];
+    assert.match(paneCommand, /^env /);
+    assert.equal(paneCommand.includes(' -e '), false);
+    assert.equal(paneCommand.includes('export'), false);
+    assert.ok(paneCommand.includes("OMX_SESSION_ID='s1'"));
+    assert.ok(paneCommand.includes("OMX_QUESTION_RETURN_TARGET='%11'"));
+    // env runs the real command (quoted node), never `-e`.
+    assert.ok(paneCommand.includes(`'${process.execPath}' `));
   });
 });

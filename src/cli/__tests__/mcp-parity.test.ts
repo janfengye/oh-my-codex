@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir as osTmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { afterEach, describe, it, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { mcpParityCommand } from "../mcp-parity.js";
+import { writeSessionStart } from "../../hooks/session.js";
+import { getWikiDir } from "../../wiki/storage.js";
+
+const tmpdir = (): string => realpathSync(osTmpdir());
 
 const originalLog = console.log;
 
@@ -18,6 +25,30 @@ function captureLogs(): string[] {
     logs.push(args.map((arg) => String(arg)).join(" "));
   };
   return logs;
+}
+
+async function writeOwnerEvidenceTmux(cwd: string, ownerSessionId: string, canonicalSessionId: string): Promise<string> {
+  const fakeBinDir = join(cwd, "fake-bin");
+  const tmuxPath = join(fakeBinDir, "tmux");
+  await mkdir(fakeBinDir, { recursive: true });
+  await writeFile(
+    tmuxPath,
+    `#!/usr/bin/env bash
+set -eu
+case "\${1:-}" in
+display-message) printf '%s\n' "omx-owner-evidence" ;;
+show-option|show-options)
+case "\${@: -1}" in
+@omx_pane_instance_id) printf '%s\n' "${ownerSessionId}" ;;
+@omx_instance_id) printf '%s\n' "${canonicalSessionId}" ;;
+esac
+;;
+esac
+`,
+    "utf-8",
+  );
+  await chmod(tmuxPath, 0o755);
+  return fakeBinDir;
 }
 
 describe("mcpParityCommand", () => {
@@ -95,6 +126,97 @@ describe("mcpParityCommand", () => {
     } finally {
       if (typeof previousDisable === "string") process.env.OMX_STATE_SERVER_DISABLE_AUTO_START = previousDisable;
       else delete process.env.OMX_STATE_SERVER_DISABLE_AUTO_START;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unmatched implicit owner environment state writes", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-mcp-parity-unmatched-owner-"));
+    const logs = captureLogs();
+    const previousSessionId = process.env.OMX_SESSION_ID;
+
+    try {
+      const stateDir = join(cwd, ".omx", "state");
+      await writeSessionStart(cwd, "native-unmatched-id", { nativeSessionId: "native-unmatched-id" });
+      process.env.OMX_SESSION_ID = "omx-unmatched-id";
+
+      await mcpParityCommand("state", [
+        "write",
+        "--input",
+        JSON.stringify({
+          mode: "ralplan",
+          active: true,
+          current_phase: "planning",
+          workingDirectory: cwd,
+        }),
+        "--json",
+      ]);
+
+      assert.match(
+        logs.pop() ?? "",
+        /Cannot resolve writable state scope: OMX_SESSION_ID does not match the live session recorded in session\.json\./,
+      );
+      assert.equal(existsSync(join(stateDir, "sessions", "native-unmatched-id", "ralplan-state.json")), false);
+      assert.equal(existsSync(join(stateDir, "sessions", "omx-unmatched-id", "ralplan-state.json")), false);
+    } finally {
+      if (typeof previousSessionId === "string") process.env.OMX_SESSION_ID = previousSessionId;
+      else delete process.env.OMX_SESSION_ID;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("converges owner-present env state writes on the canonical native session", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-mcp-parity-owner-session-"));
+    const logs = captureLogs();
+    const previousSessionId = process.env.OMX_SESSION_ID;
+    const previousTmux = process.env.TMUX;
+    const previousTmuxPane = process.env.TMUX_PANE;
+    const previousPath = process.env.PATH;
+
+    try {
+      const canonicalSessionId = "native-id";
+      const ownerSessionId = "omx-owner-id";
+      process.env.OMX_SESSION_ID = ownerSessionId;
+      const stateDir = join(cwd, ".omx", "state");
+      await writeSessionStart(cwd, canonicalSessionId, {
+        nativeSessionId: canonicalSessionId,
+        ownerOmxSessionId: ownerSessionId,
+        ownerAliasVerified: true,
+        tmuxSessionName: "omx-owner-evidence",
+        tmuxPaneId: "%owner",
+      });
+      const fakeBinDir = await writeOwnerEvidenceTmux(cwd, ownerSessionId, canonicalSessionId);
+      process.env.TMUX = "/tmp/omx-owner";
+      process.env.TMUX_PANE = "%owner";
+      process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+
+      await mcpParityCommand("state", [
+        "write",
+        "--input",
+        JSON.stringify({
+          mode: "ralplan",
+          active: true,
+          current_phase: "planning",
+          workingDirectory: cwd,
+        }),
+        "--json",
+      ]);
+
+      const writeResult = JSON.parse(logs.pop() || "{}") as { path?: string };
+      assert.equal(
+        writeResult.path,
+        join(stateDir, "sessions", canonicalSessionId, "ralplan-state.json"),
+      );
+      assert.equal(existsSync(join(stateDir, "sessions", ownerSessionId, "ralplan-state.json")), false);
+    } finally {
+      if (typeof previousSessionId === "string") process.env.OMX_SESSION_ID = previousSessionId;
+      else delete process.env.OMX_SESSION_ID;
+      if (typeof previousTmux === "string") process.env.TMUX = previousTmux;
+      else delete process.env.TMUX;
+      if (typeof previousTmuxPane === "string") process.env.TMUX_PANE = previousTmuxPane;
+      else delete process.env.TMUX_PANE;
+      if (typeof previousPath === "string") process.env.PATH = previousPath;
+      else delete process.env.PATH;
       await rm(cwd, { recursive: true, force: true });
     }
   });
@@ -252,8 +374,61 @@ describe("mcpParityCommand", () => {
       ]);
       const queryResult = JSON.parse(logs.pop() || "[]") as Array<{ page?: { filename?: string } }>;
       assert.equal(queryResult[0]?.page?.filename, "runtime-notes.md");
+      const wikiLog = await readFile(join(getWikiDir(cwd), "log.md"), "utf8");
+      assert.match(wikiLog, /Query "sessionstart"/);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
+  });
+});
+
+describe("code-intel CLI diagnostics", { skip: process.platform === "win32" }, () => {
+  async function runDiagnostics(t: TestContext, npxScript: string) {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-code-intel-cli-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await writeFile(join(cwd, "tsconfig.json"), '{"extends":"./missing-base.json","compilerOptions":{"types":[]}}');
+    await writeFile(join(cwd, "index.ts"), "export const value = 1;\n");
+    await writeFile(join(cwd, "npx"), npxScript, { mode: 0o755 });
+
+    const omx = fileURLToPath(new URL("../omx.js", import.meta.url));
+    const result = spawnSync(process.execPath, [
+      omx, "code-intel", "lsp_diagnostics_directory", "--input", JSON.stringify({ directory: cwd }), "--json",
+    ], {
+      cwd,
+      env: { ...process.env, PATH: [cwd, dirname(process.execPath), process.env.PATH].join(delimiter) },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.ifError(result.error);
+    return result;
+  }
+
+  it("reports global compiler errors in JSON with exit code 0", async (t) => {
+    const tsc = fileURLToPath(new URL("../../../node_modules/typescript/bin/tsc", import.meta.url));
+    const result = await runDiagnostics(t, `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process");
+const compiler = spawnSync(process.execPath, [${JSON.stringify(tsc)}, ...process.argv.slice(3)], { stdio: "inherit" });
+if (compiler.error) throw compiler.error;
+process.exitCode = compiler.status ?? 1;
+`);
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.totalErrors, 1);
+    assert.equal(payload.totalWarnings, 0);
+    assert.equal(payload.fileCount, 0);
+    assert.deepEqual(payload.diagnosticsByFile, {});
+    const [{ message, ...diagnostic }] = payload.globalDiagnostics;
+    assert.deepEqual(diagnostic, { severity: "error", code: "TS5083" });
+    assert.match(message, /Cannot read file .*missing-base\.json/);
+  });
+
+  it("reports a backend error in JSON with exit code 1", async (t) => {
+    const result = await runDiagnostics(t, "#!/bin/sh\nprintf '%s\\n' 'fixture backend unavailable' >&2\nexit 42\n");
+
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    const payload = JSON.parse(result.stdout);
+    assert.match(payload.error, /TypeScript diagnostics backend exited with code 42: fixture backend unavailable/);
+    assert.equal("totalErrors" in payload, false);
   });
 });

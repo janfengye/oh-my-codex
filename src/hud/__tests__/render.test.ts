@@ -1,6 +1,6 @@
 import { describe, it, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderHud } from '../render.js';
+import { getHudRenderMaxLines, renderHud } from '../render.js';
 import type { HudRenderContext } from '../types.js';
 import { setColorEnabled } from '../colors.js';
 
@@ -29,6 +29,7 @@ function emptyCtx(): HudRenderContext {
     ralplan: null,
     deepInterview: null,
     autoresearch: null,
+    codeReview: null,
     ultraqa: null,
     team: null,
     metrics: null,
@@ -59,6 +60,43 @@ describe('renderHud – empty context', () => {
 });
 
 // ── Version ───────────────────────────────────────────────────────────────────
+
+describe('renderHud – stacked native agents', () => {
+  it('keeps one live native agent per row below the HUD header in every preset', () => {
+    mock.method(Date, 'now', () => Date.parse('2026-11-25T07:00:40.000Z'));
+    const ctx = {
+      ...emptyCtx(),
+      nativeAgents: [
+        { name: 'Banach', role: 'explore', firstSeenAt: '2026-11-25T07:00:00.000Z' },
+        { name: 'Euler', role: 'executor', scope: 'HUD ownership', firstSeenAt: '2026-11-25T07:00:30.000Z' },
+      ],
+    };
+    assert.equal(getHudRenderMaxLines(ctx), 4);
+    for (const preset of ['minimal', 'focused', 'full'] as const) {
+      const lines = stripSgr(renderHud(ctx, preset, { maxWidth: 64 })).split('\n');
+      assert.match(lines[0], /agents:2/);
+      assert.match(lines[1], /Banach.*explore.*40s/);
+      assert.match(lines[2], /Euler.*executor.*10s.*HUD ownership/);
+      assert.ok(lines.every(line => line.length <= 64));
+    }
+  });
+
+  it('retains Team workers and fits native rows or overflow in the same height budget', () => {
+    const ctx = {
+      ...emptyCtx(),
+      team: { active: true, workers: [{ name: 'worker-1', state: 'working' as const }] },
+      nativeAgents: [{ name: 'Banach' }, { name: 'Euler' }],
+    };
+    const normal = stripSgr(renderHud(ctx, 'focused', { maxWidth: 36 })).split('\n');
+    assert.match(normal[1], /worker-1 working/);
+    assert.match(normal[2], /Banach/);
+    assert.match(normal[3], /Euler/);
+    const compact = stripSgr(renderHud(ctx, 'focused', { maxWidth: 36, maxLines: 3 })).split('\n');
+    assert.equal(compact.length, 3);
+    assert.match(compact[1], /worker-1 working/);
+    assert.match(compact[2], /\+2 agents/);
+  });
+});
 
 describe('renderHud – version', () => {
   it('strips the "v" prefix from a semver version', () => {
@@ -92,6 +130,70 @@ describe('renderHud – gitBranch', () => {
   it('omits the branch element when null', () => {
     const result = renderHud(emptyCtx(), 'focused');
     assert.ok(!result.includes('main'));
+  });
+});
+
+// ── GitGuardex finish ─────────────────────────────────────────────────────────────
+
+describe('renderHud – GitGuardex finish', () => {
+  it('renders the current finish step in every preset', () => {
+    const ctx = {
+      ...emptyCtx(),
+      guardexFinish: {
+        active: true as const,
+        stage: 'ci',
+        state: 'running',
+        index: 6,
+        total: 8,
+        label: 'CI checks',
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    for (const preset of ['minimal', 'focused', 'full'] as const) {
+      assert.ok(stripSgr(renderHud(ctx, preset)).includes('gx:6/8 ci'));
+    }
+  });
+
+  it('advances review animation at the one-second watch cadence', () => {
+    const ctx = {
+      ...emptyCtx(),
+      guardexFinish: {
+        active: true as const,
+        stage: 'review',
+        state: 'running',
+        index: 4,
+        total: 8,
+        label: 'AI review',
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    mock.method(Date, 'now', () => 0);
+    const first = stripSgr(renderHud(ctx, 'focused'));
+    mock.restoreAll();
+    mock.method(Date, 'now', () => 1000);
+    const second = stripSgr(renderHud(ctx, 'focused'));
+
+    assert.match(first, /gx:4\/8 review [◐◓◑◒]/u);
+    assert.match(second, /gx:4\/8 review [◐◓◑◒]/u);
+    assert.notEqual(first, second);
+  });
+
+  it('does not animate a settled review phase', () => {
+    const ctx = {
+      ...emptyCtx(),
+      guardexFinish: {
+        active: true as const,
+        stage: 'review',
+        state: 'complete',
+        index: 4,
+        total: 8,
+        label: 'AI review',
+        updatedAt: new Date().toISOString(),
+      },
+    };
+
+    assert.equal(stripSgr(renderHud(ctx, 'focused')).includes('◐'), false);
   });
 });
 
@@ -195,6 +297,62 @@ describe('renderHud – autoresearch', () => {
   });
 });
 
+// ── Code review ───────────────────────────────────────────────────────────────
+
+describe('renderHud – code-review', () => {
+  it('renders code-review with the current phase', () => {
+    const ctx = { ...emptyCtx(), codeReview: { active: true, current_phase: 'running' } };
+    const result = renderHud(ctx, 'focused');
+    assert.ok(result.includes(`${GREEN}code-review:running${RESET}`));
+  });
+
+  it('suppresses duplicate late autopilot code-review status', () => {
+    const ctx = {
+      ...emptyCtx(),
+      autopilot: { active: true, current_phase: 'code-review' },
+      codeReview: { active: true, current_phase: 'autopilot', source: 'autopilot' as const },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('autopilot:code-review'));
+    assert.equal(result.includes('code-review:running'), false);
+  });
+
+  it('drops mismatched autopilot-derived late gate labels', () => {
+    const ctx = {
+      ...emptyCtx(),
+      autopilot: { active: true, current_phase: 'code-review' },
+      codeReview: { active: true, current_phase: 'autopilot', source: 'autopilot' as const },
+      ultraqa: { active: true, current_phase: 'autopilot', source: 'autopilot' as const },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('autopilot:code-review'));
+    assert.equal(result.includes('qa:autopilot'), false);
+    assert.equal(result.includes('autopilot:ultraqa'), false);
+  });
+
+  it('keeps autopilot visible when only a mismatched derived late gate exists', () => {
+    const ctx = {
+      ...emptyCtx(),
+      autopilot: { active: true, current_phase: 'code-review' },
+      ultraqa: { active: true, current_phase: 'autopilot', source: 'autopilot' as const },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('autopilot:code-review'));
+    assert.equal(result.includes('qa:autopilot'), false);
+  });
+
+  it('keeps canonical code-review distinct from an autopilot late phase', () => {
+    const ctx = {
+      ...emptyCtx(),
+      autopilot: { active: true, current_phase: 'code-review' },
+      codeReview: { active: true, current_phase: 'planning', source: 'canonical-skill' as const },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('autopilot:code-review'));
+    assert.ok(result.includes('code-review:planning'));
+  });
+});
+
 // ── Ultraqa ───────────────────────────────────────────────────────────────────
 
 describe('renderHud – ultraqa', () => {
@@ -203,11 +361,185 @@ describe('renderHud – ultraqa', () => {
     const result = renderHud(ctx, 'focused');
     assert.ok(result.includes(`${GREEN}qa:diagnose${RESET}`));
   });
+
+  it('suppresses duplicate late autopilot ultraqa status', () => {
+    const ctx = {
+      ...emptyCtx(),
+      autopilot: { active: true, current_phase: 'ultraqa' },
+      ultraqa: { active: true, current_phase: 'autopilot', source: 'autopilot' as const },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('autopilot:ultraqa'));
+    assert.equal(result.includes('qa:autopilot'), false);
+  });
 });
 
 // ── Team ──────────────────────────────────────────────────────────────────────
 
 describe('renderHud – team', () => {
+  it('colors reported working agents green', () => {
+    const ctx = { ...emptyCtx(), team: { active: true, workers: [{ name: 'worker-1', state: 'working' as const }] } };
+    assert.ok(renderHud(ctx, 'focused').includes(`${GREEN}worker-1 working${RESET}`));
+  });
+
+  it('aligns worker columns despite different names, states, roles, and missing task IDs', () => {
+    const ctx = { ...emptyCtx(), team: { active: true, workers: [
+      { name: 'worker-1', state: 'working' as const, taskId: '2', role: 'executor', paneId: '%9' },
+      { name: 'worker-15', state: 'blocked' as const, role: 'verifier', paneId: '%100' },
+      { name: 'reviewer', state: 'idle' as const, taskId: '123', role: 'reviewer', paneId: '%11' },
+    ] } };
+    const rows = stripSgr(renderHud(ctx, 'focused', { maxWidth: 100 })).split('\n').slice(1);
+    assert.equal(rows.length, 3);
+    const separators = rows.map(row => [...row.matchAll(/\|/g)].map(match => match.index));
+    assert.deepEqual(separators[0], separators[1]);
+    assert.deepEqual(separators[1], separators[2]);
+    assert.equal(rows[0].indexOf('working'), rows[1].indexOf('blocked'));
+    assert.equal(rows[1].indexOf('blocked'), rows[2].indexOf('idle'));
+  });
+
+  it('shows every worker on its own live-status row, including a fifteen-worker team', () => {
+    const workers = Array.from({ length: 15 }, (_, i) => ({
+      name: `worker-${i + 1}`,
+      role: 'executor',
+      state: 'working' as const,
+      taskId: String(i + 1),
+      paneId: `%${i + 10}`,
+    }));
+    const ctx = { ...emptyCtx(), team: { active: true, team_name: 'checkout', agent_count: 15, workers } };
+    for (const preset of ['minimal', 'focused', 'full'] as const) {
+      const lines = stripSgr(renderHud(ctx, preset, { maxWidth: 80 })).split('\n');
+      assert.equal(getHudRenderMaxLines(ctx), 17);
+      for (const worker of workers) {
+        assert.equal(lines.filter(line => new RegExp(`${worker.name}\\s+working`).test(line)).length, 1);
+        assert.ok(lines.some(line => line.includes(`task:${worker.taskId} `) && line.includes(worker.paneId)));
+      }
+      assert.ok(lines.every(line => line.length <= 80));
+    }
+  });
+
+  it('refreshes worker states and drops the roster after the team stops', () => {
+    const team = { active: true, team_name: 'checkout', workers: [{ name: 'worker-1', state: 'working' as const }] };
+    assert.ok(stripSgr(renderHud({ ...emptyCtx(), team }, 'focused')).includes('worker-1 working'));
+    const updated = { ...team, workers: [{ name: 'worker-1', state: 'done' as const }] };
+    const result = stripSgr(renderHud({ ...emptyCtx(), team: updated }, 'focused'));
+    assert.ok(result.includes('worker-1 done'));
+    assert.ok(!result.includes('worker-1 working'));
+    assert.ok(!renderHud({ ...emptyCtx(), team: { ...updated, active: false } }, 'focused').includes('worker-1'));
+    assert.equal(getHudRenderMaxLines({ team: null, ultragoal: null }), 2);
+  });
+
+  it('bounds roster rows and reports overflow when a caller explicitly limits height', () => {
+    const ctx = {
+      ...emptyCtx(),
+      team: {
+        active: true,
+        workers: Array.from({ length: 15 }, (_, i) => ({ name: `worker-${i + 1}`, state: 'unknown' as const })),
+      },
+    };
+    const lines = stripSgr(renderHud(ctx, 'focused', { maxWidth: 48, maxLines: 4 })).split('\n');
+    assert.equal(lines.length, 4);
+    assert.ok(lines[3].includes('+13 workers'));
+    assert.ok(lines.every(line => line.length <= 48));
+  });
+
+  it('keeps status and task visible before optional metadata on narrow panes', () => {
+    const ctx = { ...emptyCtx(), team: { active: true, workers: [{
+      name: 'worker-15', state: 'blocked' as const, taskId: '42',
+      role: 'very-long-specialist-role', paneId: '%123',
+    }] } };
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 48 }));
+    assert.ok(result.includes('worker-15 blocked | task:42'));
+    assert.ok(result.split('\n').every(line => line.length <= 48));
+  });
+
+  it('budgets identity, full status, and task before optional columns at 16 and 24 columns', () => {
+    const workers = [
+      { name: 'worker-20', state: 'blocked' as const, taskId: '42', role: 'executor', paneId: '%123' },
+      { name: 'very-long-worker-name', state: 'draining' as const, taskId: '17', role: 'long-specialist-role' },
+      { name: 'worker-1', state: 'idle' as const },
+    ];
+    for (const maxWidth of [16, 24]) {
+      const rows = stripSgr(renderHud({ ...emptyCtx(), team: { active: true, workers } }, 'focused', { maxWidth })).split('\n').slice(1);
+      assert.equal(rows.length, 3);
+      assert.match(rows[0], /blocked.*(?:task:|#)42/);
+      assert.match(rows[1], /draining.*(?:task:|#)17/);
+      assert.match(rows[2], /idle/);
+      assert.ok(rows.every(row => row.length <= maxWidth));
+      assert.ok(rows.every(row => !row.includes('executor') && !row.includes('pane:')));
+      assert.equal(rows[0].indexOf('blocked'), rows[1].indexOf('draining'));
+    }
+  });
+
+  it('keeps the team name alongside the worker count in every preset', () => {
+    const ctx = {
+      ...emptyCtx(),
+      version: '0.21.3',
+      gitBranch: 'open-seo/main',
+      team: { active: true, team_name: 'recodee-one-fifteen', agent_count: 15 },
+    };
+    for (const preset of ['minimal', 'focused', 'full'] as const) {
+      const result = stripSgr(renderHud(ctx, preset));
+      assert.ok(result.startsWith('[OMX#0.21.3] team:recodee-one-fifteen (15 workers) | open-seo/main'));
+    }
+  });
+
+  it('keeps team identity ahead of long repository labels in narrow panes', () => {
+    const ctx = {
+      ...emptyCtx(),
+      gitBranch: 'repository/feature/' + 'long-branch-'.repeat(20),
+      team: { active: true, team_name: 'checkout', agent_count: 3 },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 48, maxLines: 1 }));
+    assert.ok(result.startsWith('[OMX] team:checkout (3 workers)'));
+    assert.ok(result.length <= 48);
+  });
+
+  it('sanitizes team names and omits invalid worker counts', () => {
+    for (const count of [0, -1, 1.5, NaN, Infinity]) {
+      const ctx = {
+        ...emptyCtx(),
+        team: { active: true, team_name: '  my\nteam\t  ', agent_count: count },
+      };
+      const result = stripSgr(renderHud(ctx, 'focused'));
+      assert.equal(result, '[OMX] team:myteam');
+    }
+  });
+
+  it('does not show inactive teams', () => {
+    const ctx = { ...emptyCtx(), team: { active: false, team_name: 'finished', agent_count: 3 } };
+    assert.ok(!renderHud(ctx, 'focused').includes('team:'));
+  });
+
+  it('includes the team name once in the combined ultragoal summary', () => {
+    const ctx = {
+      ...emptyCtx(),
+      team: { active: true, team_name: 'checkout', agent_count: 3 },
+      ultragoal: {
+        active: true,
+        total: 2,
+        complete: 1,
+        pending: 0,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+      },
+    };
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('ultragoal 1/2 + team:checkout (3 workers)'));
+    const crowded = { ...ctx, gitBranch: 'long-repository/'.repeat(12),
+      ralph: { active: true, iteration: 2, max_iterations: 10 },
+      ultrawork: { active: true }, autopilot: { active: true, current_phase: 'implementing' },
+      ralplan: { active: true, current_phase: 'consensus' },
+    };
+    for (const preset of ['minimal', 'focused', 'full'] as const) {
+      const narrow = stripSgr(renderHud(crowded, preset, { maxWidth: 55, maxLines: 3 }));
+      assert.ok(narrow.startsWith('[OMX] ultragoal 1/2 + team:checkout (3 workers)'), narrow);
+    }
+    assert.equal(result.split('team:checkout').length - 1, 1);
+  });
+
   it('renders agent count when count > 0', () => {
     const ctx = { ...emptyCtx(), team: { active: true, agent_count: 3 } };
     const result = renderHud(ctx, 'focused');
@@ -237,6 +569,387 @@ describe('renderHud – team', () => {
   it('omits team when null', () => {
     const result = renderHud(emptyCtx(), 'focused');
     assert.ok(!result.includes('team'));
+  });
+});
+
+// ── Ultragoal ────────────────────────────────────────────────────────────────
+
+describe('renderHud – ultragoal', () => {
+  it('uses a distinct accent for the current ultragoal only', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 2,
+        complete: 0,
+        pending: 1,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+        activeGoal: {
+          id: 'G001-active',
+          title: 'Active goal highlight',
+          objective: 'highlight current goal',
+          status: 'in_progress',
+          index: 1,
+        },
+        nextGoals: [{
+          id: 'G002-next',
+          title: 'Next goal',
+          objective: 'lower priority',
+          status: 'pending',
+          index: 2,
+        }],
+      },
+    };
+
+    const result = renderHud(ctx, 'focused', { maxWidth: 220, maxLines: 3 });
+
+    assert.ok(result.includes('\x1b[35mG001-active: Active goal highlight\x1b[0m'));
+    assert.ok(!result.includes('\x1b[35mG002-next'));
+  });
+
+  it('preserves the current ultragoal accent under constrained-width truncation', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 2,
+        complete: 0,
+        pending: 1,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+        activeGoal: {
+          id: 'G001-active',
+          title: 'Active goal highlight that must stay accented',
+          objective: 'highlight current goal',
+          status: 'in_progress',
+          index: 1,
+        },
+        nextGoals: [{
+          id: 'G002-next',
+          title: 'Lower priority next goal that may be truncated',
+          objective: 'lower priority',
+          status: 'pending',
+          index: 2,
+        }],
+      },
+    };
+
+    const result = renderHud(ctx, 'focused', { maxWidth: 80, maxLines: 6 });
+
+    assert.ok(result.includes('\x1b[35m'), 'active goal accent should survive width truncation');
+    assert.ok(stripSgr(result).split('\n').length <= 3);
+  });
+
+  it('clamps active ultragoal output to the adaptive max even when callers request more lines', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ralplan: { active: true, current_phase: 'review' },
+      ultraqa: { active: true, current_phase: 'adversarial-e2e' },
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 2,
+        complete: 0,
+        pending: 1,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+        activeGoal: {
+          id: 'G001-active',
+          title: 'Active HUD work',
+          objective: 'keep active summary compact',
+          status: 'in_progress',
+          index: 1,
+        },
+      },
+    };
+
+    const result = renderHud(ctx, 'focused', { maxWidth: 40, maxLines: 6 });
+
+    assert.ok(result.split('\n').length <= 3);
+  });
+
+  it('renders active ultragoal progress and title in English', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 5,
+        complete: 2,
+        pending: 2,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 5,
+        activeGoal: {
+          id: 'G003-tests',
+          title: 'HUD progress display',
+          objective: 'show active ultragoal objective in OMX HUD',
+          status: 'in_progress',
+          index: 3,
+        },
+      },
+      metrics: { total_turns: 12, session_turns: 12, last_activity: '' },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused'));
+
+    assert.ok(result.includes('ultragoal 2/5 ▶ G003-tests: HUD progress display'));
+    assert.ok(!result.includes('objective: show active ultragoal objective in OMX HUD'));
+    assert.ok(!result.includes('목표'));
+  });
+
+  it('omits ultragoal when null', () => {
+    const result = renderHud(emptyCtx(), 'focused');
+    assert.ok(!result.includes('ultragoal'));
+  });
+
+  it('defaults no-ultragoal rendering to the compact line budget', () => {
+    const result = renderHud({
+      ...emptyCtx(),
+      gitBranch: 'feature/adaptive-hud-line-budget-with-a-very-long-name',
+      ralplan: { active: true, current_phase: 'consensus-complete' },
+      ultraqa: { active: true, current_phase: 'adversarial-verification' },
+      metrics: { total_turns: 100, session_turns: 12, last_activity: '', session_total_tokens: 125000 },
+      hudNotify: { turn_count: 12, last_turn_at: new Date().toISOString() },
+      session: { session_id: 'sess', started_at: new Date().toISOString() },
+    }, 'focused', { maxWidth: 80 });
+
+    assert.ok(!stripSgr(result).includes('ultragoal'));
+    assert.ok(result.split('\n').length <= 2);
+  });
+
+  it('combines active ultragoal and team into one non-duplicated focused summary', () => {
+    const ctx = {
+      ...emptyCtx(),
+      team: { active: true, agent_count: 4, team_name: 'hud-fix' },
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 4,
+        complete: 1,
+        pending: 2,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 4,
+        activeGoal: {
+          id: 'G002-team-hud',
+          title: 'Fix combined HUD rendering',
+          objective: 'avoid duplicate ultragoal and team HUD summaries',
+          status: 'in_progress',
+          index: 2,
+        },
+      },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 220, maxLines: 3 }));
+
+    assert.equal((result.match(/team:hud-fix \(4 workers\)/g) ?? []).length, 1);
+    assert.equal((result.match(/ultragoal 1\/4/g) ?? []).length, 1);
+    assert.ok(result.includes('ultragoal 1/4 + team:hud-fix (4 workers) ▶ G002-team-hud: Fix combined HUD rendering'));
+    assert.ok(!result.includes(' | team:hud-fix (4 workers) | ultragoal'));
+    assert.ok(result.split('\n').length <= 3);
+  });
+
+  it('omits completed ultragoal plans instead of showing stale progress', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: false,
+        status: 'complete',
+        total: 2,
+        complete: 2,
+        pending: 0,
+        inProgress: 0,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+      },
+    };
+
+    const result = renderHud(ctx, 'focused');
+    assert.ok(!result.includes('ultragoal'));
+  });
+
+  it('truncates long ultragoal objectives', () => {
+    const longObjective = 'show active ultragoal objective in OMX HUD '.repeat(8);
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 1,
+        complete: 0,
+        pending: 0,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 1,
+        activeGoal: {
+          id: '',
+          title: '',
+          objective: longObjective,
+          status: 'in_progress',
+          index: 1,
+        },
+      },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused'));
+    assert.ok(result.includes('objective: show active ultragoal objective in OMX HUD'));
+    assert.ok(result.includes('…'));
+    assert.ok(!result.includes(longObjective));
+  });
+
+  it('keeps long ultragoal title/objective summaries compact without duplicate ellipses', () => {
+    const repeatedText = 'Build example component with helper, install example package and app package on the target';
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 6,
+        complete: 0,
+        pending: 5,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 6,
+        activeGoal: {
+          id: 'G004-example-long-goal-id',
+          title: `${repeatedText}...`,
+          objective: `${repeatedText}, run diagnostics, and collect logs`,
+          status: 'in_progress',
+          index: 4,
+        },
+      },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 120, maxLines: 3 }));
+
+    assert.ok(result.includes('ultragoal 0/6 ▶ G004-example-long-goal-id: Build example component with helper…'));
+    assert.ok(!result.includes('objective:'));
+    assert.ok(!result.includes('...'));
+    assert.ok(!result.includes('……'));
+    assert.ok(result.split('\n').length <= 3);
+  });
+
+  it('renders active ultragoal and omits lower-priority pending items to protect compactness', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ralplan: { active: true, current_phase: 'review' },
+      ultraqa: { active: true, current_phase: 'adversarial-e2e' },
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 5,
+        complete: 1,
+        pending: 3,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 5,
+        activeGoal: {
+          id: 'G002-active',
+          title: 'Active HUD status',
+          objective: 'show three active workflow statuses in the OMX HUD without clipping',
+          status: 'in_progress',
+          index: 2,
+        },
+        nextGoals: [
+          {
+            id: 'G003-next',
+            title: 'Next verification item',
+            objective: 'verify the HUD pane',
+            status: 'pending',
+            index: 3,
+          },
+          {
+            id: 'G004-qa',
+            title: 'Run UltraQA matrix',
+            objective: 'exercise adversarial scenarios',
+            status: 'pending',
+            index: 4,
+          },
+          {
+            id: 'G005-docs',
+            title: 'Document compact summary',
+            objective: 'document behavior',
+            status: 'pending',
+            index: 5,
+          },
+        ],
+      },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 260, maxLines: 6 }));
+
+    assert.ok(result.startsWith('[OMX]'));
+    assert.ok(result.includes('ralplan:review'));
+    assert.ok(result.includes('qa:adversarial-e2e'));
+    assert.ok(result.includes('G002-active: Active HUD status'));
+    assert.ok(!result.includes('G003-next: Next verification item (pending)'));
+    assert.ok(!result.includes('G004-qa: Run UltraQA matrix (pending)'));
+    assert.ok(!result.includes('G005-docs: Document compact summary (pending)'));
+    assert.ok(result.split('\n').length <= 3);
+  });
+
+  it('renders fewer pending ultragoal items without empty separators', () => {
+    const ctx = {
+      ...emptyCtx(),
+      ultragoal: {
+        active: true,
+        status: 'in_progress',
+        total: 2,
+        complete: 0,
+        pending: 1,
+        inProgress: 1,
+        failed: 0,
+        reviewBlocked: 0,
+        needsUserDecision: 0,
+        progressTotal: 2,
+        activeGoal: {
+          id: 'G001-active',
+          title: 'Active HUD work',
+          objective: 'keep active summary compact',
+          status: 'in_progress',
+          index: 1,
+        },
+        nextGoals: [{
+          id: 'G002-next',
+          title: 'Only next item',
+          objective: 'handle fewer pending goals',
+          status: 'pending',
+          index: 2,
+        }],
+      },
+    };
+
+    const result = stripSgr(renderHud(ctx, 'focused', { maxWidth: 180, maxLines: 3 }));
+
+    assert.ok(result.includes('G001-active: Active HUD work'));
+    assert.ok(!result.includes('G002-next: Only next item (pending)'));
+    assert.ok(!result.includes(' ·  · '));
+    assert.ok(!result.includes('objective:'));
   });
 });
 
@@ -615,7 +1328,7 @@ describe('renderHud – wrapping', () => {
     assert.ok(result.split('\n').length <= 5);
   });
 
-  it('caps wrapped HUD output at the requested max line count', () => {
+  it('caps wrapped HUD output at the adaptive no-ultragoal line count', () => {
     const ctx = {
       ...emptyCtx(),
       gitBranch: 'feature/very-long-branch-name',
@@ -639,7 +1352,7 @@ describe('renderHud – wrapping', () => {
       hudNotify: { last_turn_at: new Date().toISOString(), turn_count: 12 },
     };
     const result = stripSgr(renderHud(ctx, 'full', { maxWidth: 22, maxLines: 3 }));
-    assert.equal(result.split('\n').length, 3);
+    assert.equal(result.split('\n').length, 2);
     assert.ok(result.includes('…'));
   });
 });

@@ -2,11 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildTmuxSessionName } from '../../cli/index.js';
 import { handleTmuxInjection, resolvePaneTarget } from '../../scripts/notify-hook/tmux-injection.js';
+import { defaultProcessInspectionProvider } from '../session.js';
 
 const NOTIFY_HOOK_SCRIPT = new URL('../../../dist/scripts/notify-hook.js', import.meta.url);
 
@@ -77,45 +77,28 @@ function withPatchedEnv<T>(patch: Record<string, string>, run: () => Promise<T>)
 }
 
 
-function readLinuxStartTicks(pid: number): number | null {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
-    const commandEnd = stat.lastIndexOf(')');
-    if (commandEnd === -1) return null;
-    const remainder = stat.slice(commandEnd + 1).trim();
-    const fields = remainder.split(/\s+/);
-    if (fields.length <= 19) return null;
-    const startTicks = Number(fields[19]);
-    return Number.isFinite(startTicks) ? startTicks : null;
-  } catch {
-    return null;
-  }
-}
-
-function readLinuxCmdline(pid: number): string | null {
-  try {
-    const raw = readFileSync(`/proc/${pid}/cmdline`);
-    const text = raw.toString('utf-8').replace(/\0+/g, ' ').trim();
-    return text.length > 0 ? text : null;
-  } catch {
-    return null;
-  }
+function fixtureProcessIdentity(pid: number) {
+  const observation = defaultProcessInspectionProvider.observeProcess(pid, process.platform);
+  assert.equal(observation.kind, 'identity', `expected process identity observation for pid ${pid}`);
+  assert.equal(observation.identity.platform, process.platform, `expected ${process.platform} process identity for pid ${pid}`);
+  return observation.identity;
 }
 
 async function writeManagedSessionState(stateDir: string, cwd: string, sessionId: string): Promise<void> {
+  const processIdentity = fixtureProcessIdentity(process.pid);
   await writeJson(join(stateDir, 'session.json'), {
     session_id: sessionId,
     started_at: new Date().toISOString(),
     cwd,
     pid: process.pid,
     platform: process.platform,
-    pid_start_ticks: readLinuxStartTicks(process.pid),
-    pid_cmdline: readLinuxCmdline(process.pid),
+    identity_schema_version: 2,
+    process_identity: processIdentity,
   });
 }
 
 describe('notify-hook tmux target healing', () => {
-  it('falls back to global mode state when scoped session has no allowed active mode', async () => {
+  it('does not fall back to global mode state when scoped session has no allowed active mode', async () => {
     await withTempWorkingDir(async (cwd) => {
       const omxDir = join(cwd, '.omx');
       const stateDir = join(omxDir, 'state');
@@ -180,6 +163,21 @@ if [[ "$cmd" == "display-message" ]]; then
   echo "bad display target: $target / $format" >&2
   exit 1
 fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
+fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
 fi
@@ -214,8 +212,8 @@ exit 1
       }
 
       const hookState = await readJson<Record<string, unknown>>(hookStatePath);
-      assert.equal(hookState.last_reason, 'injection_sent');
-      assert.equal(hookState.total_injections, 1);
+      assert.equal(hookState.last_reason, 'mode_not_allowed');
+      assert.equal(hookState.total_injections ?? 0, 0);
     });
   });
 
@@ -303,6 +301,21 @@ if [[ "$cmd" == "display-message" ]]; then
     exit 0
   fi
 fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
+fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
 fi
@@ -381,6 +394,7 @@ set -eu
 cmd="$1"
 shift || true
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   target=""
   while (($#)); do
     case "$1" in
@@ -435,6 +449,26 @@ if [[ "$cmd" == "display-message" ]]; then
   fi
   echo "bad display target: $target / $format" >&2
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -524,6 +558,7 @@ if [[ "$cmd" == "list-sessions" ]]; then
   exit 0
 fi
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   target=""
   while (($#)); do
     case "$1" in
@@ -574,6 +609,26 @@ if [[ "$cmd" == "display-message" ]]; then
   if [[ "$format" == "#{pane_id}" && "$target" == "%42" ]]; then echo "%42"; exit 0; fi
   if [[ "$format" == "#S" && "$target" == "%42" ]]; then echo "${wrongSessionName}"; exit 0; fi
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   [[ "$*" == *"%99"* ]]
@@ -675,6 +730,21 @@ if [[ "$cmd" == "display-message" ]]; then
   if [[ "$format" == "#S" && "$target" == "%42" ]]; then echo "${wrongSessionName}"; exit 0; fi
   exit 1
 fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
+fi
 if [[ "$cmd" == "send-keys" ]]; then
   echo "send-keys must not run" >&2
   exit 1
@@ -747,6 +817,7 @@ set -eu
 cmd="$1"
 shift || true
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   target=""
   while (($#)); do
     case "$1" in
@@ -801,6 +872,21 @@ if [[ "$cmd" == "display-message" ]]; then
   fi
   echo "bad display target: $target / $format" >&2
   exit 1
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -970,6 +1056,7 @@ set -eu
 cmd="$1"
 shift || true
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   all=false
   target=""
   while (($#)); do
@@ -1013,8 +1100,36 @@ if [[ "$cmd" == "display-message" ]]; then
     echo "${cwd}"
     exit 0
   fi
+  if [[ "$format" == "#{pane_current_command}" && "$target" == "%42" ]]; then
+    echo "codex"
+    exit 0
+  fi
+  if [[ "$format" == "#{pane_start_command}" && "$target" == "%42" ]]; then
+    echo "codex"
+    exit 0
+  fi
   echo "bad display target: $target / $format" >&2
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -1101,8 +1216,9 @@ if [[ "$cmd" == "display-message" ]]; then
     esac
   done
   if [[ "$format" == "#{pane_current_command}" && "$target" == "%99" ]]; then
-    echo "node"
+    echo "codex"
     exit 0
+
   fi
   if [[ "$format" == "#{pane_id}" && "$target" == "%77" ]]; then
     echo "%77"
@@ -1135,6 +1251,7 @@ if [[ "$cmd" == "display-message" ]]; then
   exit 1
 fi
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   target=""
   while (($#)); do
     case "$1" in
@@ -1147,6 +1264,26 @@ if [[ "$cmd" == "list-panes" ]]; then
     exit 0
   fi
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -1250,6 +1387,15 @@ if [[ "$cmd" == "display-message" ]]; then
     echo "${cwd}"
     exit 0
   fi
+  if [[ "$format" == "#{pane_current_command}" && "$target" == "%99" ]]; then
+    echo "codex"
+    exit 0
+  fi
+  if [[ "$format" == "#{pane_start_command}" && "$target" == "%99" ]]; then
+    echo "codex"
+    exit 0
+  fi
+
   if [[ "$format" == "#S" && "$target" == "%99" ]]; then
     echo "${managedSessionName}"
     exit 0
@@ -1258,8 +1404,29 @@ if [[ "$cmd" == "display-message" ]]; then
   exit 1
 fi
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   echo "can't find session" >&2
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -1361,6 +1528,21 @@ if [[ "$cmd" == "display-message" ]]; then
   echo "bad display target: $target / $format" >&2
   exit 1
 fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
+fi
 if [[ "$cmd" == "send-keys" ]]; then
   echo "unexpected send-keys to stale mode pane" >&2
   exit 1
@@ -1447,6 +1629,21 @@ if [[ "$cmd" == "display-message" ]]; then
   if [[ "$format" == "#S" && "$target" == "%42" ]]; then echo "unowned-session"; exit 0; fi
   echo "bad display target: $target / $format" >&2
   exit 1
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   echo "unexpected send-keys without OMX owner" >&2
@@ -1538,6 +1735,21 @@ if [[ "$cmd" == "display-message" ]]; then
   if [[ "$format" == "#{window_id}" && "$target" == "%42" ]]; then echo "@wrong"; exit 0; fi
   echo "bad display target: $target / $format" >&2
   exit 1
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   echo "unexpected send-keys to wrong window" >&2
@@ -1637,8 +1849,24 @@ if [[ "$cmd" == "display-message" ]]; then
   exit 1
 fi
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   echo "can't find session" >&2
   exit 1
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   echo "unexpected send-keys" >&2
@@ -1746,6 +1974,10 @@ if [[ "$cmd" == "display-message" ]]; then
     echo "codex"
     exit 0
   fi
+  if [[ "$format" == "#{pane_start_command}" && "$target" == "%99" ]]; then
+    echo "codex"
+    exit 0
+  fi
   if [[ "$format" == "#{pane_in_mode}" && "$target" == "%99" ]]; then
     echo "0"
     exit 0
@@ -1754,8 +1986,28 @@ if [[ "$cmd" == "display-message" ]]; then
   exit 1
 fi
 if [[ "$cmd" == "list-panes" ]]; then
+  if [[ " $* " == *" -a "* ]]; then printf '%s\t%s\t%s\n' '%42' '0' '4242' '%77' '0' '4277' '%99' '0' '4299'; exit 0; fi
   echo "can't find session" >&2
   exit 1
+fi
+if [[ "$cmd" == "capture-pane" ]]; then
+  printf "› ready\n"
+  exit 0
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
+  exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
@@ -1835,6 +2087,10 @@ exit 1
 set -eu
 cmd="$1"
 shift || true
+if [[ "$cmd" == "list-panes" && " $* " == *" -a "* ]]; then
+  printf '%s\t%s\t%s\n' '%42' '0' '4242'
+  exit 0
+fi
 if [[ "$cmd" == "display-message" ]]; then
   target=""
   format=""
@@ -1850,6 +2106,10 @@ if [[ "$cmd" == "display-message" ]]; then
     exit 0
   fi
   if [[ "$format" == "#{pane_current_command}" && "$target" == "%42" ]]; then
+    echo "codex"
+    exit 0
+  fi
+  if [[ "$format" == "#{pane_start_command}" && "$target" == "%42" ]]; then
     echo "codex"
     exit 0
   fi
@@ -1869,6 +2129,21 @@ if [[ "$cmd" == "capture-pane" ]]; then
 Working...
 • Running tests (3m 12s • esc to interrupt)
 EOF
+  exit 0
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${cwd}/tmux-buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${cwd}/tmux-buffer" ]]; then cat "${cwd}/tmux-buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${cwd}/tmux-buffer"
   exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then

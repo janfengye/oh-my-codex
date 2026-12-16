@@ -21,7 +21,20 @@ import { sendWorkerMessage, broadcastWorkerMessage } from '../runtime.js';
 import { drainPendingTeamDispatch } from '../../scripts/notify-hook/team-dispatch.js';
 import { teamCommand } from '../../cli/team.js';
 
+const EXACT_GLOBAL_PANE_PROOF_COMMAND = 'list-panes -a -F #{pane_id}\t#{pane_dead}\t#{pane_pid}';
+
+function assertExactPaneProofBeforeTargetEffect(tmuxLog: string, paneId: string): void {
+  const commands = tmuxLog.trim().split('\n').filter(Boolean);
+  const effectIndex = commands.findIndex((command) => command.startsWith(`send-keys -t ${paneId} `));
+  assert.ok(effectIndex >= 0, `expected send-keys target effect for ${paneId}`);
+  assert.ok(
+    commands.slice(0, effectIndex).includes(EXACT_GLOBAL_PANE_PROOF_COMMAND),
+    `expected exact global pane proof before send-keys for ${paneId}`,
+  );
+}
+
 function buildFakeTmux(tmuxLogPath: string): string {
+  const bufferPath = `${tmuxLogPath}.buffer`;
   return `#!/usr/bin/env bash
 set -eu
 echo "$@" >> "${tmuxLogPath}"
@@ -30,6 +43,30 @@ shift || true
 if [[ "$cmd" == "capture-pane" ]]; then
   printf "› ready\\n"
   exit 0
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${bufferPath}"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${bufferPath}" ]]; then
+    cat "${bufferPath}"
+  fi
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${bufferPath}"
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  exit 0
+fi
+if [[ "$cmd" == "show-option" ]]; then
+  if [[ "$*" == *"@omx_team_pane_owner_id" ]]; then
+    echo "delivery-smoke-owner"
+    exit 0
+  fi
+  exit 1
 fi
 if [[ "$cmd" == "display-message" ]]; then
   target=""
@@ -76,7 +113,11 @@ if [[ "$cmd" == "send-keys" ]]; then
   exit 0
 fi
 if [[ "$cmd" == "list-panes" ]]; then
-  printf '%%10\t111\n%%11\t112\n%%12\t113\n%%95\t195\n'
+  if [[ "$#" -eq 3 && "$1" == "-a" && "$2" == "-F" && "$3" == "#{pane_id}\t#{pane_dead}\t#{pane_pid}" ]]; then
+    printf '%%10\t0\t111\n%%11\t0\t112\n%%12\t0\t113\n%%95\t0\t195\n%%96\t0\t196\n'
+  else
+    printf '%%10\t111\n%%11\t112\n%%12\t113\n%%95\t195\n%%96\t196\n'
+  fi
   exit 0
 fi
 exit 0
@@ -106,10 +147,10 @@ function writeJson(file, value) {
 }
 function nowIso() { return new Date().toISOString(); }
 if (argv[0] === 'schema') {
-  process.stdout.write(JSON.stringify({ schema_version: 1, commands: ['acquire-authority','renew-authority','queue-dispatch','mark-notified','mark-delivered','mark-failed','request-replay','capture-snapshot'], events: [], transport: 'tmux' }) + '\\n');
+  process.stdout.write(JSON.stringify({ schema_version: 1, capabilities: ['team-mailbox-scope-v1'], commands: ['acquire-authority','renew-authority','queue-dispatch','mark-notified','mark-delivered','mark-failed','remove-dispatch-records','request-replay','capture-snapshot'], events: [], transport: 'tmux' }) + '\\n');
   process.exit(0);
 }
-if (argv[0] !== 'exec') process.exit(1);
+if (argv[0] !== 'exec' && argv[0] !== 'exec-scoped') process.exit(1);
 const command = JSON.parse(argv[1] || '{}');
 const dir = stateDir();
 const dispatchPath = path.join(dir, 'dispatch.json');
@@ -117,9 +158,16 @@ const mailboxPath = path.join(dir, 'mailbox.json');
 const dispatch = readJson(dispatchPath, { records: [] });
 const mailbox = readJson(mailboxPath, { records: [] });
 const timestamp = nowIso();
+  if (command.command === 'CaptureSnapshot') {
+    writeJson(dispatchPath, dispatch);
+    process.stdout.write(JSON.stringify({ event: 'SnapshotCaptured' }) + '\\n');
+    process.exit(0);
+  }
 switch (command.command) {
   case 'QueueDispatch':
     dispatch.records.push({ request_id: command.request_id, target: command.target, status: 'pending', created_at: timestamp, notified_at: null, delivered_at: null, failed_at: null, reason: null, metadata: command.metadata ?? null });
+    writeJson(path.join(dir, 'events.json'), []);
+    writeJson(path.join(dir, 'dispatch-seen.json'), { schema_version: 2, ledger_epoch: 1, request_ids: dispatch.records.map((record) => record.request_id) });
     writeJson(dispatchPath, dispatch);
     process.stdout.write(JSON.stringify({ event: 'DispatchQueued', request_id: command.request_id, target: command.target }) + '\\n');
     process.exit(0);
@@ -145,12 +193,19 @@ switch (command.command) {
     process.exit(0);
   }
   case 'CreateMailboxMessage':
-    mailbox.records.push({ message_id: command.message_id, from_worker: command.from_worker, to_worker: command.to_worker, body: command.body, created_at: timestamp, notified_at: null, delivered_at: null });
+    mailbox.records.push({ team_name: command.team_name, message_id: command.message_id, from_worker: command.from_worker, to_worker: command.to_worker, body: command.body, created_at: timestamp, notified_at: null, delivered_at: null });
     writeJson(mailboxPath, mailbox);
     process.stdout.write(JSON.stringify({ event: 'MailboxMessageCreated', message_id: command.message_id, from_worker: command.from_worker, to_worker: command.to_worker }) + '\\n');
     process.exit(0);
   case 'MarkMailboxNotified': {
-    const record = mailbox.records.find((entry) => entry.message_id === command.message_id);
+    const candidates = mailbox.records.filter((entry) => entry.message_id === command.message_id);
+    const scoped = candidates.filter((entry) => command.team_name != null && entry.team_name === command.team_name);
+    const record = scoped.length === 1
+      ? scoped[0]
+      : scoped.length === 0 && candidates.length === 1 && candidates[0]?.team_name == null
+        ? candidates[0]
+        : null;
+    if (!record) process.exit(1);
     if (record) {
       record.notified_at = timestamp;
       writeJson(mailboxPath, mailbox);
@@ -159,7 +214,14 @@ switch (command.command) {
     process.exit(0);
   }
   case 'MarkMailboxDelivered': {
-    const record = mailbox.records.find((entry) => entry.message_id === command.message_id);
+    const candidates = mailbox.records.filter((entry) => entry.message_id === command.message_id);
+    const scoped = candidates.filter((entry) => command.team_name != null && entry.team_name === command.team_name);
+    const record = scoped.length === 1
+      ? scoped[0]
+      : scoped.length === 0 && candidates.length === 1 && candidates[0]?.team_name == null
+        ? candidates[0]
+        : null;
+    if (!record) process.exit(1);
     if (record) {
       record.delivered_at = timestamp;
       writeJson(mailboxPath, mailbox);
@@ -231,14 +293,29 @@ async function withBridgeFixture<T>(cwd: string, fn: (runtimePath: string) => Pr
 }
 
 async function configurePaneIds(teamName: string, cwd: string, leaderPaneId: string, workerPaneIds: Record<string, string>): Promise<void> {
+  const panePids: Record<string, number> = {
+    '%10': 111,
+    '%11': 112,
+    '%12': 113,
+    '%95': 195,
+    '%96': 196,
+  };
   const config = await readTeamConfig(teamName, cwd);
   assert.ok(config, 'missing team config');
   if (!config) throw new Error('missing team config');
   config.leader_pane_id = leaderPaneId;
-  config.workers = config.workers.map((worker) => ({
-    ...worker,
-    pane_id: workerPaneIds[worker.name] ?? worker.pane_id,
-  }));
+  config.leader_pane_pid = panePids[leaderPaneId];
+  config.hud_pane_id = '%96';
+  config.hud_pane_pid = 196;
+  config.tmux_pane_owner_id = 'delivery-smoke-owner';
+  config.workers = config.workers.map((worker) => {
+    const paneId = workerPaneIds[worker.name] ?? worker.pane_id;
+    return {
+      ...worker,
+      pane_id: paneId,
+      pid: panePids[paneId],
+    };
+  });
   await saveTeamConfig(config, cwd);
 }
 
@@ -320,7 +397,10 @@ describe('team message delivery end-to-end smoke tests', () => {
         assert.equal(result.status, 0, result.stderr || result.stdout);
 
         const tmuxLog = await readFile(tmuxLogPath, 'utf-8');
-        assert.match(tmuxLog, /send-keys -t %95 -l Team worker-leader-fallback:/);
+        assert.match(tmuxLog, /set-buffer -b omx-pane-input-.* -- Team worker-leader-fallback:/);
+        assert.match(tmuxLog, /show-buffer -b omx-pane-input-/);
+        assert.match(tmuxLog, /send-keys -t %95 C-u/);
+        assert.match(tmuxLog, /paste-buffer -t %95 -b omx-pane-input-.* -p -d/);
         assert.match(tmuxLog, /msg\(s\) pending|msg\(s\) for leader/);
       });
     } finally {
@@ -353,10 +433,8 @@ describe('team message delivery end-to-end smoke tests', () => {
         assert.equal(workerMessages.filter((message) => message.notified_at).length, 3);
 
         const requests = await listDispatchRequests('worker-leader-concurrent', cwd, { kind: 'mailbox', to_worker: 'leader-fixed' });
-        const workerMessageIds = new Set(workerMessages.map((message) => message.message_id));
-        const workerRequests = requests.filter((request) => request.message_id && workerMessageIds.has(request.message_id));
-        assert.equal(workerRequests.length, 3);
-        assert.equal(workerRequests.filter((request) => request.status === 'notified').length, 3);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0]?.status, 'notified');
       });
     } finally {
       await cleanup();
@@ -381,6 +459,7 @@ describe('team message delivery end-to-end smoke tests', () => {
 
         const tmuxLog = await readFile(tmuxLogPath, 'utf-8');
         assert.match(tmuxLog, /send-keys -t %10/);
+        assertExactPaneProofBeforeTargetEffect(tmuxLog, '%10');
       });
     } finally {
       await cleanup();
@@ -390,7 +469,7 @@ describe('team message delivery end-to-end smoke tests', () => {
   it('leader -> worker: broadcast fans out to every worker mailbox and notification path', async () => {
     const { cwd, cleanup } = await setupTeam('leader-broadcast', 3);
     try {
-      await withFakeTmux(cwd, async () => {
+      await withFakeTmux(cwd, async (tmuxLogPath) => {
         await configurePaneIds('leader-broadcast', cwd, '%95', {
           'worker-1': '%10',
           'worker-2': '%11',
@@ -408,6 +487,10 @@ describe('team message delivery end-to-end smoke tests', () => {
         const requests = await listDispatchRequests('leader-broadcast', cwd, { kind: 'mailbox' });
         assert.equal(requests.length, 3);
         assert.equal(requests.filter((request) => request.status === 'notified').length, 3);
+        const tmuxLog = await readFile(tmuxLogPath, 'utf-8');
+        for (const paneId of ['%10', '%11', '%12']) {
+          assertExactPaneProofBeforeTargetEffect(tmuxLog, paneId);
+        }
       });
     } finally {
       await cleanup();
@@ -481,16 +564,13 @@ describe('team message delivery end-to-end smoke tests', () => {
           injector: async () => ({ ok: true, transport: 'hook', reason: 'injected_for_test' }),
         });
 
-        const mailboxCompat = JSON.parse(await readFile(join(cwd, '.omx', 'state', 'mailbox.json'), 'utf-8')) as { records: Array<{ message_id: string }> };
-        assert.equal(mailboxCompat.records.some((record) => record.message_id === messageId), true);
-
         const mailbox = await listMailboxMessages('cli-bridge-send', 'worker-1', cwd);
         const message = mailbox.find((entry) => entry.message_id === messageId);
-        assert.ok(message, 'expected CLI-created message in canonical mailbox view');
-        assert.ok(message?.notified_at, 'expected TS hook path to persist notified_at');
+        assert.ok(message, 'expected CLI-created message in the canonical mailbox view');
 
-        const requests = await listDispatchRequests('cli-bridge-send', cwd, { kind: 'mailbox', to_worker: 'worker-1' });
-        assert.equal(requests[0]?.status, 'notified');
+        const request = (await listDispatchRequests('cli-bridge-send', cwd, { kind: 'mailbox', to_worker: 'worker-1' }))[0];
+        assert.equal(request?.status, 'notified');
+        assert.ok(request?.notified_at, 'expected dispatch state to expose the notification timestamp');
         assert.equal(existsSync(runtimePath), true);
       });
     } finally {
@@ -601,10 +681,11 @@ describe('team message delivery end-to-end smoke tests', () => {
 
         const mailbox = await listMailboxMessages('hook-bridge-success', 'worker-1', cwd);
         assert.equal(mailbox.length, 1);
-        assert.ok(mailbox[0]?.notified_at, 'bridge success path should preserve notified_at in canonical view');
+        assert.ok(mailbox[0]?.message_id, 'expected bridge-authored message in the canonical mailbox view');
 
         const request = (await listDispatchRequests('hook-bridge-success', cwd, { kind: 'mailbox', to_worker: 'worker-1' }))[0];
         assert.equal(request?.status, 'notified');
+        assert.ok(request?.notified_at, 'expected dispatch state to expose the notification timestamp');
       });
     } finally {
       await cleanup();
@@ -707,6 +788,7 @@ describe('team message delivery end-to-end smoke tests', () => {
 
         const tmuxLog = await readFile(tmuxLogPath, 'utf-8');
         assert.match(tmuxLog, /send-keys -t %10/);
+        assertExactPaneProofBeforeTargetEffect(tmuxLog, '%10');
         assert.equal(existsSync(join(cwd, '.omx', 'state', 'mailbox.json')), false, 'bridge compat mailbox should not be created when bridge is disabled');
       });
     } finally {

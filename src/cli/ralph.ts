@@ -9,6 +9,10 @@ import {
   buildFollowupStaffingPlan,
   resolveAvailableAgentTypes,
 } from '../team/followup-planner.js';
+import {
+  LEADER_CONDUCTOR_BLOCK,
+  LEADER_CONDUCTOR_REUSE_AND_LEDGER_GUIDANCE,
+} from '../leader/contract.js';
 
 export const RALPH_HELP = `omx ralph - Launch Codex with ralph persistence mode active
 
@@ -241,9 +245,15 @@ export function buildRalphAppendInstructions(
   return [
     '<ralph_native_subagents>',
     'You are in OMX Ralph persistence mode.',
+    'Conductor philosophy:',
+    LEADER_CONDUCTOR_BLOCK,
+    LEADER_CONDUCTOR_REUSE_AND_LEDGER_GUIDANCE,
     `Primary task: ${task}`,
     'Parallelism guidance:',
     '- Prefer Codex native subagents for independent parallel subtasks.',
+    '- When the native surface exposes `agent_type` role routing, every Codex native subagent dispatch MUST set `agent_type` to an installed OMX role; choose the narrowest role (for example `executor`, `architect`, `code-reviewer`, `debugger`, or `test-engineer`) and never omit `agent_type` for generic OMX work.',
+    '- When it reports `role_routing_unavailable` and adapted Ralplan authority is requested, do not fabricate `agent_type`; run `omx ralplan preflight --json` and stop on `unsupported_documented_leader_proof`. Ordinary work remains under its own workflow gates. Never fake the role via a prompt label or infer authority from session/thread/pointer/transcript/cwd state.',
+    '- When preserving legacy Ralph tier intent on a native subagent dispatch, use `reasoning_effort` instead of `tier`: LOW -> `low`, STANDARD -> `medium`, THOROUGH -> `xhigh`.',
     '- Treat `.omx/state/subagent-tracking.json` as the native subagent activity ledger for this session.',
     '- Do not declare the task complete, and do not transition into final verification/completion, while active native subagent threads are still running.',
     '- Before closing a verification wave, confirm that active native subagent threads have drained.',
@@ -314,7 +324,7 @@ export async function ralphCommand(args: string[]): Promise<void> {
     staffing_allocations: staffingPlan.allocations,
     native_subagents_enabled: true,
     native_subagent_tracking_path: '.omx/state/subagent-tracking.json',
-    native_subagent_policy: 'Parallel Codex subagents are allowed for independent work, but phase completion must wait for active native subagent threads to finish.',
+    native_subagent_policy: 'When the native surface exposes agent_type role routing, each parallel Codex dispatch must set agent_type to an installed OMX role and never omit it for OMX work. When it reports role_routing_unavailable and adapted Ralplan authority is requested, do not fabricate agent_type; run omx ralplan preflight --json and stop on unsupported_documented_leader_proof. Ordinary work remains under its own workflow gates. Never fake the role via a prompt label or inferred identity. Phase completion must wait for active native subagent threads to finish.',
     goal_mode_integration: 'codex-goal-tools',
     goal_mode_policy: 'Use get_goal for active objective discovery and update_goal only after a prompt-to-artifact completion audit proves the objective is achieved.',
     deslop_enabled: !noDeslop,

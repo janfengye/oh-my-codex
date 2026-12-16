@@ -1,42 +1,69 @@
+import { createHash, randomBytes } from 'crypto';
+
+
 import { join, resolve, dirname } from 'path';
-import { existsSync, appendFileSync, mkdirSync } from 'fs';
-import { mkdir, readdir, readFile, writeFile } from 'fs/promises';
+import { existsSync, appendFileSync, mkdirSync, readFileSync } from 'fs';
+
+import { mkdir, readdir, readFile, rm, writeFile, lstat, link, rename } from 'fs/promises';
 import { performance } from 'perf_hooks';
 import { spawn, spawnSync, type ChildProcessByStdio } from 'child_process';
 import type { Writable } from 'stream';
+import { isDeepStrictEqual } from 'node:util';
 import {
   sanitizeTeamName,
   isTmuxAvailable,
   hasCurrentTmuxClientContext,
   createTeamSession,
+  CreateTeamSessionPartialError,
   buildWorkerProcessLaunchSpec,
+  scrubTeamWorkerHudOwnershipEnv,
   resolveTeamWorkerCli,
+  resolveTeamWorkerCliForResolvedLaunchArgs,
+  assertTeamWorkerCliPolicyCompatibility,
   type TeamWorkerCli,
-  resolveTeamWorkerCliPlan,
   resolveTeamWorkerLaunchMode,
   type TeamSession,
   waitForWorkerReady,
   waitForWorkerReadyAsync,
+  waitForWorkerReadyDetailedAsync,
   dismissTrustPromptIfPresent,
   evaluateStartupDirectTriggerSafety,
   sendToWorker,
   sendToWorkerStdin,
   isWorkerAlive,
   isWorkerPaneOpen,
-  getWorkerPanePid,
-  killWorkerByPaneIdAsync,
+  paneHasOmxInstanceTag,
+  readPaneTeamOwnerTagResult,
   restoreStandaloneHudPane,
+  finalizeRestoredHudCleanupDebtSync,
+  reconcileRestoredHudCleanupDebtSync,
   teardownWorkerPanes,
   unregisterResizeHook,
-  destroyTeamSession,
+  queryDetachedTeamSession,
+  requestDetachedTeamSessionDestroy,
+  queryDetachedSessionLeaderBinding,
   listPaneIds,
   listTeamSessions,
   resolveSharedSessionShutdownTopology,
 } from './tmux-session.js';
 import {
+  createHerdrTeam,
+  destroyHerdrTeam,
+  herdrWorkspaceIdFromPaneId,
+  interruptHerdrWorker,
+  isHerdrBinaryCallable,
+  isHerdrWorkerAlive,
+  submitToHerdrWorker,
+  teardownHerdrWorker,
+  type HerdrWorkerSpawnPlan,
+} from './herdr-session.js';
+import { readExactPaneProofSync, readExactPaneProofsSync, type ExactPaneProof } from './exact-pane.js';
+import { reconcileScaleDownCleanupDebt } from './scaling.js';
+import {
   teamInit as initTeamState,
   DEFAULT_MAX_WORKERS,
   teamReadConfig as readTeamConfig,
+  teamReadConfigSnapshot as readTeamConfigSnapshot,
   teamWriteWorkerIdentity as writeWorkerIdentity,
   teamReadWorkerHeartbeat as readWorkerHeartbeat,
   teamReadWorkerStatus as readWorkerStatus,
@@ -44,8 +71,10 @@ import {
   teamCreateTask as createStateTask,
   teamReadTask as readTask,
   teamListTasks as listTasks,
+  teamListTasksSnapshot as listTasksSnapshot,
   teamUpdateTask as updateTask,
   teamReadManifest as readTeamManifestV2,
+  teamReadManifestSnapshot as readTeamManifestV2Snapshot,
   teamNormalizeGovernance as normalizeTeamGovernance,
   teamNormalizePolicy as normalizeTeamPolicy,
   teamClaimTask as claimTask,
@@ -56,10 +85,13 @@ import {
   teamListMailbox as listMailboxMessages,
   teamMarkMessageDelivered as markMessageDelivered,
   teamMarkMessageNotified as markMessageNotified,
+  teamRetireMailboxMessages as retireTeamMailboxMessages,
   teamEnqueueDispatchRequest as enqueueDispatchRequest,
   teamMarkDispatchRequestNotified as markDispatchRequestNotified,
   teamTransitionDispatchRequest as transitionDispatchRequest,
   teamReadDispatchRequest as readDispatchRequest,
+  teamListDispatchRequests as listDispatchRequests,
+  teamRemoveDispatchRequestsForWorkers as removeDispatchRequestsForWorkers,
   teamCleanup as cleanupTeamState,
   teamSaveConfig as saveTeamConfig,
   teamWriteShutdownRequest as writeShutdownRequest,
@@ -70,6 +102,8 @@ import {
   teamWritePhase as writeTeamPhaseState,
   teamWriteWorkerStatus as writeWorkerStatus,
   writeAtomic,
+  teamWithTaskMembershipBarrier as withTeamTaskMembershipBarrier,
+  teamRemoveDurableFile as removeDurableFile,
   type TeamConfig,
   type WorkerInfo,
   type WorkerHeartbeat,
@@ -82,8 +116,16 @@ import {
   type TeamPolicy,
   type TeamDispatchRequest,
 } from './team-ops.js';
+import { discardTeamNoticesForTeam } from './notice-ledger.js';
 import {
-  queueInboxInstruction,
+  commitTeamMembershipTaskTransaction,
+  teamContinuationRequiredDiagnostic,
+  writeTeamManifestV2 as writeTeamManifestV2State,
+} from './state.js';
+import { publishTerminalTaskEvents } from './state/events.js';
+import { withTeamIntegrationLock } from './state/locks.js';
+import {
+  queueInboxNotification,
   queueDirectMailboxMessage,
   queueBroadcastMailboxMessage,
   waitForDispatchReceipt,
@@ -111,17 +153,20 @@ import {
 } from './worker-bootstrap.js';
 import { buildTeamWorkerGoalInstruction } from './goal-workflow.js';
 import { synthesizeDelegationPlan } from './delegation-policy.js';
+import { coordinationPlansEqual, synthesizeCoordinationPlan, synthesizeCoordinationPlans } from './coordination-protocol.js';
 import { loadRolePrompt } from './role-router.js';
 import { composeRoleInstructionsForRole } from '../agents/native-config.js';
 import { codexPromptsDir } from '../utils/paths.js';
+import { readDirectiveLines } from '../utils/directives.js';
 import { isTerminalPhase, type TeamPhase, type TerminalPhase } from './orchestrator.js';
 import {
-  resolveTeamWorkerLaunchArgs,
+  resolveTeamWorkerLaunchDiagnostics,
   TEAM_LOW_COMPLEXITY_DEFAULT_MODEL,
+  TEAM_WORKER_INHERITED_MODEL_ENV,
   parseTeamWorkerLaunchArgs,
-  splitWorkerLaunchArgs,
   resolveAgentDefaultModel,
   resolveAgentReasoningEffort,
+  shouldHonorAgentRoleModel,
   type TeamReasoningEffort,
 } from './model-contract.js';
 import { resolveCanonicalTeamStateRoot } from './state-root.js';
@@ -132,6 +177,9 @@ import { hasStructuredVerificationEvidence } from '../verification/verifier.js';
 import { buildRebalanceDecisions } from './rebalance-policy.js';
 import { getStatePath } from '../mcp/state-paths.js';
 import { readModeState, updateModeState } from '../modes/base.js';
+import { resolveWorktreeToolContext, worktreeToolContextEnv } from '../utils/worktree-tool-context.js';
+
+export { resolveTeamWorkerCliForResolvedLaunchArgs };
 import {
   buildApprovedTeamHandoffSection,
   buildApprovedTeamExecutionBinding,
@@ -144,7 +192,7 @@ import {
 import {
   readPersistedTeamUltragoalContext,
   renderLeaderOwnedUltragoalContextSection,
-  resolveLeaderOwnedUltragoalContext,
+  resolveLeaderOwnedUltragoalContextOutcome,
   writePersistedTeamUltragoalContext,
 } from './ultragoal-context.js';
 import {
@@ -156,6 +204,14 @@ import {
   type TeamOperationalCommitEntry,
 } from './commit-hygiene.js';
 import {
+  classifyRecordedIdentity,
+  defaultProcessInspectionProvider,
+  type IdentityClassification,
+  type ProcessIdentity as SharedProcessIdentity,
+} from '../hooks/session.js';
+
+import {
+  archiveIgnoredCompletionEvidence,
   assertCleanLeaderWorkspaceForWorkerWorktrees,
   ensureWorktree,
   isGitRepository,
@@ -163,6 +219,7 @@ import {
   planWorktreeTarget,
   removeWorktreeForce,
   rollbackProvisionedWorktrees,
+  replaySubmoduleRecovery,
   type EnsureWorktreeResult,
   type WorktreeMode,
 } from './worktree.js';
@@ -211,12 +268,15 @@ export interface TeamSnapshot {
   };
 }
 
-async function syncRootTeamModeStateOnTerminalPhase(
+async function syncRootTeamModeStateForMonitor(
   teamName: string,
-  phase: TeamPhase | TerminalPhase,
+  phaseState: TeamPhaseState,
+  hasDeliveryDebt: boolean,
   cwd: string,
 ): Promise<void> {
-  if (phase !== 'complete' && phase !== 'failed' && phase !== 'cancelled') return;
+  const phase = phaseState.current_phase;
+  const terminal = isTerminalPhase(phase);
+  if (!terminal && (!hasDeliveryDebt || phaseState.terminal_epoch)) return;
 
   try {
     const localStatePath = join(resolve(cwd), '.omx', 'state', 'team-state.json');
@@ -228,6 +288,17 @@ async function syncRootTeamModeStateOnTerminalPhase(
 
     const stateTeamName = typeof teamState.team_name === 'string' ? teamState.team_name.trim() : '';
     if (stateTeamName && stateTeamName !== teamName) return;
+    if (!terminal) {
+      if (stateTeamName !== teamName || teamState.active !== false
+        || teamState.current_phase !== 'complete' || teamState.terminal_epoch) return;
+      const updates = { active: true, current_phase: phase, completed_at: undefined };
+      if (localTeamState) {
+        await writeFile(localStatePath, JSON.stringify({ ...localTeamState, ...updates }, null, 2), 'utf-8');
+      } else {
+        await updateModeState('team', updates, cwd);
+      }
+      return;
+    }
 
     const alreadySynced = teamState.active === false
       && teamState.current_phase === phase
@@ -302,6 +373,115 @@ async function syncTeamModeStateOnShutdown(
   }
 }
 
+async function mutateShutdownConfig(
+  config: TeamConfig,
+  cwd: string,
+  mutate: (current: TeamConfig) => void,
+): Promise<TeamConfig> {
+  return await withTeamTaskMembershipBarrier(config.name, cwd, async () => {
+    const current = await readTeamConfig(config.name, cwd);
+    if (!current) throw new Error(`shutdown_config_missing:${config.name}`);
+    const baseGeneration = current.config_generation ?? 0;
+    const teamRoot = join(current.team_state_root ?? resolveCanonicalTeamStateRoot(cwd), 'team', current.name);
+    const [currentConfigBytes, currentManifestBytes] = await Promise.all([
+      readFile(join(teamRoot, 'config.json'), 'utf8'),
+      existsSync(join(teamRoot, 'manifest.v2.json')) ? readFile(join(teamRoot, 'manifest.v2.json'), 'utf8') : null,
+    ]);
+    mutate(current);
+    const currentManifest = currentManifestBytes === null ? null : JSON.parse(currentManifestBytes) as Record<string, unknown>;
+    await commitTeamMembershipTaskTransaction(current.name, cwd, {
+      baseGeneration,
+      tasks: [],
+      config: { oldBytes: currentConfigBytes, newBytes: JSON.stringify(current, null, 2) },
+      manifest: {
+        oldBytes: currentManifestBytes,
+        newBytes: currentManifest === null ? null : JSON.stringify({
+          ...currentManifest,
+          // The v2 manifest is what readTeamConfig returns, so worker pane/pid
+          // changes made by a shutdown mutation must land there too.
+          workers: current.workers,
+          hud_pane_id: current.hud_pane_id,
+          hud_pane_pid: current.hud_pane_pid,
+          resize_hook_name: current.resize_hook_name,
+          resize_hook_target: current.resize_hook_target,
+          startup_cleanup_panes: current.startup_cleanup_panes,
+        }, null, 2),
+      },
+    });
+    const committed = await readTeamConfig(current.name, cwd);
+    if (!committed) throw new Error(`shutdown_config_missing_after_commit:${current.name}`);
+    return committed;
+  });
+}
+
+export async function reconcileStartupCleanupPanes(
+  config: TeamConfig,
+  cwd: string,
+): Promise<TeamConfig> {
+  const cleanupPanes = config.startup_cleanup_panes ?? [];
+  if (cleanupPanes.length === 0) return config;
+
+  const teamPaneOwnerId = config.tmux_pane_owner_id?.trim() ?? '';
+  if (!teamPaneOwnerId) throw new Error('startup_cleanup_pane_owner_unavailable:missing_team_owner_id');
+
+  const resolvedPaneIds = new Set<string>();
+  const expectedPanePids: Record<string, number> = {};
+  for (const cleanupPane of cleanupPanes) {
+    if (cleanupPane.pane_id === config.leader_pane_id || cleanupPane.pane_id === config.hud_pane_id) {
+      throw new Error(`startup_cleanup_pane_target_invalid:${cleanupPane.pane_id}`);
+    }
+    const proof = readExactPaneProofSync(cleanupPane.pane_id);
+    if (proof.status === 'gone') {
+      resolvedPaneIds.add(cleanupPane.pane_id);
+      continue;
+    }
+    if (proof.status === 'unavailable') {
+      assertPaneTeardownProofsAvailable('startup_cleanup', [proof]);
+      continue;
+    }
+    if (cleanupPane.pid === null) {
+      throw new Error(`startup_cleanup_pane_pid_missing:${cleanupPane.pane_id}`);
+    }
+    if (proof.pid !== cleanupPane.pid) {
+      throw new Error(`startup_cleanup_pane_identity_changed:${cleanupPane.pane_id}`);
+    }
+    const owner = readPaneTeamOwnerTagResult(cleanupPane.pane_id);
+    if (owner.status === 'error') {
+      throw new Error(`startup_cleanup_pane_owner_unavailable:${cleanupPane.pane_id}:${owner.error}`);
+    }
+    if (owner.status !== 'value' || owner.value !== teamPaneOwnerId) {
+      throw new Error(`startup_cleanup_pane_owner_changed:${cleanupPane.pane_id}`);
+    }
+    expectedPanePids[cleanupPane.pane_id] = cleanupPane.pid;
+  }
+
+  const livePaneIds = Object.keys(expectedPanePids);
+  if (livePaneIds.length > 0) {
+    const teardown = await teardownWorkerPanes(livePaneIds, {
+      leaderPaneId: config.leader_pane_id,
+      hudPaneId: config.hud_pane_id,
+      expectedPanePids,
+      authorizePaneKill: (paneId, proof) => {
+        if (expectedPanePids[paneId] !== proof.pid) return false;
+        const owner = readPaneTeamOwnerTagResult(paneId);
+        return owner.status === 'value' && owner.value === teamPaneOwnerId;
+      },
+    });
+    assertPaneTeardownProofsAvailable('startup_cleanup', teardown.proofUnavailable);
+    for (const paneId of teardown.killedPaneIds) resolvedPaneIds.add(paneId);
+  }
+
+  const nextConfig = await mutateShutdownConfig(config, cwd, (current) => {
+    const unresolved = (current.startup_cleanup_panes ?? [])
+      .filter((cleanupPane) => !resolvedPaneIds.has(cleanupPane.pane_id));
+    current.startup_cleanup_panes = unresolved.length > 0 ? unresolved : undefined;
+  });
+  if ((nextConfig.startup_cleanup_panes?.length ?? 0) > 0) {
+    throw new Error(`startup_cleanup_pane_teardown_failed:${nextConfig.startup_cleanup_panes!.map((pane) => pane.pane_id).join(',')}`);
+  }
+  return nextConfig;
+}
+
 async function assertTeamStartupIsNonDestructive(
   teamName: string,
   cwd: string,
@@ -347,7 +527,33 @@ interface ShutdownOptions {
 
 export interface TeamShutdownSummary {
   commitHygieneArtifacts: TeamCommitHygieneArtifactPaths | null;
+  /** Whether shutdown acted on a canonical team config that existed when the operation began. */
+  configExisted: boolean;
 }
+let terminalEpochStartedHookForTest: ((teamName: string, cwd: string, phase: TeamPhaseState) => Promise<void>) | null = null;
+
+export function setTerminalEpochStartedHookForTest(
+  hook: ((teamName: string, cwd: string, phase: TeamPhaseState) => Promise<void>) | null,
+): void {
+  terminalEpochStartedHookForTest = hook;
+}
+
+let mailboxDeliveryAfterPhase1HookForTest: ((teamName: string, cwd: string) => void | Promise<void>) | null = null;
+
+export function setMailboxDeliveryAfterPhase1HookForTest(
+  hook: ((teamName: string, cwd: string) => void | Promise<void>) | null,
+): void {
+  mailboxDeliveryAfterPhase1HookForTest = hook;
+}
+
+let mailboxDeliveryAfterEnqueueHookForTest: ((teamName: string, cwd: string) => void | Promise<void>) | null = null;
+
+export function setMailboxDeliveryAfterEnqueueHookForTest(
+  hook: ((teamName: string, cwd: string) => void | Promise<void>) | null,
+): void {
+  mailboxDeliveryAfterEnqueueHookForTest = hook;
+}
+
 
 export function applyCreatedInteractiveSessionToConfig(
   config: TeamConfig,
@@ -355,29 +561,62 @@ export function applyCreatedInteractiveSessionToConfig(
   workerPaneIds: Array<string | undefined>,
 ): void {
   config.tmux_session = createdSession.name;
+  config.tmux_session_id = createdSession.tmuxSessionId;
+  config.tmux_session_created = createdSession.tmuxSessionCreated;
   config.leader_pane_id = createdSession.leaderPaneId;
   config.hud_pane_id = createdSession.hudPaneId;
+  config.leader_pane_pid = typeof createdSession.leaderPanePid === 'number' && Number.isSafeInteger(createdSession.leaderPanePid) && createdSession.leaderPanePid > 0
+    ? createdSession.leaderPanePid
+    : null;
+  config.hud_pane_pid = typeof createdSession.hudPanePid === 'number' && Number.isSafeInteger(createdSession.hudPanePid) && createdSession.hudPanePid > 0
+    ? createdSession.hudPanePid
+    : null;
+  config.tmux_pane_owner_id = createdSession.teamPaneOwnerId;
   config.resize_hook_name = createdSession.resizeHookName;
   config.resize_hook_target = createdSession.resizeHookTarget;
+  config.startup_cleanup_panes = createdSession.startupCleanupPanes
+    ?.map(({ paneId, panePid }) => ({ pane_id: paneId, pid: panePid }))
+    .filter(({ pane_id }) => /^%[0-9]+$/.test(pane_id));
+  const paneIdsByIndex = createdSession.workerPaneIdsByIndex;
+  const panePidsByIndex = createdSession.workerPanePidsByIndex;
+  if (paneIdsByIndex) {
+    for (let i = 0; i < paneIdsByIndex.length; i++) {
+      const paneId = paneIdsByIndex[i];
+      if (!paneId) continue;
+      workerPaneIds[i] = paneId;
+      if (config.workers[i]) {
+        config.workers[i].pane_id = paneId;
+        const panePid = panePidsByIndex?.[i];
+        if (typeof panePid === 'number' && Number.isSafeInteger(panePid) && panePid > 0) config.workers[i].pid = panePid;
+
+      }
+    }
+    return;
+  }
+
   for (let i = 0; i < createdSession.workerPaneIds.length; i++) {
     const paneId = createdSession.workerPaneIds[i];
     workerPaneIds[i] = paneId;
     if (config.workers[i]) {
       config.workers[i].pane_id = paneId;
+      const panePid = createdSession.workerPanePidsByIndex?.[i];
+      if (typeof panePid === 'number' && Number.isSafeInteger(panePid) && panePid > 0) config.workers[i].pid = panePid;
     }
   }
 }
 
 function collectShutdownPaneIds(params: {
   config: TeamConfig;
-  livePaneIds?: string[];
+  candidatePaneIds?: string[];
+  includePersistedWorkerPaneIds?: boolean;
   restoredStandaloneHudPaneId?: string | null;
   leaderPaneId?: string | null;
   hudPaneId?: string | null;
 }): string[] {
   const {
     config,
-    livePaneIds = [],
+    candidatePaneIds = [],
+    includePersistedWorkerPaneIds = true,
     restoredStandaloneHudPaneId = null,
     leaderPaneId = config.leader_pane_id,
     hudPaneId = config.hud_pane_id,
@@ -392,8 +631,8 @@ function collectShutdownPaneIds(params: {
 
   const paneIds = new Set<string>();
   for (const paneId of [
-    ...config.workers.map((worker) => worker.pane_id),
-    ...livePaneIds,
+    ...(includePersistedWorkerPaneIds ? config.workers.map((worker) => worker.pane_id) : []),
+    ...candidatePaneIds,
   ]) {
     if (typeof paneId !== 'string') continue;
     const normalized = paneId.trim();
@@ -403,6 +642,84 @@ function collectShutdownPaneIds(params: {
   }
 
   return [...paneIds];
+}
+
+function collectAuthorizedSharedSessionWorkerPaneIds(
+  paneIds: readonly string[],
+  teamPaneOwnerId: string,
+  canonicalWorkerPaneIds: ReadonlySet<string>,
+  initiallyTaggedWorkerPaneIds?: ReadonlySet<string>,
+  authorizedTaggedWorkerPaneIds?: Set<string>,
+): string[] {
+  const expectedOwnerId = teamPaneOwnerId.trim();
+  if (!expectedOwnerId && paneIds.length > 0) {
+    throw new Error('shutdown_shared_session_worker_owner_unavailable:missing_team_owner_id');
+  }
+
+  const authorized = new Set<string>();
+  for (const paneId of paneIds) {
+    const owner = readPaneTeamOwnerTagResult(paneId);
+    if (initiallyTaggedWorkerPaneIds?.has(paneId)
+      && (owner.status !== 'value' || owner.value !== expectedOwnerId)) {
+      throw new Error(`shutdown_shared_session_worker_owner_changed:${paneId}`);
+    }
+    if (owner.status === 'error') {
+      // A read failure is authority ambiguity only for an explicit persisted
+      // worker that topology independently identifies as a worker candidate.
+      if (canonicalWorkerPaneIds.has(paneId)) {
+        throw new Error(`shutdown_shared_session_worker_owner_unavailable:${paneId}:${owner.error}`);
+      }
+      continue;
+    }
+    if (owner.status === 'value') {
+      if (owner.value === expectedOwnerId) {
+        authorized.add(paneId);
+        authorizedTaggedWorkerPaneIds?.add(paneId);
+      } else if (canonicalWorkerPaneIds.has(paneId)) {
+        throw new Error(`shutdown_shared_session_worker_owner_changed:${paneId}`);
+      }
+      continue;
+    }
+    if (canonicalWorkerPaneIds.has(paneId)) {
+      throw new Error(`shutdown_shared_session_worker_owner_changed:${paneId}`);
+    }
+  }
+  return [...authorized];
+}
+
+
+function isSharedSessionHudPaneReclaimable(params: {
+  paneId: string;
+  persistedHudPaneId: string | null;
+  leaderOwnedHudPaneIds: string[];
+  teamPaneOwnerId: string;
+  onOwnerReadError?: (paneId: string, error: string) => void;
+}): boolean {
+  const { paneId, persistedHudPaneId, leaderOwnedHudPaneIds, teamPaneOwnerId, onOwnerReadError } = params;
+  const expectedOwnerId = teamPaneOwnerId.trim();
+  if (!expectedOwnerId) return false;
+  const owner = readPaneTeamOwnerTagResult(paneId);
+  if (owner.status === 'value') return owner.value === expectedOwnerId;
+  if (paneId !== persistedHudPaneId) return false;
+  if (owner.status === 'missing') return leaderOwnedHudPaneIds.includes(paneId);
+  onOwnerReadError?.(paneId, owner.error);
+  return false;
+}
+
+function isTrustedSharedSessionLeaderPaneForHudRestore(params: {
+  paneId: string | null;
+  teamPaneOwnerId: string;
+  legacyInstanceId: string;
+}): boolean {
+  const { paneId, teamPaneOwnerId, legacyInstanceId } = params;
+  if (!paneId) return false;
+  const expectedOwnerId = teamPaneOwnerId.trim();
+  if (expectedOwnerId) {
+    const owner = readPaneTeamOwnerTagResult(paneId);
+    if (owner.status === 'value') return owner.value === expectedOwnerId;
+    if (owner.status === 'error') return false;
+  }
+  return paneHasOmxInstanceTag(paneId, legacyInstanceId);
 }
 
 export function shouldPrekillInteractiveShutdownProcessTrees(sessionName: string): boolean {
@@ -415,6 +732,267 @@ export function shouldPrekillInteractiveShutdownProcessTrees(sessionName: string
   // including native Windows prompt-worker ancestry where pane-targeted
   // teardown alone is insufficient.
   return true;
+}
+
+function canonicalDetachedStateRoot(config: TeamConfig | null, cwd: string): string {
+  return resolve(config?.team_state_root ?? resolveCanonicalTeamStateRoot(cwd));
+}
+
+function detachedSessionDestroyReceiptPath(teamName: string, cwd: string, config?: TeamConfig | null): string {
+  return join(canonicalDetachedStateRoot(config ?? null, cwd), 'team', teamName, '.detached-session-destroy-receipt.json');
+}
+
+function detachedConfigIdentity(teamName: string, cwd: string, config: TeamConfig): string | null {
+  const ownerId = typeof config.tmux_pane_owner_id === 'string' ? config.tmux_pane_owner_id.trim() : '';
+  const paneId = typeof config.leader_pane_id === 'string' ? config.leader_pane_id.trim() : '';
+  const panePid = config.leader_pane_pid;
+  if (config.name !== teamName || !config.created_at || !config.tmux_session || !ownerId || !/^%[0-9]+$/.test(paneId)
+    || typeof panePid !== 'number' || !Number.isSafeInteger(panePid) || panePid <= 0) return null;
+  // Bind the durable bytes of both canonical files, not only authorization
+  // fields. A worker/membership mutation invalidates a published receipt.
+  try {
+    const teamRoot = join(canonicalDetachedStateRoot(config, cwd), 'team', teamName);
+    const configBytes = readFileSync(join(teamRoot, 'config.json'), 'utf8');
+    const manifestBytes = readFileSync(join(teamRoot, 'manifest.v2.json'), 'utf8');
+    const parsedConfig = JSON.parse(configBytes) as { config_generation?: unknown };
+    const parsedManifest = JSON.parse(manifestBytes) as { config_generation?: unknown };
+    if (!Number.isSafeInteger(parsedConfig.config_generation)
+      || !Number.isSafeInteger(parsedManifest.config_generation)
+      || parsedConfig.config_generation !== parsedManifest.config_generation) return null;
+    return createHash('sha256').update(JSON.stringify({
+      version: 2,
+      team_name: teamName,
+      state_root: canonicalDetachedStateRoot(config, cwd),
+      config_bytes: configBytes,
+      manifest_bytes: manifestBytes,
+    })).digest('hex');
+  } catch {
+    return null;
+  }
+
+}
+
+
+type DetachedSessionDestroyReceipt = {
+  schema_version: 2;
+  schema: 'omx.detached_session_destroy.v2';
+  operation: 'detached_session_destroy';
+  status: 'intent' | 'accepted';
+  team_name: string;
+  state_root: string;
+  config_identity_version: 2;
+
+  config_identity_digest: string;
+  session_name: string;
+  session_id: string;
+  session_created: string;
+  leader_pane_id: string;
+  leader_pane_pid: number;
+  owner_id: string;
+};
+
+/** Deterministic test seam for mutations after durable intent publication. */
+let detachedSessionDestroyAfterJournalHook: (() => void | Promise<void>) | null = null;
+
+export function setDetachedSessionDestroyAfterJournalHookForTest(
+  hook: (() => void | Promise<void>) | null,
+): void {
+  detachedSessionDestroyAfterJournalHook = hook;
+}
+
+function isDetachedSessionDestroyReceipt(value: unknown): value is DetachedSessionDestroyReceipt {
+  if (!value || typeof value !== 'object') return false;
+  const receipt = value as Record<string, unknown>;
+  return receipt.schema_version === 2 && receipt.schema === 'omx.detached_session_destroy.v2'
+    && receipt.operation === 'detached_session_destroy' && (receipt.status === 'intent' || receipt.status === 'accepted')
+    && typeof receipt.team_name === 'string' && receipt.team_name.length > 0
+    && typeof receipt.state_root === 'string' && receipt.state_root.length > 0 && resolve(receipt.state_root) === receipt.state_root
+    && receipt.config_identity_version === 2 && typeof receipt.config_identity_digest === 'string' && /^[a-f0-9]{64}$/.test(receipt.config_identity_digest)
+
+    && typeof receipt.session_name === 'string' && receipt.session_name.length > 0 && !receipt.session_name.includes(':')
+    && typeof receipt.session_id === 'string' && receipt.session_id.length > 0 && !/\s/.test(receipt.session_id)
+    && typeof receipt.session_created === 'string' && /^[0-9]+$/.test(receipt.session_created)
+    && typeof receipt.leader_pane_id === 'string' && /^%[0-9]+$/.test(receipt.leader_pane_id)
+    && typeof receipt.leader_pane_pid === 'number' && Number.isSafeInteger(receipt.leader_pane_pid) && receipt.leader_pane_pid > 0
+    && typeof receipt.owner_id === 'string' && receipt.owner_id.length > 0;
+}
+
+async function readDetachedSessionDestroyReceipt(teamName: string, cwd: string, config: TeamConfig | null): Promise<DetachedSessionDestroyReceipt | null> {
+  const path = detachedSessionDestroyReceiptPath(teamName, cwd, config);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(await readFile(path, 'utf-8')) as unknown;
+    if (!isDetachedSessionDestroyReceipt(parsed) || parsed.team_name !== teamName || parsed.state_root !== canonicalDetachedStateRoot(config, cwd)) throw new Error('invalid receipt');
+    return parsed;
+  } catch {
+    throw new Error(`detached_session_destroy_receipt_malformed:${config?.tmux_session || 'missing_session'}`);
+  }
+}
+
+async function writeDetachedSessionDestroyReceipt(teamName: string, cwd: string, config: TeamConfig | null, receipt: DetachedSessionDestroyReceipt): Promise<void> {
+  await writeAtomic(detachedSessionDestroyReceiptPath(teamName, cwd, config), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+function validateDetachedReceiptConfig(teamName: string, cwd: string, config: TeamConfig, receipt: DetachedSessionDestroyReceipt): void {
+  if (receipt.team_name !== teamName || receipt.state_root !== canonicalDetachedStateRoot(config, cwd)
+    || receipt.config_identity_version !== 2 || detachedConfigIdentity(teamName, cwd, config) !== receipt.config_identity_digest
+
+    || config.tmux_session !== receipt.session_name || config.tmux_session_id !== receipt.session_id
+    || config.tmux_session_created !== receipt.session_created || config.leader_pane_id !== receipt.leader_pane_id
+    || config.leader_pane_pid !== receipt.leader_pane_pid || config.tmux_pane_owner_id !== receipt.owner_id) {
+    throw new Error(`detached_session_destroy_receipt_config_mismatch:${receipt.session_name}`);
+  }
+}
+
+function assertDetachedSessionDestroyAuthority(receipt: DetachedSessionDestroyReceipt): void {
+  const expected = { sessionId: receipt.session_id, sessionCreated: receipt.session_created };
+  const query = queryDetachedTeamSession(receipt.session_name, expected);
+  if (query.status !== 'exact'
+    || !queryDetachedSessionLeaderBinding(receipt.leader_pane_id, receipt.leader_pane_pid, receipt.session_name, expected)) {
+    throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+  }
+  const proof = readExactPaneProofSync(receipt.leader_pane_id);
+  if (proof.status !== 'live' || proof.pid !== receipt.leader_pane_pid) throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+  const owner = readPaneTeamOwnerTagResult(proof.paneId);
+  if (owner.status !== 'value' || owner.value !== receipt.owner_id) throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+}
+
+function requestDetachedSessionDestroyAtFinalSink(receipt: DetachedSessionDestroyReceipt): boolean {
+  return requestDetachedTeamSessionDestroy(receipt.session_name, {
+    sessionId: receipt.session_id,
+    sessionCreated: receipt.session_created,
+    leaderPaneId: receipt.leader_pane_id,
+    leaderPanePid: receipt.leader_pane_pid,
+    ownerId: receipt.owner_id,
+  });
+}
+
+
+async function withDetachedSessionDestroyLock<T>(teamName: string, cwd: string, fn: () => Promise<T>): Promise<T> {
+  return await withTeamTaskMembershipBarrier(teamName, cwd, fn);
+}
+
+async function convergeDetachedSessionDestroyReceiptUnlocked(teamName: string, cwd: string, config: TeamConfig | null, receipt: DetachedSessionDestroyReceipt): Promise<boolean> {
+  const query = queryDetachedTeamSession(receipt.session_name, { sessionId: receipt.session_id, sessionCreated: receipt.session_created });
+  if (query.status === 'unavailable' || query.status === 'replacement') throw new Error(`detached_session_destroy_unresolved:${receipt.session_name}`);
+  if (query.status === 'absent') {
+    if (config) {
+      validateDetachedReceiptConfig(teamName, cwd, config, receipt);
+      // Keep the receipt-bound config unchanged until terminal state cleanup.
+    } else if (receipt.status !== 'accepted') {
+      throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+    }
+    return true;
+  }
+  if (!config) throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+  validateDetachedReceiptConfig(teamName, cwd, config, receipt);
+  assertDetachedSessionDestroyAuthority(receipt);
+  if (!requestDetachedSessionDestroyAtFinalSink(receipt)) {
+    throw new Error(`detached_session_destroy_unresolved:${receipt.session_name}`);
+  }
+
+  await writeDetachedSessionDestroyReceipt(teamName, cwd, config, { ...receipt, status: 'accepted' });
+  return await convergeDetachedSessionDestroyReceiptUnlocked(teamName, cwd, config, { ...receipt, status: 'accepted' });
+}
+
+async function reconcileDetachedSessionDestroyReceipt(teamName: string, cwd: string, config: TeamConfig | null): Promise<boolean> {
+  return await withDetachedSessionDestroyLock(teamName, cwd, async () => {
+    const canonical = await readTeamConfig(teamName, cwd);
+    const receipt = await readDetachedSessionDestroyReceipt(teamName, cwd, canonical ?? config);
+    if (!receipt) return false;
+    if (!canonical) {
+      // Name/file presence is not authority. Accepted absence requires a
+      // successfully parsed current canonical generation.
+      throw new Error(`detached_session_destroy_authorization_unavailable:${receipt.session_name}`);
+    }
+
+    return await convergeDetachedSessionDestroyReceiptUnlocked(teamName, cwd, canonical, receipt);
+  });
+}
+
+async function destroyConfiguredDetachedTeamSession(teamName: string, cwd: string, config: TeamConfig): Promise<void> {
+  if (!config.tmux_session) return;
+  if (config.worker_launch_mode === 'herdr') {
+    // Herdr teams have no tmux session authority to converge; the workspace
+    // itself is the session.
+    const firstHerdrPane = config.workers
+      .map((worker) => worker.pane_id)
+      .find((paneId): paneId is string => typeof paneId === 'string' && paneId !== '');
+    if (firstHerdrPane) {
+      await destroyHerdrTeam(herdrWorkspaceIdFromPaneId(firstHerdrPane));
+    }
+    return;
+  }
+  await withDetachedSessionDestroyLock(teamName, cwd, async () => {
+    const canonical = await readTeamConfig(teamName, cwd);
+    if (!canonical) throw new Error(`detached_session_destroy_authorization_unavailable:${config.tmux_session}`);
+    const existing = await readDetachedSessionDestroyReceipt(teamName, cwd, canonical);
+    if (existing) {
+      await convergeDetachedSessionDestroyReceiptUnlocked(teamName, cwd, canonical, existing);
+      return;
+    }
+    const sessionName = canonical.tmux_session;
+    const sessionId = typeof canonical.tmux_session_id === 'string' ? canonical.tmux_session_id : '';
+    const sessionCreated = typeof canonical.tmux_session_created === 'string' ? canonical.tmux_session_created : '';
+    const digest = detachedConfigIdentity(teamName, cwd, canonical);
+    const ownerId = typeof canonical.tmux_pane_owner_id === 'string' ? canonical.tmux_pane_owner_id.trim() : '';
+    const leaderPaneId = typeof canonical.leader_pane_id === 'string' ? canonical.leader_pane_id.trim() : '';
+    const leaderPanePid = canonical.leader_pane_pid;
+    if (!digest || !sessionName || !/^\$[0-9]+$/.test(sessionId) || !/^[0-9]+$/.test(sessionCreated) || !ownerId || !/^%[0-9]+$/.test(leaderPaneId)
+      || typeof leaderPanePid !== 'number' || !Number.isSafeInteger(leaderPanePid) || leaderPanePid <= 0) {
+      throw new Error(`detached_session_destroy_authorization_unavailable:${sessionName || 'missing_session'}`);
+    }
+    const receipt: DetachedSessionDestroyReceipt = {
+      schema_version: 2, schema: 'omx.detached_session_destroy.v2', operation: 'detached_session_destroy', status: 'intent',
+      team_name: teamName, state_root: canonicalDetachedStateRoot(canonical, cwd), config_identity_version: 2, config_identity_digest: digest,
+      session_name: sessionName, session_id: sessionId, session_created: sessionCreated,
+      leader_pane_id: leaderPaneId, leader_pane_pid: leaderPanePid, owner_id: ownerId,
+    };
+    assertDetachedSessionDestroyAuthority(receipt);
+    await writeDetachedSessionDestroyReceipt(teamName, cwd, canonical, receipt);
+    const afterJournalHook = detachedSessionDestroyAfterJournalHook;
+    detachedSessionDestroyAfterJournalHook = null;
+    await afterJournalHook?.();
+    const current = await readTeamConfig(teamName, cwd);
+    if (!current) throw new Error(`detached_session_destroy_authorization_unavailable:${sessionName}`);
+    validateDetachedReceiptConfig(teamName, cwd, current, receipt);
+    assertDetachedSessionDestroyAuthority(receipt);
+    if (!requestDetachedSessionDestroyAtFinalSink(receipt)) {
+      throw new Error(`detached_session_destroy_unresolved:${sessionName}`);
+    }
+    await writeDetachedSessionDestroyReceipt(teamName, cwd, current, { ...receipt, status: 'accepted' });
+    await convergeDetachedSessionDestroyReceiptUnlocked(teamName, cwd, current, { ...receipt, status: 'accepted' });
+  });
+}
+
+interface UnavailablePaneProof {
+  paneId: string;
+  reason: Extract<ExactPaneProof, { status: 'unavailable' }>['reason'];
+  detail?: string;
+}
+
+function assertPaneTeardownProofsAvailable(
+  operation: string,
+  unavailableProofs: readonly UnavailablePaneProof[],
+): void {
+  if (unavailableProofs.length === 0) return;
+  const detail = unavailableProofs
+    .map((proof) => `${proof.paneId}:${proof.reason}${proof.detail ? `:${proof.detail}` : ''}`)
+    .join(',');
+  throw new Error(`${operation}_pane_proof_unavailable:${detail}`);
+}
+
+export function rethrowStartupRollbackProofDebt(
+  operation: string,
+  error: Error,
+  unavailableProofs: readonly UnavailablePaneProof[],
+): void {
+  try {
+    assertPaneTeardownProofsAvailable(operation, unavailableProofs);
+  } catch (proofError) {
+    const proofMessage = proofError instanceof Error ? proofError.message : String(proofError);
+    throw new Error(`${proofMessage} (during ${operation} of: ${error.message})`, { cause: error });
+  }
 }
 
 export async function cleanupTeamWorkerLaunchOrphanedMcpProcesses(
@@ -643,7 +1221,6 @@ async function recordIntegrationFailure(
     leaderHeadBefore: string;
     leaderHeadAfter: string | null;
     worktreePath: string;
-    strategy: '-X theirs';
   },
   cwd: string,
 ): Promise<void> {
@@ -667,7 +1244,6 @@ async function recordIntegrationFailure(
   appendIntegrationReport(teamName, {
     workerName: worker.name,
     operation: details.operation,
-    strategy: details.strategy,
     files: [],
     detail: `${details.operation} reported success for ${sourceShort}, but leader HEAD did not advance from ${leaderShort}; not marking worker as integrated.`,
   }, cwd);
@@ -698,32 +1274,11 @@ async function emitCanonicalWorkerEvent(
   }
 }
 
-function autoCommitDirtyWorktree(
-  worker: WorkerInfo,
-): { committed: boolean; commitHash: string | null } {
-  const worktreePath = resolve(worker.worktree_path!);
-  const repoRoot = resolve(worker.worktree_repo_root!);
-  const status = runGitCommand(repoRoot, ['status', '--porcelain'], worktreePath);
-  if (!status.ok || !status.stdout.trim()) return { committed: false, commitHash: null };
-
-  const taskId = worker.assigned_tasks[0] || 'unknown';
-  const addResult = runGitCommand(repoRoot, ['add', '-A'], worktreePath);
-  if (!addResult.ok) return { committed: false, commitHash: null };
-
-  const msg = `omx(team): auto-checkpoint ${worker.name} [${taskId}]`;
-  const commitResult = runGitCommand(repoRoot, ['commit', '--no-verify', '-m', msg], worktreePath);
-  if (!commitResult.ok) return { committed: false, commitHash: null };
-
-  const head = runGitCommand(repoRoot, ['rev-parse', 'HEAD'], worktreePath);
-  return { committed: true, commitHash: head.ok ? head.stdout : null };
-}
-
 function appendIntegrationReport(
   teamName: string,
   entry: {
     workerName: string;
     operation: 'merge' | 'cherry-pick' | 'rebase';
-    strategy: '-X theirs' | '-X ours';
     files: string[];
     detail: string;
   },
@@ -735,78 +1290,191 @@ function appendIntegrationReport(
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 
   const timestamp = new Date().toISOString();
-  const line = `- [${timestamp}] ${entry.workerName}: ${entry.operation} conflict auto-resolved (${entry.strategy}) on files: ${entry.files.join(', ') || 'unknown'}. ${entry.detail}\n`;
+  const line = `- [${timestamp}] ${entry.workerName}: ${entry.operation} on files: ${entry.files.join(', ') || 'unknown'}. ${entry.detail}\n`;
 
   appendFileSync(reportPath, existsSync(reportPath) ? line : `# Integration Report\n\n${line}`);
-}
-
-function resolveWorkerMergeRef(branchResult: CommandResult, workerHead: string): string {
-  const branchRef = branchResult.ok ? branchResult.stdout.trim() : '';
-  if (!branchRef || branchRef === 'HEAD') return workerHead;
-  return branchRef;
 }
 
 function leaderContainsCommit(repoRoot: string, cwd: string, commit: string): boolean {
   return runGitCommand(repoRoot, ['merge-base', '--is-ancestor', commit, 'HEAD'], cwd).ok;
 }
 
-async function integrateWorkerCommitsIntoLeader(params: {
-  teamName: string;
-  config: TeamConfig;
-  previous: TeamMonitorSnapshotState | null;
-  cwd: string;
-}): Promise<Record<string, TeamWorkerIntegrationState>> {
-  const { teamName, config, previous, cwd } = params;
-  const next: Record<string, TeamWorkerIntegrationState> = { ...(previous?.integrationByWorker ?? {}) };
-  const leaderHeadAtCycleStart = resolveLeaderHead(resolve(config.workers[0]?.worktree_repo_root ?? cwd), cwd);
-  const integratedWorkerNames = new Set<string>();
-  const commitHygieneEntries: TeamOperationalCommitEntry[] = [];
-  const artifactCwd = resolveTeamCommitHygieneArtifactCwd(config, cwd);
+function gitOperationError(repoRoot: string, cwd: string): Error | null {
+  const gitDir = runGitCommand(repoRoot, ['rev-parse', '--absolute-git-dir'], cwd);
+  if (!gitDir.ok || !gitDir.stdout) return new Error(`git_operation_state_unavailable:${cwd}`);
+  for (const marker of ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'BISECT_START']) {
+    if (existsSync(join(gitDir.stdout, marker))) return new Error(`git_operation_in_progress:${cwd}:${marker}. Finish or abort it manually before retrying.`);
+  }
+  return null;
+}
 
-  // ── Phase A: Auto-commit dirty worktrees ──
+function assertNoActiveGitOperation(repoRoot: string, cwd: string): void {
+  const error = gitOperationError(repoRoot, cwd);
+  if (error) throw error;
+}
+
+function assertShutdownGitOperationsIdle(config: TeamConfig, cwd: string): void {
+  if (config.workers.some((worker) => worker.worktree_repo_root && worker.worktree_path) && isGitRepository(cwd)) {
+    assertNoActiveGitOperation(cwd, cwd);
+  }
   for (const worker of config.workers) {
     if (!worker.worktree_repo_root || !worker.worktree_path || !existsSync(worker.worktree_path)) continue;
-    const { committed, commitHash } = autoCommitDirtyWorktree(worker);
-    if (committed) {
-      await appendIntegrationEvent(teamName, 'worker_auto_commit', worker, {
-        worker_name: worker.name,
-        commit_hash: commitHash,
-        worktree_path: resolve(worker.worktree_path),
-        summary: `auto-committed dirty worktree for ${worker.name}`,
-      }, cwd);
-      commitHygieneEntries.push({
-        recorded_at: new Date().toISOString(),
-        operation: 'auto_checkpoint',
-        worker_name: worker.name,
-        task_id: worker.assigned_tasks[0],
-        status: 'applied',
-        operational_commit: commitHash,
-        worktree_path: resolve(worker.worktree_path),
-        detail: 'Dirty worker worktree checkpointed before runtime integration.',
+    assertNoActiveGitOperation(worker.worktree_repo_root, worker.worktree_path);
+  }
+}
+
+function abortOwnedIntegration(repoRoot: string, cwd: string, operation: 'merge' | 'cherry-pick', sourceCommit: string): void {
+  const marker = operation === 'merge' ? 'MERGE_HEAD' : 'CHERRY_PICK_HEAD';
+  const head = runGitCommand(repoRoot, ['rev-parse', '--verify', '--quiet', marker], cwd);
+  if (head.ok && head.stdout === sourceCommit) runGitCommand(repoRoot, [operation, '--abort'], cwd);
+}
+
+async function readVerifiedWorkerHandoff(teamName: string, worker: WorkerInfo, cwd: string): Promise<string | null> {
+  const status = await readWorkerStatus(teamName, worker.name, cwd);
+  if (status.state !== 'idle' && status.state !== 'done') return null;
+  const tasks = await listTasks(teamName, cwd);
+  const taskIds = new Set([
+    ...worker.assigned_tasks,
+    ...(status.current_task_id ? [status.current_task_id] : []),
+    ...tasks.filter((task) => task.owner === worker.name || task.claim?.owner === worker.name).map((task) => task.id),
+  ]);
+  // Historical research is exempt, but cannot authorize publication on its own.
+  const associatedTasks = [...taskIds].map((id) => tasks.find((task) => task.id === id));
+  if (!associatedTasks.length || !associatedTasks.every((task) => task?.owner === worker.name
+    && task.status === 'completed' && !task.claim)) return null;
+  const workerHead = resolveWorkerHead(resolve(worker.worktree_path!));
+  return associatedTasks.some((task) => task?.requires_code_change === true
+    && task.verified_head === workerHead && hasStructuredVerificationEvidence(task.result)) ? workerHead : null;
+}
+
+interface WorkerIntegrationParams {
+  teamName: string;
+  config: TeamConfig;
+  cwd: string;
+}
+
+function hasWorkerIntegrationBlocker(state: TeamWorkerIntegrationState | undefined): boolean {
+  return state?.status === 'cherry_pick_conflict'
+    || state?.status === 'integration_failed'
+    || state?.status === 'rebase_conflict'
+    || Boolean(state?.pending_rebase_leader_head);
+}
+
+async function integrateWorkerCommitsIntoLeader(params: WorkerIntegrationParams): Promise<Record<string, TeamWorkerIntegrationState>> {
+  const { teamName, config, cwd } = params;
+  const before = (await readMonitorSnapshot(teamName, cwd, { forUpdate: true }))?.integrationByWorker ?? {};
+  const next = structuredClone(before);
+  const entries: TeamOperationalCommitEntry[] = [];
+  try {
+    try {
+      await applyWorkerIntegrations(params, next, entries);
+    } finally {
+      if (entries.length > 0) await appendTeamCommitHygieneEntries(teamName, entries, resolveTeamCommitHygieneArtifactCwd(config, cwd));
+    }
+  } finally {
+    const changes = Object.entries(next).filter(([worker, state]) => {
+      const prior = before[worker];
+      // Observing the same delivery again does not require an extra snapshot write.
+      return !prior || !isDeepStrictEqual(
+        { ...state, last_leader_head: prior.last_leader_head, updated_at: prior.updated_at },
+        prior,
+      );
+    });
+    // Publish partial Git progress before releasing the integration lock, even when a later step fails.
+    if (changes.length > 0) {
+      await withTeamTaskMembershipBarrier(teamName, cwd, async () => {
+        const current = await readTeamConfig(teamName, cwd);
+        if (!current || current.created_at !== config.created_at || current.team_instance_id !== config.team_instance_id) return;
+        const latest = await readMonitorSnapshot(teamName, cwd, { forUpdate: true });
+        const stored = latest?.integrationByWorker ?? {};
+        const integrationByWorker = { ...stored };
+        for (const [worker, state] of changes) {
+          if (isDeepStrictEqual(stored[worker], before[worker])) integrationByWorker[worker] = state;
+        }
+        if (isDeepStrictEqual(stored, integrationByWorker)) return;
+        const snapshot = latest ?? {
+          taskStatusById: {}, workerAliveByName: {}, workerStateByName: {}, workerTurnCountByName: {},
+          workerTaskIdByName: {}, mailboxNotifiedByMessageId: {},
+        };
+        await writeMonitorSnapshot(teamName, { ...snapshot, integrationByWorker }, cwd);
       });
     }
   }
+  return (await readMonitorSnapshot(teamName, cwd, { forUpdate: true }))?.integrationByWorker ?? {};
+}
+
+async function applyWorkerIntegrations(
+  params: WorkerIntegrationParams,
+  next: Record<string, TeamWorkerIntegrationState>,
+  commitHygieneEntries: TeamOperationalCommitEntry[],
+): Promise<void> {
+  const { teamName, config, cwd } = params;
+  const leaderHeadAtCycleStart = resolveLeaderHead(resolve(config.workers[0]?.worktree_repo_root ?? cwd), cwd);
+  const integratedWorkerNames = new Set<string>();
 
   // ── Phase B: Integrate worker commits to leader (hybrid strategy) ──
   for (const worker of config.workers) {
     if (!worker.worktree_repo_root || !worker.worktree_path || !existsSync(worker.worktree_path)) continue;
     const repoRoot = resolve(worker.worktree_repo_root);
     const worktreePath = resolve(worker.worktree_path);
+    const previousState = next[worker.name] ?? {};
+    const blocker = gitOperationError(repoRoot, worktreePath);
+    if (blocker) {
+      next[worker.name] = {
+        ...previousState,
+        status: hasWorkerIntegrationBlocker(previousState) ? previousState.status : 'rebase_conflict',
+        rebase_error: blocker.message,
+      };
+      continue;
+    }
+    // An observed operation can end without changing the verified handoff or delivery receipt.
+    if (previousState.status === 'rebase_conflict' && !previousState.pending_rebase_leader_head
+      && !previousState.conflict_commit && !previousState.conflict_files?.length) {
+      previousState.status = 'idle';
+      previousState.rebase_error = undefined;
+    }
+    if (previousState.pending_rebase_leader_head) {
+      if (previousState.delivery_leader_commit && leaderContainsCommit(repoRoot, cwd, previousState.delivery_leader_commit)) continue;
+      const workerStatus = await readWorkerStatus(teamName, worker.name, cwd);
+      if (workerStatus.state !== 'idle' && workerStatus.state !== 'done') continue;
+      const status = runGitCommand(repoRoot, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], worktreePath);
+      if (!status.ok || status.stdout.trim()
+        || !previousState.last_integrated_head || resolveWorkerHead(worktreePath) !== previousState.last_integrated_head) continue;
+      // Redeliver only the clean original source after its recorded delivery disappeared.
+      next[worker.name] = {
+        ...previousState, last_integrated_head: undefined, delivery_leader_commit: undefined,
+        pending_rebase_leader_head: undefined, rebase_error: undefined,
+        conflict_commit: undefined, conflict_files: undefined, status: 'idle',
+      };
+    }
+    const verifiedHead = await readVerifiedWorkerHandoff(teamName, worker, cwd);
+    if (!verifiedHead) continue;
+    const clean = runGitCommand(resolve(worker.worktree_repo_root), ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], resolve(worker.worktree_path));
+    if (!clean.ok || clean.stdout.trim()) continue;
     const leaderHead = resolveLeaderHead(repoRoot, cwd);
     const workerHead = resolveWorkerHead(worktreePath);
-    const previousState = next[worker.name] ?? {};
-    const state: TeamWorkerIntegrationState = { ...previousState, last_leader_head: leaderHead ?? previousState.last_leader_head };
-    if (!workerHead || !leaderHead) {
+    const state: TeamWorkerIntegrationState = { ...next[worker.name], last_leader_head: leaderHead ?? previousState.last_leader_head };
+    next[worker.name] = state;
+    if (!workerHead || workerHead !== verifiedHead || !leaderHead) {
       next[worker.name] = state;
       continue;
     }
 
+    // A source baseline is reusable only while its actual leader delivery survives.
+    if (!state.delivery_leader_commit || !leaderContainsCommit(repoRoot, cwd, state.delivery_leader_commit)) {
+      state.last_integrated_head = undefined;
+      state.delivery_leader_commit = undefined;
+    }
     state.last_seen_head = workerHead;
     const alreadyMerged = runGitCommand(repoRoot, ['merge-base', '--is-ancestor', workerHead, 'HEAD'], cwd).ok;
     if (alreadyMerged) {
-      state.last_integrated_head = workerHead;
+      Object.assign(state, { last_integrated_head: workerHead, delivery_leader_commit: workerHead });
       state.status = 'idle';
+      state.rebase_error = undefined;
+      state.conflict_commit = undefined;
+      state.conflict_files = undefined;
       state.updated_at = new Date().toISOString();
+      integratedWorkerNames.add(worker.name);
       next[worker.name] = state;
       continue;
     }
@@ -815,10 +1483,10 @@ async function integrateWorkerCommitsIntoLeader(params: {
     const workerIsAheadOfLeader = runGitCommand(repoRoot, ['merge-base', '--is-ancestor', leaderHead, workerHead], cwd).ok;
 
     if (workerIsAheadOfLeader) {
-      // Worker is cleanly ahead → merge --no-ff -X theirs
-      const workerBranch = runGitCommand(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
-      const branchRef = resolveWorkerMergeRef(workerBranch, workerHead);
-      const merge = runGitCommand(repoRoot, ['merge', '--no-ff', '-X', 'theirs', '-m', `omx(team): merge ${worker.name}`, branchRef], cwd);
+      // Publish the immutable verified commit without choosing sides on conflicts.
+      const branchRef = verifiedHead;
+      assertNoActiveGitOperation(repoRoot, cwd);
+      const merge = runGitCommand(repoRoot, ['merge', '--no-ff', '-m', `omx(team): merge ${worker.name}`, branchRef], cwd);
 
       if (merge.ok) {
         const newLeaderHead = resolveLeaderHead(repoRoot, cwd) ?? leaderHead;
@@ -830,10 +1498,10 @@ async function integrateWorkerCommitsIntoLeader(params: {
             leaderHeadBefore: leaderHead,
             leaderHeadAfter: newLeaderHead,
             worktreePath,
-            strategy: '-X theirs',
           }, cwd);
         } else if (workerIntegrated) {
           state.last_integrated_head = workerHead;
+          state.delivery_leader_commit = newLeaderHead;
           state.last_leader_head = newLeaderHead;
           state.status = 'integrated';
           state.conflict_commit = undefined;
@@ -846,7 +1514,7 @@ async function integrateWorkerCommitsIntoLeader(params: {
             leader_head_before: leaderHead,
             leader_head_after: newLeaderHead,
             worktree_path: worktreePath,
-            summary: `merged ${worker.name} into leader via --no-ff -X theirs`,
+            summary: `merged ${worker.name} into leader via --no-ff`,
           }, cwd);
           await sendIntegrationMessageToLeader(teamName, worker, `INTEGRATED: merged ${worker.name} (${workerHead.slice(0, 12)}) into leader HEAD ${newLeaderHead.slice(0, 12)} via merge --no-ff.`, cwd);
           commitHygieneEntries.push({
@@ -869,7 +1537,6 @@ async function integrateWorkerCommitsIntoLeader(params: {
           appendIntegrationReport(teamName, {
             workerName: worker.name,
             operation: 'merge',
-            strategy: '-X theirs',
             files: [],
             detail: `merge reported success but leader HEAD did not advance cleanly (leader_before=${leaderHead.slice(0, 12)}, leader_after=${newLeaderHead.slice(0, 12)}, worker_integrated=${workerIntegrated}, merge_ref=${branchRef}).`,
           }, cwd);
@@ -889,9 +1556,9 @@ async function integrateWorkerCommitsIntoLeader(params: {
           });
         }
       } else {
-        // Merge failed even with -X theirs (e.g. binary conflict) — abort and log
+        // Abort without changing either side; leave resolution to the leader.
         const conflictFiles = listConflictFiles(repoRoot, cwd);
-        runGitCommand(repoRoot, ['merge', '--abort'], cwd);
+        abortOwnedIntegration(repoRoot, cwd, 'merge', branchRef);
         state.status = 'cherry_pick_conflict';
         state.conflict_commit = workerHead;
         state.conflict_files = conflictFiles;
@@ -903,24 +1570,24 @@ async function integrateWorkerCommitsIntoLeader(params: {
           worktree_path: worktreePath,
           conflict_files: conflictFiles,
           stderr: merge.stderr || merge.stdout,
-          summary: `merge conflict for ${worker.name} (auto-resolve failed)`,
+          summary: `merge conflict for ${worker.name} (aborted; manual resolution required)`,
         }, cwd);
         appendIntegrationReport(teamName, {
           workerName: worker.name,
           operation: 'merge',
-          strategy: '-X theirs',
           files: conflictFiles,
-          detail: `merge --no-ff -X theirs failed; aborted. stderr: ${(merge.stderr || '').slice(0, 200)}`,
+          detail: `merge --no-ff failed; aborted; originals preserved. stderr: ${(merge.stderr || '').slice(0, 200)}`,
         }, cwd);
-        await sendIntegrationMessageToLeader(teamName, worker, `CONFLICT AUTO-RESOLVED FAILED: ${worker.name}'s merge resolved with -X theirs failed on files: ${conflictFiles.join(', ') || 'unknown'}. Consider steering ${worker.name} to review these areas.`, cwd);
+        await sendIntegrationMessageToLeader(teamName, worker, `INTEGRATION CONFLICT: ${worker.name}'s merge was aborted on files: ${conflictFiles.join(', ') || 'unknown'}. Leader and worker originals are preserved. Resolve the conflict in ${worktreePath} before retrying integration.`, cwd);
       }
     } else {
-      // Diverged → cherry-pick individual commits with -X theirs
+      // Diverged → cherry-pick individual commits without choosing conflict sides
       const baseline = state.last_integrated_head && runGitCommand(repoRoot, ['rev-parse', '--verify', state.last_integrated_head], worktreePath).ok
         ? state.last_integrated_head
         : leaderHead;
       const commits = listCommitRange(repoRoot, baseline, workerHead, worktreePath);
       if (commits.length === 0) {
+        if (state.last_integrated_head === workerHead) integratedWorkerNames.add(worker.name);
         next[worker.name] = state;
         continue;
       }
@@ -936,11 +1603,12 @@ async function integrateWorkerCommitsIntoLeader(params: {
           summary: `detected worker commit ${commit.slice(0, 12)}`,
         }, cwd);
 
-        const pick = runGitCommand(repoRoot, ['cherry-pick', '--allow-empty', '-X', 'theirs', commit], cwd);
+        assertNoActiveGitOperation(repoRoot, cwd);
+        const pick = runGitCommand(repoRoot, ['cherry-pick', '--allow-empty', commit], cwd);
         if (!pick.ok) {
-          // Even -X theirs failed (binary conflict etc.) — abort this commit, log, continue
+          // Abort this commit and stop; do not rebase unintegrated changes.
           const conflictFiles = listConflictFiles(repoRoot, cwd);
-          runGitCommand(repoRoot, ['cherry-pick', '--abort'], cwd);
+          abortOwnedIntegration(repoRoot, cwd, 'cherry-pick', commit);
           state.status = 'cherry_pick_conflict';
           state.conflict_commit = commit;
           state.conflict_files = conflictFiles;
@@ -952,16 +1620,15 @@ async function integrateWorkerCommitsIntoLeader(params: {
             worktree_path: worktreePath,
             conflict_files: conflictFiles,
             stderr: pick.stderr || pick.stdout,
-            summary: `cherry-pick conflict for ${worker.name} at ${commit.slice(0, 12)} (auto-resolve failed)`,
+            summary: `cherry-pick conflict for ${worker.name} at ${commit.slice(0, 12)} (aborted; manual resolution required)`,
           }, cwd);
           appendIntegrationReport(teamName, {
             workerName: worker.name,
             operation: 'cherry-pick',
-            strategy: '-X theirs',
             files: conflictFiles,
-            detail: `cherry-pick -X theirs ${commit.slice(0, 12)} failed; aborted. stderr: ${(pick.stderr || '').slice(0, 200)}`,
+            detail: `cherry-pick ${commit.slice(0, 12)} failed; aborted; originals preserved. stderr: ${(pick.stderr || '').slice(0, 200)}`,
           }, cwd);
-          await sendIntegrationMessageToLeader(teamName, worker, `CONFLICT AUTO-RESOLVED FAILED: ${worker.name}'s cherry-pick ${commit.slice(0, 12)} with -X theirs failed on files: ${conflictFiles.join(', ') || 'unknown'}. Consider steering ${worker.name} to review these areas.`, cwd);
+          await sendIntegrationMessageToLeader(teamName, worker, `INTEGRATION CONFLICT: ${worker.name}'s cherry-pick ${commit.slice(0, 12)} was aborted on files: ${conflictFiles.join(', ') || 'unknown'}. Leader and worker originals are preserved. Resolve the conflict in ${worktreePath} before retrying integration.`, cwd);
           allPicked = false;
           break;
         }
@@ -974,27 +1641,18 @@ async function integrateWorkerCommitsIntoLeader(params: {
             leaderHeadBefore: leaderHead,
             leaderHeadAfter: newLeaderHead,
             worktreePath,
-            strategy: '-X theirs',
           }, cwd);
           allPicked = false;
           break;
         }
 
         state.last_integrated_head = commit;
+        state.delivery_leader_commit = newLeaderHead;
         state.last_leader_head = newLeaderHead;
         state.status = 'integrated';
         state.conflict_commit = undefined;
         state.conflict_files = undefined;
         state.updated_at = new Date().toISOString();
-        await appendIntegrationEvent(teamName, 'worker_cherry_pick_applied', worker, {
-          worker_name: worker.name,
-          commit,
-          leader_head_before: leaderHead,
-          leader_head_after: newLeaderHead,
-          worktree_path: worktreePath,
-          summary: `cherry-picked ${commit.slice(0, 12)} from ${worker.name} with -X theirs`,
-        }, cwd);
-        await sendIntegrationMessageToLeader(teamName, worker, `INTEGRATED: cherry-picked ${commit.slice(0, 12)} from ${worker.name} into leader HEAD ${newLeaderHead.slice(0, 12)} (-X theirs).`, cwd);
         commitHygieneEntries.push({
           recorded_at: new Date().toISOString(),
           operation: 'integration_cherry_pick',
@@ -1008,6 +1666,15 @@ async function integrateWorkerCommitsIntoLeader(params: {
           worktree_path: worktreePath,
           detail: 'Leader created a runtime cherry-pick commit while integrating diverged worker history.',
         });
+        await appendIntegrationEvent(teamName, 'worker_cherry_pick_applied', worker, {
+          worker_name: worker.name,
+          commit,
+          leader_head_before: leaderHead,
+          leader_head_after: newLeaderHead,
+          worktree_path: worktreePath,
+          summary: `cherry-picked ${commit.slice(0, 12)} from ${worker.name}`,
+        }, cwd);
+        await sendIntegrationMessageToLeader(teamName, worker, `INTEGRATED: cherry-picked ${commit.slice(0, 12)} from ${worker.name} into leader HEAD ${newLeaderHead.slice(0, 12)}.`, cwd);
       }
 
       if (allPicked) {
@@ -1018,21 +1685,38 @@ async function integrateWorkerCommitsIntoLeader(params: {
     next[worker.name] = state;
   }
 
-  // ── Phase C: Cross-worker rebase (idle/done/failed workers onto new leader) ──
+  // ── Phase C: Cross-worker rebase (ready workers onto new leader) ──
   const newLeaderHead = resolveLeaderHead(resolve(config.workers[0]?.worktree_repo_root ?? cwd), cwd);
-  if (newLeaderHead && leaderHeadAtCycleStart && newLeaderHead !== leaderHeadAtCycleStart) {
+  if (newLeaderHead) {
     for (const worker of config.workers) {
+      const state = next[worker.name] ?? {};
+      const leaderAdvanced = leaderHeadAtCycleStart && newLeaderHead !== leaderHeadAtCycleStart;
+      if (!leaderAdvanced && !state.pending_rebase_leader_head) continue;
       if (!worker.worktree_repo_root || !worker.worktree_path || !existsSync(worker.worktree_path)) continue;
-      // Note: do NOT skip integratedWorkerNames here — cherry-picked workers need
-      // rebase to pick up other workers' changes that landed on leader in the same cycle.
+      // Never rewrite worker history while its source delivery is unresolved.
+      if (state.status === 'cherry_pick_conflict' || state.status === 'integration_failed'
+        || (!integratedWorkerNames.has(worker.name) && !state.pending_rebase_leader_head)) {
+        await appendIntegrationEvent(teamName, 'worker_cross_rebase_skipped', worker, {
+          worker_name: worker.name,
+          reason: 'unintegrated_changes',
+          leader_head: newLeaderHead,
+          worktree_path: resolve(worker.worktree_path),
+          summary: `skipped cross-rebase for ${worker.name} (unintegrated changes; resolve integration first)`,
+        }, cwd);
+        continue;
+      }
 
       const repoRoot = resolve(worker.worktree_repo_root);
       const worktreePath = resolve(worker.worktree_path);
+      const sourceHead = resolveWorkerHead(worktreePath);
+      const sourceDelivered = sourceHead && (leaderContainsCommit(repoRoot, cwd, sourceHead)
+        || (state.last_integrated_head === sourceHead && state.delivery_leader_commit
+          && leaderContainsCommit(repoRoot, cwd, state.delivery_leader_commit)));
+      if (!sourceDelivered) continue;
 
-      // Only rebase idle/done/failed workers to avoid race conditions
       const workerStatus = await readWorkerStatus(teamName, worker.name, cwd);
-      const rebaseEligibleStates = new Set(['idle', 'done', 'failed']);
-      if (!rebaseEligibleStates.has(workerStatus.state)) {
+      const verifiedHead = await readVerifiedWorkerHandoff(teamName, worker, cwd);
+      if (!verifiedHead) {
         await appendIntegrationEvent(teamName, 'worker_cross_rebase_skipped', worker, {
           worker_name: worker.name,
           worker_state: workerStatus.state,
@@ -1043,9 +1727,17 @@ async function integrateWorkerCommitsIntoLeader(params: {
         continue;
       }
 
-      // Skip if worktree is dirty (will auto-commit next cycle, then rebase)
-      const statusCheck = runGitCommand(repoRoot, ['status', '--porcelain'], worktreePath);
-      if (statusCheck.ok && statusCheck.stdout.trim()) {
+      const blocker = gitOperationError(repoRoot, worktreePath);
+      if (blocker) {
+        next[worker.name] = {
+          ...state, status: 'rebase_conflict',
+          pending_rebase_leader_head: newLeaderHead, rebase_error: blocker.message,
+        };
+        continue;
+      }
+      // Never rebase a dirty or unreadable worktree.
+      const statusCheck = runGitCommand(repoRoot, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], worktreePath);
+      if (!statusCheck.ok || statusCheck.stdout.trim()) {
         await appendIntegrationEvent(teamName, 'worker_cross_rebase_skipped', worker, {
           worker_name: worker.name,
           reason: 'dirty_worktree',
@@ -1056,13 +1748,15 @@ async function integrateWorkerCommitsIntoLeader(params: {
         continue;
       }
 
-      // Rebase with -X ours (in rebase context, "ours" = upstream = leader wins)
+      // Rebase without silently dropping conflicting worker changes.
       const workerHeadBeforeRebase = resolveWorkerHead(worktreePath);
-      const rebase = runGitCommand(repoRoot, ['rebase', '-X', 'ours', newLeaderHead], worktreePath);
+      if (workerHeadBeforeRebase !== verifiedHead) continue;
+      const rebase = runGitCommand(repoRoot, ['rebase', newLeaderHead], worktreePath);
       if (rebase.ok) {
         const workerHeadAfterRebase = resolveWorkerHead(worktreePath);
-        const state = next[worker.name] ?? {};
         state.last_rebased_leader_head = newLeaderHead;
+        state.pending_rebase_leader_head = undefined;
+        state.rebase_error = undefined;
         state.status = 'idle';
         state.conflict_commit = undefined;
         state.conflict_files = undefined;
@@ -1072,7 +1766,7 @@ async function integrateWorkerCommitsIntoLeader(params: {
           worker_name: worker.name,
           leader_head: newLeaderHead,
           worktree_path: worktreePath,
-          summary: `cross-rebased ${worker.name} onto ${newLeaderHead.slice(0, 12)} (-X ours)`,
+          summary: `cross-rebased ${worker.name} onto ${newLeaderHead.slice(0, 12)}`,
         }, cwd);
         commitHygieneEntries.push({
           recorded_at: new Date().toISOString(),
@@ -1090,32 +1784,34 @@ async function integrateWorkerCommitsIntoLeader(params: {
       } else {
         // Rebase failed — abort to restore worktree, log for retry next cycle
         const conflictFiles = listConflictFiles(repoRoot, worktreePath);
-        runGitCommand(repoRoot, ['rebase', '--abort'], worktreePath);
+        const abortResult = runGitCommand(repoRoot, ['rebase', '--abort'], worktreePath);
+        state.status = 'rebase_conflict';
+        state.pending_rebase_leader_head = newLeaderHead;
+        state.rebase_error = `${rebase.stderr || rebase.stdout}; abort: ${abortResult.ok ? 'ok' : abortResult.stderr || abortResult.stdout}`;
+        state.conflict_commit = workerHeadBeforeRebase ?? undefined;
+        state.conflict_files = conflictFiles;
+        state.updated_at = new Date().toISOString();
+        next[worker.name] = state;
         await appendIntegrationEvent(teamName, 'worker_cross_rebase_conflict', worker, {
           worker_name: worker.name,
           leader_head: newLeaderHead,
           worktree_path: worktreePath,
           conflict_files: conflictFiles,
           stderr: rebase.stderr || rebase.stdout,
-          summary: `cross-rebase conflict for ${worker.name} onto ${newLeaderHead.slice(0, 12)} (aborted, will retry)`,
+          abort_ok: abortResult.ok,
+          abort_stderr: abortResult.stderr,
+          summary: `cross-rebase conflict for ${worker.name} onto ${newLeaderHead.slice(0, 12)} (abort ${abortResult.ok ? 'succeeded' : 'failed'}, will retry)`,
         }, cwd);
         appendIntegrationReport(teamName, {
           workerName: worker.name,
           operation: 'rebase',
-          strategy: '-X ours',
           files: conflictFiles,
-          detail: `rebase -X ours onto ${newLeaderHead.slice(0, 12)} failed; aborted. Will retry next cycle.`,
+          detail: `rebase onto ${newLeaderHead.slice(0, 12)} failed; abort ${abortResult.ok ? 'succeeded' : 'failed'}. Will retry next cycle. ${state.rebase_error}`,
         }, cwd);
-        await sendIntegrationMessageToLeader(teamName, worker, `CONFLICT AUTO-RESOLVED FAILED: ${worker.name}'s rebase onto ${newLeaderHead.slice(0, 12)} with -X ours failed on files: ${conflictFiles.join(', ') || 'unknown'}. Consider steering ${worker.name} to review these areas.`, cwd);
+        await sendIntegrationMessageToLeader(teamName, worker, `REBASE CONFLICT: ${worker.name}'s rebase onto ${newLeaderHead.slice(0, 12)} was aborted on files: ${conflictFiles.join(', ') || 'unknown'}. Original worker HEAD is preserved. Resolve the conflict in ${worktreePath} before retrying.`, cwd);
       }
     }
   }
-
-  if (commitHygieneEntries.length > 0) {
-    await appendTeamCommitHygieneEntries(teamName, commitHygieneEntries, artifactCwd)
-  }
-
-  return next;
 }
 
 function renderWorktreeMergeReport(report: WorkerShutdownMergeReport): string {
@@ -1141,6 +1837,117 @@ function renderWorktreeMergeReport(report: WorkerShutdownMergeReport): string {
   return lines.join('\n');
 }
 
+async function shutdownReportPaths(repoRoot: string, worktreePath: string): Promise<{ report: string; receipt: string }> {
+  const report = join(worktreePath, '.omx', 'diff.md');
+  for (const path of [dirname(report), report]) {
+    const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (stat && (stat.isSymbolicLink() || (path === report ? !stat.isFile() : !stat.isDirectory()))) {
+      throw new Error(`shutdown_report_unsafe_path:${path}`);
+    }
+  }
+  const gitPath = runGitCommand(repoRoot, ['rev-parse', '--git-path', 'omx-shutdown-report.sha256'], worktreePath);
+  if (!gitPath.ok || !gitPath.stdout) throw new Error(`shutdown_report_receipt_path_failed:${worktreePath}`);
+  return { report, receipt: resolve(worktreePath, gitPath.stdout) };
+}
+
+// Check if a report file is tracked in HEAD, handling case-variant paths on case-insensitive filesystems (P2 4359325739).
+async function isReportTrackedInHead(repoRoot: string, worktreePath: string): Promise<boolean> {
+  // Use ls-tree to list all tracked files and match case-insensitively.
+  const result = runGitCommand(repoRoot, ['ls-tree', '--name-only', '-r', 'HEAD', '.omx'], worktreePath);
+  if (!result.ok) throw new Error(`worktree_ls_tree_failed:${worktreePath}:${result.stderr}`);
+  if (!result.stdout) return false;
+  // Case-insensitive match for diff.md under .omx directory.
+  return result.stdout.split('\n').some(line => line.toLowerCase() === '.omx/diff.md');
+}
+
+// Check if a report file is tracked in the index, handling case-variant paths on case-insensitive filesystems.
+async function isReportTrackedInIndex(repoRoot: string, worktreePath: string): Promise<boolean> {
+  // Use :(icase) pathspec for case-insensitive matching in ls-files.
+  const result = runGitCommand(repoRoot, ['ls-files', '--', ':(icase).omx/diff.md'], worktreePath);
+  if (!result.ok) throw new Error(`worktree_ls_files_failed:${worktreePath}:${result.stderr}`);
+  return !!result.stdout;
+}
+
+async function removeGeneratedShutdownReport(repoRoot: string, worktreePath: string): Promise<void> {
+  const paths = await shutdownReportPaths(repoRoot, worktreePath);
+  const inHead = await isReportTrackedInHead(repoRoot, worktreePath);
+  if (inHead) return;
+  const receipt = await readFile(paths.receipt, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!receipt) return;
+  const contents = await readFile(paths.report).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  // Accept legacy hash receipts; new receipts also bind ownership to the published inode.
+  const proof = receipt.trim().startsWith('{') ? JSON.parse(receipt) as { hash: string; dev: number; ino: number } : null;
+  const stat = contents && proof ? await lstat(paths.report) : null;
+  const owned = !proof || (stat?.dev === proof.dev && stat?.ino === proof.ino);
+  if (contents && owned && createHash('sha256').update(contents).digest('hex') === (proof?.hash ?? receipt.trim())) {
+    // Atomically move the report out of the worktree before deletion to prevent race conditions.
+    // If the file is replaced between validation and deletion, we want to delete the object
+    // that was actually validated, not a newly written file.
+    // Use a unique path with high probability of no collision to avoid clobbering user files.
+    const uniqueId = randomBytes(8).toString('hex');
+    const quarantine = `${paths.report}.quarantine-${uniqueId}`;
+    await rename(paths.report, quarantine).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    // P2 #4364260554: Revalidate the quarantined object before deletion.
+    // A watcher may have replaced the file between the rename and the rm.
+    // Validate the moved file to ensure we delete the expected content, not a replacement.
+    if (existsSync(quarantine) && proof) {
+      try {
+        const movedStat = await lstat(quarantine);
+        const movedContents = await readFile(quarantine);
+        const movedOwned = movedStat.dev === proof.dev && movedStat.ino === proof.ino;
+        const movedHash = createHash('sha256').update(movedContents).digest('hex');
+        // Always delete the quarantine file to keep worktree clean.
+        // Log a warning if the content doesn't match the validated original,
+        // indicating a file replacement between validation and move.
+        if (!movedOwned || movedHash !== proof.hash) {
+          process.stderr.write(`[team/runtime] WARNING: shutdown report content mismatch after move. Expected hash ${proof.hash}, got ${movedHash}. File ownership: expected ino ${proof.ino}, got ${movedStat.ino}. This may indicate file replacement after validation.\n`);
+        }
+      } catch (error) {
+        process.stderr.write(`[team/runtime] failed to validate quarantine ${quarantine}: ${String(error)}\n`);
+      }
+    }
+    // Delete quarantine to keep worktree clean (required for preservation check).
+    // Validation warnings above provide evidence of any unexpected content.
+    await rm(quarantine).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+}
+
+async function writeShutdownReport(repoRoot: string, worktreePath: string, content: string): Promise<void> {
+  const paths = await shutdownReportPaths(repoRoot, worktreePath);
+  const inHead = await isReportTrackedInHead(repoRoot, worktreePath);
+  const inIndex = await isReportTrackedInIndex(repoRoot, worktreePath);
+  if (inHead || inIndex) return;
+  if (existsSync(paths.report)) return;
+  // Stage outside the checkout, then publish complete bytes only after durable provenance exists.
+  const staged = `${paths.receipt}.content`;
+  await writeAtomic(staged, content);
+  const stat = await lstat(staged);
+  await writeAtomic(paths.receipt, JSON.stringify({
+    hash: createHash('sha256').update(content).digest('hex'), dev: stat.dev, ino: stat.ino,
+  }));
+  await mkdir(dirname(paths.report), { recursive: true });
+  try {
+    // Cross-device links fail closed: the report remains available in Git metadata and stdout.
+    await link(staged, paths.report);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    throw error;
+  }
+}
+
 async function prepareShutdownMergeReport(
   worker: WorkerInfo,
   leaderCwd: string,
@@ -1151,8 +1958,23 @@ async function prepareShutdownMergeReport(
 
   const worktreePath = resolve(worker.worktree_path);
   const repoRoot = resolve(worker.worktree_repo_root);
+  assertNoActiveGitOperation(repoRoot, worktreePath);
+  await removeGeneratedShutdownReport(repoRoot, worktreePath);
+  
+  // Replay any pending submodule recovery journals before any git operations.
+  // If the process was killed after moving submodules but before creating placeholders,
+  // the recovery.json files persist and must be replayed to restore the checkouts.
+  const recoverySucceeded = await replaySubmoduleRecovery(worktreePath, repoRoot).catch((error) => {
+    process.stderr.write(`[team/runtime] submodule recovery failed: ${String(error)}\n`);
+    return false; // Recovery encountered an error
+  });
+  if (!recoverySucceeded) {
+    throw new Error(`submodule_recovery_unresolved:${worktreePath}:aborting shutdown to preserve recovery state`);
+  }
+  
   const statusBefore = runGitCommand(repoRoot, ['status', '--porcelain'], worktreePath);
-  const hadChanges = statusBefore.ok && statusBefore.stdout.length > 0;
+  if (!statusBefore.ok) throw new Error(`worktree_status_failed:${worktreePath}:${statusBefore.stderr}`);
+  const hadChanges = statusBefore.stdout.length > 0;
 
   let syntheticCommit: string | null = null;
   if (hadChanges) {
@@ -1172,28 +1994,34 @@ async function prepareShutdownMergeReport(
         leaderHeadAfter: resolveLeaderHead(repoRoot, leaderCwd),
       };
     }
-    const commitResult = runGitCommand(
-      repoRoot,
-      ['commit', '--no-verify', '-m', `omx(team): checkpoint ${worker.name} shutdown changes`],
-      worktreePath,
-    );
-    if (commitResult.ok) {
-      const revParse = runGitCommand(repoRoot, ['rev-parse', 'HEAD'], worktreePath);
-      syntheticCommit = revParse.ok && revParse.stdout ? revParse.stdout : null;
-    } else if (!/nothing to commit/i.test(commitResult.stderr)) {
-      return {
-        workerName: worker.name,
+    // Check if there's anything to commit using git diff --cached --quiet
+    const diffCachedResult = runGitCommand(repoRoot, ['diff', '--cached', '--quiet'], worktreePath);
+    const hasChanges = !diffCachedResult.ok; // exit code 0 means no changes, 1 means changes exist
+    
+    if (hasChanges) {
+      const commitResult = runGitCommand(
+        repoRoot,
+        ['commit', '--no-verify', '-m', `omx(team): checkpoint ${worker.name} shutdown changes`],
         worktreePath,
-        reportPath: join(worktreePath, '.omx', 'diff.md'),
-        sourceRef: null,
-        syntheticCommit: null,
-        diffText: getWorktreeDiffText(worktreePath),
-        summaryText: null,
-        mergeOutcome: 'skipped',
-        mergeDetail: commitResult.stderr || 'git commit failed',
-        leaderHeadBefore: resolveLeaderHead(repoRoot, leaderCwd),
-        leaderHeadAfter: resolveLeaderHead(repoRoot, leaderCwd),
-      };
+      );
+      if (commitResult.ok) {
+        const revParse = runGitCommand(repoRoot, ['rev-parse', 'HEAD'], worktreePath);
+        syntheticCommit = revParse.ok && revParse.stdout ? revParse.stdout : null;
+      } else {
+        return {
+          workerName: worker.name,
+          worktreePath,
+          reportPath: join(worktreePath, '.omx', 'diff.md'),
+          sourceRef: null,
+          syntheticCommit: null,
+          diffText: getWorktreeDiffText(worktreePath),
+          summaryText: null,
+          mergeOutcome: 'skipped',
+          mergeDetail: commitResult.stderr || 'git commit failed',
+          leaderHeadBefore: resolveLeaderHead(repoRoot, leaderCwd),
+          leaderHeadAfter: resolveLeaderHead(repoRoot, leaderCwd),
+        };
+      }
     }
   }
 
@@ -1213,6 +2041,7 @@ async function prepareShutdownMergeReport(
       mergeOutcome = 'noop';
       mergeDetail = 'source already reachable from leader HEAD';
     } else {
+      assertNoActiveGitOperation(repoRoot, leaderCwd);
       const mergeResult = runGitCommand(repoRoot, ['merge', '--no-ff', '--no-edit', sourceRef], leaderCwd);
       if (mergeResult.ok) {
         mergeOutcome = 'merged';
@@ -1221,7 +2050,7 @@ async function prepareShutdownMergeReport(
       } else {
         mergeOutcome = 'conflict';
         mergeDetail = mergeResult.stderr || mergeResult.stdout || 'merge failed';
-        runGitCommand(repoRoot, ['merge', '--abort'], leaderCwd);
+        abortOwnedIntegration(repoRoot, leaderCwd, 'merge', sourceRef);
         leaderHeadAfter = resolveLeaderHead(repoRoot, leaderCwd) ?? leaderHeadBefore;
       }
     }
@@ -1241,8 +2070,10 @@ async function prepareShutdownMergeReport(
     leaderHeadAfter,
   };
 
-  await mkdir(join(worktreePath, '.omx'), { recursive: true });
-  await writeFile(reportPath, renderWorktreeMergeReport(report), 'utf-8');
+  // Report I/O must not erase completed Git operations from the commit ledger.
+  await writeShutdownReport(repoRoot, worktreePath, renderWorktreeMergeReport(report)).catch((error) => {
+    process.stderr.write(`[team/runtime] shutdown report failed: ${String(error)}\n`);
+  });
   process.stdout.write(`${renderWorktreeMergeReport(report)}\n`);
   return report;
 }
@@ -1256,6 +2087,7 @@ async function prepareWorkerWorktreeShutdownReports(config: TeamConfig, leaderCw
       if (report) reports.push(report);
     } catch (error) {
       const worktreePath = resolve(worker.worktree_path);
+      const repoRoot = resolve(worker.worktree_repo_root);
       const reportPath = join(worktreePath, '.omx', 'diff.md');
       const fallback = [
         `# Worker ${worker.name} shutdown report`,
@@ -1266,8 +2098,7 @@ async function prepareWorkerWorktreeShutdownReports(config: TeamConfig, leaderCw
         `- merge_detail: ${String(error)}`,
         '',
       ].join('\n');
-      await mkdir(join(worktreePath, '.omx'), { recursive: true }).catch(() => {});
-      await writeFile(reportPath, fallback, 'utf-8').catch(() => {});
+      await writeShutdownReport(repoRoot, worktreePath, fallback).catch(() => {});
       process.stdout.write(`${fallback}\n`);
     }
   }
@@ -1383,6 +2214,81 @@ function resolveEffectiveTeamWorktreeMode(
   return { enabled: false };
 }
 
+function isExplicitUltragoalLinkedTeam(task: string, approvedExecution: unknown, selectedApprovedExecutionHint: unknown): boolean {
+  const approvedHaystack = [
+    JSON.stringify(approvedExecution ?? {}),
+    JSON.stringify(selectedApprovedExecutionHint ?? {}),
+  ].join('\n');
+  if (/(?:ultragoal|\.omx\/ultragoal)/i.test(approvedHaystack)) return true;
+  return /(?:\.omx\/ultragoal|ultragoal\s+(?:goal|plan|checkpoint)|goal\s+G\d{3}|\bG\d{3}[-\w]*\b)/i.test(task);
+}
+
+async function writeTeamPreflightContextPacket(params: {
+  teamName: string;
+  displayName: string;
+  teamStateRoot: string;
+  leaderCwd: string;
+  task: string;
+  workerCount: number;
+  workerBootstrapPlans: Array<{
+    workerName: string;
+    workerRole: string;
+    workerTasks: TeamTask[];
+  }>;
+  approvedExecution: ApprovedTeamExecutionBinding | null;
+  ultragoalOutcome: {
+    status: string;
+    context?: { activeGoalId?: string; activeGoalTitle?: string } | null;
+    warning?: { message?: string } | null;
+  };
+}): Promise<string> {
+  const packetPath = join(params.teamStateRoot, 'team', params.teamName, 'preflight-context.json');
+  const packet = {
+    schema_version: 1,
+    created_at: new Date().toISOString(),
+    team_id: params.teamName,
+    display_name: params.displayName,
+    leader_cwd: params.leaderCwd,
+    task: params.task,
+    worker_count: params.workerCount,
+    worker_allocation: params.workerBootstrapPlans.map((plan) => ({
+      worker: plan.workerName,
+      role: plan.workerRole,
+      task_ids: plan.workerTasks.map((task) => task.id),
+      task_subjects: plan.workerTasks.map((task) => task.subject),
+    })),
+    approved_execution: params.approvedExecution
+      ? {
+        prd_path: params.approvedExecution.prd_path,
+        task: params.approvedExecution.task,
+      }
+      : null,
+    ultragoal: {
+      status: params.ultragoalOutcome.status,
+      active_goal_id: params.ultragoalOutcome.context?.activeGoalId ?? null,
+      active_goal_title: params.ultragoalOutcome.context?.activeGoalTitle ?? null,
+      warning: params.ultragoalOutcome.warning?.message ?? null,
+    },
+    verification_checklist: [
+      'collect worker evidence before leader checkpoint',
+      'run targeted verification for changed files',
+      'leader performs any Ultragoal checkpoint from fresh get_goal evidence',
+    ],
+    prohibitions: [
+      'workers_must_not_mutate_ultragoal',
+      'workers_must_not_checkpoint_ultragoal',
+    ],
+    resume_instructions: [
+      `After compaction, reload ${packetPath}`,
+      'Verify the active Ultragoal goal still matches this packet before checkpointing.',
+      'Resume Team monitoring with omx team status before dispatching follow-up work.',
+    ],
+  };
+  await mkdir(dirname(packetPath), { recursive: true });
+  await writeFile(packetPath, `${JSON.stringify(packet, null, 2)}\n`, 'utf-8');
+  return packetPath;
+}
+
 const MODEL_INSTRUCTIONS_FILE_ENV = 'OMX_MODEL_INSTRUCTIONS_FILE';
 const TEAM_STATE_ROOT_ENV = 'OMX_TEAM_STATE_ROOT';
 const TEAM_LEADER_CWD_ENV = 'OMX_TEAM_LEADER_CWD';
@@ -1395,7 +2301,7 @@ const STARTUP_TIMING_LOG_VERSION = 1;
 type StartupTimingPhase =
   | 'startup_direct_bypass'
   | 'split_returned'
-  | 'identity_inbox_written'
+  | 'identity_written'
   | 'ready_wait_start'
   | 'ready_wait_end'
   | 'dispatch_queued'
@@ -1495,10 +2401,13 @@ function resolveInstructionStateRoot(worktreePath?: string | null): string | und
   return worktreePath ? WORKTREE_TRIGGER_STATE_ROOT : undefined;
 }
 
-function assertPromptModeWorkerCliSupported(workerCliPlan: readonly TeamWorkerCli[]): void {
+function assertPromptModeWorkerCliSupported(
+  workerCliPlan: readonly TeamWorkerCli[],
+  env: NodeJS.ProcessEnv = process.env,
+): void {
   if (
     workerCliPlan.some((workerCli) => workerCli === 'codex')
-    && process.env[PROMPT_MODE_CODEX_TEST_ALLOW_ENV] !== '1'
+    && env[PROMPT_MODE_CODEX_TEST_ALLOW_ENV] !== '1'
   ) {
     throw new Error(
       `${PROMPT_MODE_CODEX_UNSUPPORTED_REASON}: Codex prompt workers require a terminal; use interactive team mode or set OMX_TEAM_WORKER_CLI=claude/gemini for prompt-mode teammates.`,
@@ -1509,7 +2418,7 @@ function assertPromptModeWorkerCliSupported(workerCliPlan: readonly TeamWorkerCl
 function resolveWorkerReadyTimeoutMs(env: NodeJS.ProcessEnv): number {
   const raw = env.OMX_TEAM_READY_TIMEOUT_MS;
   const parsed = Number.parseInt(String(raw ?? ''), 10);
-  if (Number.isFinite(parsed) && parsed >= 5_000) return parsed;
+  if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
   return 45_000;
 }
 
@@ -1518,7 +2427,7 @@ function resolveWorkerStartupEvidenceTimeoutMs(
   workerReadyTimeoutMs: number,
 ): number {
   const raw = Number.parseInt(String(env.OMX_TEAM_STARTUP_EVIDENCE_TIMEOUT_MS ?? ''), 10);
-  if (Number.isFinite(raw) && raw >= 500) return raw;
+  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
   return Math.max(
     STARTUP_EVIDENCE_TIMEOUT_MS,
     Math.min(workerReadyTimeoutMs, STARTUP_EVIDENCE_LAUNCH_TIMEOUT_MS),
@@ -1723,11 +2632,15 @@ function shouldSkipWorkerReadyWait(env: NodeJS.ProcessEnv): boolean {
   return env.OMX_TEAM_SKIP_READY_WAIT === '1';
 }
 
-function isRecoverableInteractiveStartupReason(reason: string): boolean {
+function isStartupEvidenceMissingReason(reason: string): boolean {
   const normalized = reason.trim().toLowerCase();
-  return normalized.includes('startup_no_evidence')
-    || normalized.includes('fallback_attempted_but_unconfirmed')
-    || normalized.includes('ready_prompt_timeout');
+  return normalized.includes('ready_prompt_timeout')
+    || normalized.includes('no_evidence')
+    || normalized.includes('fallback_attempted_but_unconfirmed');
+}
+
+function isStartupIncompatibleReason(reason: string): boolean {
+  return reason.trim() === 'codex_bypass_mdm_incompatible';
 }
 
 async function recordRecoverableStartupIssue(params: {
@@ -1739,7 +2652,7 @@ async function recordRecoverableStartupIssue(params: {
 }): Promise<void> {
   const { teamName, workerName, taskIds, reason, cwd } = params;
   const updatedAt = new Date().toISOString();
-  const currentTaskId = reason === 'ready_prompt_timeout' ? undefined : taskIds[0];
+  const currentTaskId = isStartupEvidenceMissingReason(reason) || isStartupIncompatibleReason(reason) ? undefined : taskIds[0];
   await writeWorkerStatus(
     teamName,
     workerName,
@@ -1839,7 +2752,7 @@ function registerPromptWorkerHandle(
     const teamHandles = promptWorkerRegistry.get(teamName);
     if (!teamHandles) return;
     const handle = teamHandles.get(workerName);
-    if (handle?.processGroupId && isProcessGroupAlive(handle.processGroupId)) {
+    if (handle?.processGroupId && probeProcessGroupLiveness(handle.processGroupId) !== 'gone') {
       return;
     }
     teamHandles.delete(workerName);
@@ -1858,30 +2771,85 @@ function removePromptWorkerHandle(teamName: string, workerName: string): void {
   if (teamHandles.size === 0) promptWorkerRegistry.delete(teamName);
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0) return false;
+function probePidLiveness(pid: number): 'alive' | 'gone' | 'unknown' {
+  if (!Number.isFinite(pid) || pid <= 0) return 'gone';
   try {
     process.kill(pid, 0);
-    return true;
+    return 'alive';
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return 'gone';
     process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
-    return false;
+    return 'unknown';
   }
 }
 
-function isProcessGroupAlive(processGroupId: number): boolean {
-  if (process.platform === 'win32') return false;
-  if (!Number.isFinite(processGroupId) || processGroupId <= 0) return false;
-  try {
-    process.kill(-processGroupId, 0);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
-    return false;
+function isPidAlive(pid: number): boolean {
+  return probePidLiveness(pid) === 'alive';
+}
+
+function isPidGone(pid: number): boolean {
+  return probePidLiveness(pid) === 'gone';
+}
+
+interface TrackedProcessRecordV2 {
+  pid: number;
+  process_identity: SharedProcessIdentity;
+}
+
+// V1 (legacy, read-only): Linux-only.
+type TrackedProcessRecordV1 = { pid: number; start_time: string };
+type TrackedProcessRecord = TrackedProcessRecordV1 | TrackedProcessRecordV2;
+
+async function captureProcessIdentity(pid: number): Promise<TrackedProcessRecordV2 | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const observation = defaultProcessInspectionProvider.observeProcess(pid, process.platform);
+  if (observation.kind !== 'identity') return null;
+  return { pid, process_identity: observation.identity };
+}
+
+async function captureProcessIdentities(pids: readonly number[]): Promise<TrackedProcessRecordV2[] | null> {
+  const identities = await Promise.all([...new Set(pids)].map((pid) => captureProcessIdentity(pid)));
+  return identities.every((identity): identity is TrackedProcessRecordV2 => identity !== null) ? identities : null;
+}
+
+async function probeProcessIdentity(identity: TrackedProcessRecord): Promise<'gone' | 'same' | 'reused_or_unknown'> {
+  const recorded: SharedProcessIdentity = 'process_identity' in identity
+    ? identity.process_identity
+    : { platform: 'linux', birth: identity.start_time };
+  const runtimePlatform = 'process_identity' in identity
+    ? identity.process_identity.platform
+    : 'linux'; // V1 is always Linux.
+  if (runtimePlatform !== process.platform && 'process_identity' in identity) {
+    return 'reused_or_unknown';
+  }
+  const classification: IdentityClassification = classifyRecordedIdentity(
+    recorded,
+    process.platform,
+    defaultProcessInspectionProvider,
+    identity.pid,
+  );
+  switch (classification.status) {
+    case 'match': return 'same';
+    case 'gone': return 'gone';
+    case 'birth-mismatch': return 'reused_or_unknown';
+    case 'identity-unavailable': return 'reused_or_unknown';
   }
 }
+
+
+function probeProcessGroupLiveness(processGroupId: number): 'alive' | 'gone' | 'unknown' {
+  if (process.platform === 'win32') return 'gone';
+  if (!Number.isFinite(processGroupId) || processGroupId <= 0) return 'gone';
+  try {
+    process.kill(-processGroupId, 0);
+    return 'alive';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return 'gone';
+    process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
+    return 'unknown';
+  }
+}
+
 
 interface PromptWorkerTeardownResult {
   terminated: boolean;
@@ -1951,11 +2919,11 @@ async function waitForTrackedPidsExit(pids: readonly number[], timeoutMs: number
 
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
-    if (tracked.every((pid) => !isPidAlive(pid))) return true;
+    if (tracked.every(isPidGone)) return true;
     await new Promise((resolve) => setTimeout(resolve, PROMPT_WORKER_EXIT_POLL_MS));
   }
 
-  return tracked.every((pid) => !isPidAlive(pid));
+  return tracked.every(isPidGone);
 }
 
 async function terminateTrackedProcessTree(
@@ -1986,9 +2954,9 @@ async function terminateTrackedProcessTree(
 
     const groupDeadline = Date.now() + Math.max(0, graceMs);
     while (Date.now() < groupDeadline) {
-      const groupAlive = isProcessGroupAlive(processGroupId);
-      const descendantsAlive = trackedPids.some((pid) => isPidAlive(pid));
-      if (!groupAlive && !descendantsAlive) {
+      const groupGone = probeProcessGroupLiveness(processGroupId) === 'gone';
+      const descendantsGone = trackedPids.every(isPidGone);
+      if (groupGone && descendantsGone) {
         return { terminated: true, forcedKill: false, trackedPids };
       }
       await new Promise((resolve) => setTimeout(resolve, PROMPT_WORKER_EXIT_POLL_MS));
@@ -2014,16 +2982,16 @@ async function terminateTrackedProcessTree(
 
     const killDeadline = Date.now() + Math.max(0, killWaitMs);
     while (Date.now() < killDeadline) {
-      const groupAlive = isProcessGroupAlive(processGroupId);
-      const descendantsAlive = trackedPids.some((pid) => isPidAlive(pid));
-      if (!groupAlive && !descendantsAlive) {
+      const groupGone = probeProcessGroupLiveness(processGroupId) === 'gone';
+      const descendantsGone = trackedPids.every(isPidGone);
+      if (groupGone && descendantsGone) {
         return { terminated: true, forcedKill: true, trackedPids };
       }
       await new Promise((resolve) => setTimeout(resolve, PROMPT_WORKER_EXIT_POLL_MS));
     }
 
     return {
-      terminated: !isProcessGroupAlive(processGroupId) && trackedPids.every((pid) => !isPidAlive(pid)),
+      terminated: probeProcessGroupLiveness(processGroupId) === 'gone' && trackedPids.every(isPidGone),
       forcedKill: true,
       trackedPids,
     };
@@ -2032,7 +3000,7 @@ async function terminateTrackedProcessTree(
   const trackedPids = collectProcessTreePids(rootPid);
   if (trackedPids.length === 0) {
     return {
-      terminated: !isPidAlive(rootPid),
+      terminated: isPidGone(rootPid),
       forcedKill: false,
       trackedPids: [],
     };
@@ -2070,6 +3038,401 @@ async function terminateTrackedProcessTree(
   };
 }
 
+type ExactPaneUnavailableProof = Extract<ExactPaneProof, { status: 'unavailable' }>;
+
+type ExactPaneProcessTreeTeardown = {
+  terminated: boolean;
+  stopped: boolean;
+  trackedPids: number[];
+  authorizedPanePid?: number;
+  proofUnavailable?: ExactPaneUnavailableProof;
+  trackedProcessIdentities?: TrackedProcessRecord[];
+
+};
+
+type ExactPaneProcessProbe =
+  | { status: 'alive' | 'gone' | 'stopped' | 'unknown' }
+  | { status: 'unavailable'; proof: ExactPaneUnavailableProof };
+
+/**
+ * Every operating-system effect attributed to an explicit pane must re-read
+ * the pane's global row immediately before that effect. A changed/dead row is
+ * not a fallback opportunity: it stops this pane's process-tree teardown.
+ */
+function reproveExactPaneAfterProcessEsrcH(
+  paneId: string,
+): ExactPaneProcessProbe {
+  const proof = readExactPaneProofSync(paneId);
+  if (proof.status === 'unavailable') return { status: 'unavailable', proof };
+  if (proof.status === 'gone') return { status: 'gone' };
+  // ESRCH establishes only that the process was absent. A still-live pane row
+  // is not authority to advance the pane lifecycle without an absent reproof.
+  return { status: 'stopped' };
+}
+
+function signalExactPaneProcess(
+  paneId: string,
+  authorizedPanePid: number,
+  pid: number,
+  signal: NodeJS.Signals,
+): ExactPaneProcessProbe {
+  const proof = readExactPaneProofSync(paneId);
+  if (proof.status === 'unavailable') return { status: 'unavailable', proof };
+  if (proof.status === 'live' && proof.pid !== authorizedPanePid) return { status: 'stopped' };
+  if (proof.status === 'gone') return { status: 'stopped' };
+  try {
+    process.kill(pid, signal);
+    return { status: 'alive' };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+      ? reproveExactPaneAfterProcessEsrcH(paneId)
+      : { status: 'unknown' };
+  }
+}
+
+function probeExactPaneProcess(
+  paneId: string,
+  authorizedPanePid: number,
+  pid: number,
+): ExactPaneProcessProbe {
+  const proof = readExactPaneProofSync(paneId);
+  if (proof.status === 'unavailable') return { status: 'unavailable', proof };
+  if (proof.status === 'live' && proof.pid !== authorizedPanePid) return { status: 'stopped' };
+  try {
+    process.kill(pid, 0);
+    return proof.status === 'gone' ? { status: 'stopped' } : { status: 'alive' };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+      ? reproveExactPaneAfterProcessEsrcH(paneId)
+      : { status: 'unknown' };
+  }
+}
+
+async function waitForExactPaneTrackedPidsExit(
+  paneId: string,
+  authorizedPanePid: number,
+  pids: readonly number[],
+  timeoutMs: number,
+): Promise<ExactPaneProcessTreeTeardown> {
+  const trackedPids = [...pids];
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  do {
+    let anyAlive = false;
+    for (const pid of trackedPids) {
+      const probe = probeExactPaneProcess(paneId, authorizedPanePid, pid);
+      if (probe.status === 'unavailable') return { terminated: false, stopped: true, trackedPids, authorizedPanePid, proofUnavailable: probe.proof };
+      if (probe.status === 'stopped') return { terminated: false, stopped: true, trackedPids, authorizedPanePid };
+      if (probe.status === 'unknown') return { terminated: false, stopped: true, trackedPids, authorizedPanePid };
+      if (probe.status === 'alive') anyAlive = true;
+    }
+    if (!anyAlive) return { terminated: true, stopped: false, trackedPids, authorizedPanePid };
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, PROMPT_WORKER_EXIT_POLL_MS));
+  } while (Date.now() < deadline);
+
+  for (const pid of trackedPids) {
+    const probe = probeExactPaneProcess(paneId, authorizedPanePid, pid);
+    if (probe.status === 'unavailable') return { terminated: false, stopped: true, trackedPids, authorizedPanePid, proofUnavailable: probe.proof };
+    if (probe.status === 'stopped' || probe.status === 'unknown') return { terminated: false, stopped: true, trackedPids, authorizedPanePid };
+    if (probe.status === 'alive') return { terminated: false, stopped: false, trackedPids, authorizedPanePid };
+  }
+  return { terminated: true, stopped: false, trackedPids, authorizedPanePid };
+}
+
+async function terminateExactPaneProcessTree(
+  paneId: string,
+  expectedPanePid?: number,
+  graceMs: number = PROMPT_WORKER_SIGTERM_WAIT_MS,
+  killWaitMs: number = PROMPT_WORKER_SIGKILL_WAIT_MS,
+  authorizePaneEffect?: (paneId: string, pid: number) => boolean,
+): Promise<ExactPaneProcessTreeTeardown> {
+  const authorization = readExactPaneProofSync(paneId);
+  if (authorization.status === 'unavailable') return { terminated: false, stopped: true, trackedPids: [], proofUnavailable: authorization };
+  if (authorization.status === 'gone') return { terminated: true, stopped: true, trackedPids: [] };
+  if (typeof expectedPanePid === 'number' && authorization.pid !== expectedPanePid) {
+    return { terminated: false, stopped: true, trackedPids: [], authorizedPanePid: authorization.pid, proofUnavailable: {
+      status: 'unavailable', paneId, reason: 'pane_pid_changed', detail: `expected ${expectedPanePid}, got ${authorization.pid}`,
+    } };
+  }
+  if (authorizePaneEffect && !authorizePaneEffect(paneId, authorization.pid)) {
+    return {
+      terminated: false,
+      stopped: true,
+      trackedPids: [],
+      authorizedPanePid: authorization.pid,
+      proofUnavailable: {
+        status: 'unavailable',
+        paneId,
+        reason: 'pane_pid_changed',
+        detail: 'pane owner authorization changed',
+      },
+    };
+  }
+
+
+  const trackedPids = collectProcessTreePids(authorization.pid);
+  if (trackedPids.length === 0) return { terminated: true, stopped: false, trackedPids, authorizedPanePid: authorization.pid };
+  // Birth evidence is mandatory for descendant signals. A pane's pinned PID
+  // authorizes its root process, but a numeric descendant PID is never enough:
+  // its /proc start time must still match immediately before each signal.
+  const trackedProcessIdentities = await captureProcessIdentities(trackedPids) ?? undefined;
+  const trackedProcessIdentityByPid = new Map(
+    (trackedProcessIdentities ?? []).map((identity) => [identity.pid, identity]),
+  );
+  const revalidateDescendantIdentity = async (pid: number): Promise<boolean> => {
+    if (pid === authorization.pid) return true;
+    const identity = trackedProcessIdentityByPid.get(pid);
+    return identity !== undefined && (await probeProcessIdentity(identity)) === 'same';
+  };
+  for (const pid of trackedPids) {
+    if (authorizePaneEffect && !authorizePaneEffect(paneId, authorization.pid)) {
+      return {
+        terminated: false,
+        stopped: true,
+        trackedPids,
+        trackedProcessIdentities,
+        authorizedPanePid: authorization.pid,
+        proofUnavailable: {
+          status: 'unavailable',
+          paneId,
+          reason: 'pane_pid_changed',
+          detail: 'pane owner authorization changed',
+        },
+      };
+    }
+    if (!await revalidateDescendantIdentity(pid)) {
+      return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid };
+    }
+
+    const signal = signalExactPaneProcess(paneId, authorization.pid, pid, 'SIGTERM');
+    if (signal.status === 'unavailable') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid, proofUnavailable: signal.proof };
+    if (signal.status === 'stopped' || signal.status === 'unknown') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid };
+  }
+  const graceful = await waitForExactPaneTrackedPidsExit(paneId, authorization.pid, trackedPids, graceMs);
+  if (graceful.terminated || graceful.stopped) return { ...graceful, trackedProcessIdentities };
+  for (const pid of trackedPids) {
+    const probe = probeExactPaneProcess(paneId, authorization.pid, pid);
+    if (probe.status === 'unavailable') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid, proofUnavailable: probe.proof };
+    if (probe.status === 'stopped') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid };
+    if (probe.status === 'gone') continue;
+    if (authorizePaneEffect && !authorizePaneEffect(paneId, authorization.pid)) {
+      return {
+        terminated: false,
+        stopped: true,
+        trackedPids,
+        trackedProcessIdentities,
+        authorizedPanePid: authorization.pid,
+        proofUnavailable: {
+          status: 'unavailable',
+          paneId,
+          reason: 'pane_pid_changed',
+          detail: 'pane owner authorization changed',
+        },
+      };
+    }
+    if (!await revalidateDescendantIdentity(pid)) {
+      return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid };
+    }
+    const signal = signalExactPaneProcess(paneId, authorization.pid, pid, 'SIGKILL');
+    if (signal.status === 'unavailable') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid, proofUnavailable: signal.proof };
+    if (signal.status === 'stopped' || signal.status === 'unknown') return { terminated: false, stopped: true, trackedPids, trackedProcessIdentities, authorizedPanePid: authorization.pid };
+  }
+  return { ...(await waitForExactPaneTrackedPidsExit(paneId, authorization.pid, trackedPids, killWaitMs)), trackedProcessIdentities };
+}
+
+type GonePaneDescendantCleanupDebtEntry =
+  | {
+    pane_id: string;
+    authorized_pane_pid: number;
+    tracked_processes: TrackedProcessRecord[];
+
+    evidence: string;
+  }
+  | {
+    pane_id: string;
+    authorized_pane_pid: number;
+    tracked_pids: number[];
+    tracked_processes?: TrackedProcessRecord[];
+
+    evidence: 'process_identity_unavailable';
+  };
+
+type GonePaneDescendantCleanupDebt = {
+  schema_version: 1;
+  operation: 'gone_pane_descendant_cleanup';
+  entries: GonePaneDescendantCleanupDebtEntry[];
+};
+
+function gonePaneDescendantCleanupDebtPath(teamName: string, cwd: string, config?: TeamConfig): string {
+  const stateRoot = config?.team_state_root ?? resolveCanonicalTeamStateRoot(resolve(cwd));
+  return join(stateRoot, 'team', teamName, '.gone-pane-descendant-cleanup-debt.json');
+}
+
+function trackedPidsFromGonePaneDebtEntry(entry: GonePaneDescendantCleanupDebtEntry): number[] {
+  return 'tracked_pids' in entry
+    ? entry.tracked_pids
+    : entry.tracked_processes.map((identity) => identity.pid);
+}
+
+async function persistGonePaneDescendantCleanupDebt(params: {
+  teamName: string;
+  cwd: string;
+  config: TeamConfig;
+  paneId: string;
+  teardown: ExactPaneProcessTreeTeardown;
+}): Promise<void> {
+  const { teamName, cwd, config, paneId, teardown } = params;
+  const unresolvedTrackedPids = teardown.trackedPids.filter((pid) => probePidLiveness(pid) !== 'gone');
+  if (unresolvedTrackedPids.length === 0 || typeof teardown.authorizedPanePid !== 'number') return;
+  const liveTrackedProcesses = (teardown.trackedProcessIdentities ?? []).filter((identity) => (
+    unresolvedTrackedPids.includes(identity.pid)
+  ));
+  const debtPath = gonePaneDescendantCleanupDebtPath(teamName, cwd, config);
+  let prior: GonePaneDescendantCleanupDebt = { schema_version: 1, operation: 'gone_pane_descendant_cleanup', entries: [] };
+  try {
+    prior = JSON.parse(await readFile(debtPath, 'utf8')) as GonePaneDescendantCleanupDebt;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('gone_pane_descendant_cleanup_debt_unreadable');
+  }
+  if (!isValidGonePaneDescendantCleanupDebt(prior)) throw new Error('gone_pane_descendant_cleanup_debt_malformed');
+
+  const priorEntry = prior.entries.find((entry) => entry.pane_id === paneId);
+  const entries = prior.entries.filter((entry) => entry.pane_id !== paneId);
+  if (liveTrackedProcesses.length !== unresolvedTrackedPids.length) {
+    const priorIdentities = priorEntry?.tracked_processes ?? [];
+
+    const identitiesByPid = new Map(priorIdentities.map((identity) => [identity.pid, identity]));
+    for (const identity of liveTrackedProcesses) {
+      if (!identitiesByPid.has(identity.pid)) identitiesByPid.set(identity.pid, identity);
+    }
+    entries.push({
+      pane_id: paneId,
+      authorized_pane_pid: teardown.authorizedPanePid,
+      tracked_pids: [...new Set([...(priorEntry ? trackedPidsFromGonePaneDebtEntry(priorEntry) : []), ...unresolvedTrackedPids])],
+      ...(identitiesByPid.size > 0 ? { tracked_processes: [...identitiesByPid.values()] } : {}),
+      evidence: 'process_identity_unavailable',
+    });
+  } else {
+    entries.push({
+      pane_id: paneId,
+      authorized_pane_pid: teardown.authorizedPanePid,
+      tracked_processes: liveTrackedProcesses,
+      evidence: teardown.proofUnavailable
+        ? `${teardown.proofUnavailable.reason}:${teardown.proofUnavailable.detail ?? ''}`
+        : 'pane_authority_lost_during_descendant_teardown',
+    });
+  }
+  await writeAtomic(debtPath, JSON.stringify({ schema_version: 1, operation: 'gone_pane_descendant_cleanup', entries }, null, 2));
+}
+
+const TRACKED_PROCESS_PLATFORMS = new Set<NodeJS.Platform>([
+  'aix', 'android', 'darwin', 'freebsd', 'haiku', 'linux', 'openbsd', 'sunos', 'win32', 'cygwin', 'netbsd',
+]);
+const TRACKED_PROCESS_BIRTH_PATTERN = /^\d+(?:\.\d+)?$/;
+const TRACKED_PROCESS_CMDLINE_HASH_PATTERN = /^[a-f0-9]{64}$/;
+
+function isValidSharedProcessIdentity(value: unknown): value is SharedProcessIdentity {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const identity = value as Partial<SharedProcessIdentity>;
+  if (Object.keys(identity).some((key) => key !== 'platform' && key !== 'birth' && key !== 'cmdline_hash')) return false;
+  return typeof identity.platform === 'string'
+    && TRACKED_PROCESS_PLATFORMS.has(identity.platform as NodeJS.Platform)
+    && typeof identity.birth === 'string'
+    && TRACKED_PROCESS_BIRTH_PATTERN.test(identity.birth)
+    && (identity.cmdline_hash === undefined
+      || typeof identity.cmdline_hash === 'string' && TRACKED_PROCESS_CMDLINE_HASH_PATTERN.test(identity.cmdline_hash));
+}
+
+function isValidProcessIdentity(value: unknown): value is TrackedProcessRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const candidate = value as {
+    pid?: unknown;
+    start_time?: unknown;
+    process_identity?: unknown;
+  };
+  if (!Number.isSafeInteger(candidate.pid) || (candidate.pid as number) <= 0) return false;
+  if ('process_identity' in candidate) return isValidSharedProcessIdentity(candidate.process_identity);
+  return typeof candidate.start_time === 'string' && /^[0-9]+$/.test(candidate.start_time);
+}
+
+
+function isValidGonePaneDescendantCleanupDebt(value: unknown): value is GonePaneDescendantCleanupDebt {
+  if (typeof value !== 'object' || value === null) return false;
+  const debt = value as Partial<GonePaneDescendantCleanupDebt>;
+  if (debt.schema_version !== 1 || debt.operation !== 'gone_pane_descendant_cleanup' || !Array.isArray(debt.entries)) return false;
+  if (new Set(debt.entries.map((entry) => (entry as { pane_id?: unknown })?.pane_id)).size !== debt.entries.length) return false;
+  return debt.entries.every((entry) => {
+    if (typeof entry !== 'object' || entry === null) return false;
+    const candidate = entry as {
+      pane_id?: unknown;
+      authorized_pane_pid?: unknown;
+      evidence?: unknown;
+      tracked_pids?: unknown;
+      tracked_processes?: unknown;
+    };
+    if (typeof candidate.pane_id !== 'string' || !/^%[0-9]+$/.test(candidate.pane_id)
+      || !Number.isSafeInteger(candidate.authorized_pane_pid)
+      || (candidate.authorized_pane_pid as number) <= 0) return false;
+    if (candidate.evidence === 'process_identity_unavailable') {
+      const trackedPids = candidate.tracked_pids as number[];
+      if (!Array.isArray(candidate.tracked_pids) || candidate.tracked_pids.length === 0
+        || trackedPids.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)
+        || new Set(trackedPids).size !== trackedPids.length) return false;
+      if (candidate.tracked_processes === undefined) return true;
+      if (!Array.isArray(candidate.tracked_processes) || !candidate.tracked_processes.every(isValidProcessIdentity)) return false;
+      const trackedProcesses = candidate.tracked_processes as TrackedProcessRecord[];
+
+      return trackedProcesses.every((identity) => trackedPids.includes(identity.pid))
+        && new Set(trackedProcesses.map((identity) => identity.pid)).size === trackedProcesses.length;
+    }
+    if (typeof candidate.evidence !== 'string' || candidate.evidence.length === 0
+      || candidate.tracked_pids !== undefined
+      || !Array.isArray(candidate.tracked_processes) || candidate.tracked_processes.length === 0
+      || !candidate.tracked_processes.every(isValidProcessIdentity)) return false;
+    const trackedProcesses = candidate.tracked_processes as TrackedProcessRecord[];
+
+    return new Set(trackedProcesses.map((identity) => identity.pid)).size === trackedProcesses.length;
+
+  });
+}
+
+async function reconcileGonePaneDescendantCleanupDebt(teamName: string, cwd: string, config?: TeamConfig): Promise<void> {
+  const debtPath = gonePaneDescendantCleanupDebtPath(teamName, cwd, config);
+  if (!existsSync(debtPath)) return;
+  let debt: GonePaneDescendantCleanupDebt;
+  try {
+    debt = JSON.parse(await readFile(debtPath, 'utf8')) as GonePaneDescendantCleanupDebt;
+  } catch {
+    throw new Error('gone_pane_descendant_cleanup_debt_unreadable');
+  }
+  if (!isValidGonePaneDescendantCleanupDebt(debt)) throw new Error('gone_pane_descendant_cleanup_debt_malformed');
+  const unresolved: GonePaneDescendantCleanupDebtEntry[] = [];
+  for (const entry of debt.entries) {
+    if ('tracked_pids' in entry) {
+      const trackedProcesses = entry.tracked_processes ?? [];
+      const knownIdentities = new Map<number, TrackedProcessRecord>(
+        trackedProcesses.map((identity) => [identity.pid, identity]),
+      );
+      const states: Array<'gone' | 'same' | 'reused_or_unknown'> = await Promise.all(entry.tracked_pids.map((pid: number) => {
+        const identity = knownIdentities.get(pid);
+        return identity ? probeProcessIdentity(identity) : Promise.resolve(
+          probePidLiveness(pid) === 'gone' ? 'gone' as const : 'reused_or_unknown' as const,
+        );
+      }));
+      if (states.some((state: string) => state !== 'gone')) unresolved.push(entry);
+      continue;
+    }
+    const states: Array<'gone' | 'same' | 'reused_or_unknown'> = await Promise.all(entry.tracked_processes.map(probeProcessIdentity));
+    if (states.some((state: string) => state !== 'gone')) unresolved.push(entry);
+  }
+  if (unresolved.length === 0) {
+    await removeDurableFile(debtPath);
+    return;
+  }
+  await writeAtomic(debtPath, JSON.stringify({ ...debt, entries: unresolved }, null, 2));
+  throw new Error(`gone_pane_descendant_cleanup_debt_unresolved:${unresolved.map((entry) => entry.pane_id).join(',')}`);
+}
+
 async function teardownPromptWorker(
   teamName: string,
   workerName: string,
@@ -2090,7 +3453,9 @@ async function teardownPromptWorker(
   }
 
   const teardown = await terminateTrackedProcessTree(pid ?? 0, processGroupId);
-  const processGone = processGroupId ? !isProcessGroupAlive(processGroupId) : !isPidAlive(pid!);
+  const processGone = processGroupId
+    ? probeProcessGroupLiveness(processGroupId) === 'gone'
+    : isPidGone(pid!);
   if (teardown.terminated && processGone) {
     removePromptWorkerHandle(teamName, workerName);
     return { terminated: true, forcedKill: teardown.forcedKill, pid };
@@ -2105,34 +3470,29 @@ async function teardownPromptWorker(
     },
     cwd,
   ).catch(() => {});
-  if (!teardown.terminated) {
-    await appendTeamEvent(
-      teamName,
-      {
-        type: 'worker_stopped',
-        worker: workerName,
-        reason: `prompt_teardown_failed:${context}:pid=${pid}`,
-      },
-      cwd,
-    ).catch(() => {});
-    return {
-      terminated: false,
-      forcedKill: teardown.forcedKill,
-      pid,
-      error: 'still_alive_after_sigkill',
-    };
-  }
-
-  removePromptWorkerHandle(teamName, workerName);
-  return { terminated: true, forcedKill: teardown.forcedKill, pid };
+  await appendTeamEvent(
+    teamName,
+    {
+      type: 'worker_stopped',
+      worker: workerName,
+      reason: `prompt_teardown_failed:${context}:pid=${pid}`,
+    },
+    cwd,
+  ).catch(() => {});
+  return {
+    terminated: false,
+    forcedKill: teardown.forcedKill,
+    pid,
+    error: 'still_alive_after_sigkill',
+  };
 }
 
 function isPromptWorkerAlive(config: TeamConfig, worker: WorkerInfo): boolean {
   const handle = getPromptWorkerHandle(config.name, worker.name);
   if (handle?.child.exitCode === null && !handle.child.killed) return true;
-  if (handle?.processGroupId && isProcessGroupAlive(handle.processGroupId)) return true;
-  if (process.platform !== 'win32' && isProcessGroupAlive(worker.pid as number)) return true;
-  return isPidAlive(worker.pid as number);
+  if (handle?.processGroupId && probeProcessGroupLiveness(handle.processGroupId) !== 'gone') return true;
+  if (process.platform !== 'win32' && probeProcessGroupLiveness(worker.pid as number) !== 'gone') return true;
+  return probePidLiveness(worker.pid as number) !== 'gone';
 }
 
 export { TEAM_LOW_COMPLEXITY_DEFAULT_MODEL };
@@ -2160,7 +3520,7 @@ function spawnPromptWorker(
     initialPrompt,
     workerRole,
   );
-  const childEnv = { ...process.env, ...processSpec.env };
+  const childEnv = scrubTeamWorkerHudOwnershipEnv({ ...process.env, ...processSpec.env });
   // Prompt workers are external CLI processes, not in-process runtime code.
   // Keeping c8's NODE_V8_COVERAGE in their environment makes coverage runs
   // track long-lived fake worker descendants and can keep node --test alive
@@ -2188,38 +3548,43 @@ export function resolveWorkerLaunchArgsFromEnv(
   preferredReasoning?: TeamReasoningEffort,
   workerCliOverride?: TeamWorkerCli,
 ): string[] {
-  const inheritedArgs = (typeof inheritedLeaderModel === 'string' && inheritedLeaderModel.trim() !== '')
-    ? ['--model', inheritedLeaderModel.trim()]
+  const inheritedFromEnv = typeof env[TEAM_WORKER_INHERITED_MODEL_ENV] === 'string'
+    ? env[TEAM_WORKER_INHERITED_MODEL_ENV]?.trim()
+    : undefined;
+  const effectiveInheritedModel = typeof inheritedLeaderModel === 'string' && inheritedLeaderModel.trim() !== ''
+    ? inheritedLeaderModel.trim()
+    : inheritedFromEnv;
+  const inheritedArgs = effectiveInheritedModel
+    ? ['--model', effectiveInheritedModel]
     : [];
   const fallbackModel = resolveAgentDefaultModel(agentType, env.CODEX_HOME);
-
-  // Detect if an explicit reasoning override exists before resolving (for log source labelling)
-  const preEnvArgs = splitWorkerLaunchArgs(env.OMX_TEAM_WORKER_LAUNCH_ARGS);
-  const preAllArgs = [...preEnvArgs, ...inheritedArgs];
-  const hasExplicitReasoning = parseTeamWorkerLaunchArgs(preAllArgs).reasoningOverride !== null;
-
-  const resolved = resolveTeamWorkerLaunchArgs({
+  const diagnostics = resolveTeamWorkerLaunchDiagnostics({
     existingRaw: env.OMX_TEAM_WORKER_LAUNCH_ARGS,
     inheritedArgs,
     fallbackModel,
     preferredReasoning,
+    honorRoleModel: shouldHonorAgentRoleModel(agentType, env.CODEX_HOME),
+    requestedAgentType: agentType,
   });
 
-  // Extract resolved model and thinking level from result args for startup log
-  const resolvedParsed = parseTeamWorkerLaunchArgs(resolved);
-  const resolvedModel = resolvedParsed.modelOverride ?? fallbackModel ?? 'default';
-  const reasoningMatch = resolvedParsed.reasoningOverride?.match(/model_reasoning_effort\s*=\s*"?(\w+)"?/);
-  const thinkingLevel = reasoningMatch?.[1] ?? 'none';
-  const source = hasExplicitReasoning
-    ? 'explicit'
-    : (preferredReasoning ? 'role-default' : 'none/default-none');
+  const resolved = diagnostics.actualLaunchArgs;
+  const resolvedModel = diagnostics.actualModel ?? diagnostics.requestedDefaultModel ?? 'default';
+  const thinkingLevel = diagnostics.actualReasoning ?? 'none';
+  const source = diagnostics.reasoningSource === 'none'
+    ? 'none/default-none'
+    : diagnostics.reasoningSource;
+  const modelSource = diagnostics.modelSource;
+  const inheritedParentModel = diagnostics.inheritedParentModel ? 'yes' : 'no';
+  const requestedRole = diagnostics.requestedAgentType ?? 'unknown';
+  const requestedDefaultModel = diagnostics.requestedDefaultModel ?? 'none';
+  const requestedDefaultReasoning = diagnostics.requestedDefaultReasoning ?? 'none';
   const effectiveWorkerCli = workerCliOverride ?? resolveEffectiveWorkerCliForStartupLog(resolved, env);
   if (effectiveWorkerCli === 'claude') {
     console.log('[omx:team] worker startup resolution: model=claude source=local-settings');
   } else if (effectiveWorkerCli === 'gemini') {
     console.log('[omx:team] worker startup resolution: model=gemini source=local-settings');
   } else {
-    console.log(`[omx:team] worker startup resolution: model=${resolvedModel} thinking_level=${thinkingLevel} source=${source}`);
+    console.log(`[omx:team] worker startup resolution: requested_role=${requestedRole} requested_default_model=${requestedDefaultModel} requested_default_reasoning=${requestedDefaultReasoning} actual_model=${resolvedModel} thinking_level=${thinkingLevel} model_source=${modelSource} reasoning_source=${source} inherited_parent_model=${inheritedParentModel}`);
   }
 
   return resolved;
@@ -2254,6 +3619,62 @@ function resolveEffectiveWorkerCliForStartupLog(
   return resolveTeamWorkerCli(resolvedLaunchArgs, env);
 }
 
+interface WorkerLaunchPolicyPlan {
+  readonly workerName: string;
+  readonly workerRole: string;
+  readonly taskRoles: readonly string[];
+  readonly preferredReasoning: TeamReasoningEffort | undefined;
+  readonly workerLaunchArgs: readonly string[];
+  readonly workerCli: TeamWorkerCli;
+}
+
+function buildWorkerLaunchPolicyPlan(params: {
+  workerCount: number;
+  tasks: ReadonlyArray<{ owner?: string; role?: string }>;
+  agentType: string;
+  launchEnv: NodeJS.ProcessEnv;
+  codexHomeOverride?: string;
+}): readonly WorkerLaunchPolicyPlan[] {
+  const plans: WorkerLaunchPolicyPlan[] = [];
+
+  for (let workerIndex = 1; workerIndex <= params.workerCount; workerIndex++) {
+    const workerName = `worker-${workerIndex}`;
+    const taskRoles = params.tasks
+      .filter((task) => task.owner === workerName)
+      .map((task) => task.role)
+      .filter((role): role is string => Boolean(role));
+    const uniqueTaskRoles = [...new Set(taskRoles)];
+    const workerRole = taskRoles.length > 0 && uniqueTaskRoles.length === 1
+      ? taskRoles[0]!
+      : params.agentType;
+    const preferredReasoning = resolveAgentReasoningEffort(workerRole, params.codexHomeOverride)
+      ?? resolveAgentReasoningEffort(params.agentType, params.codexHomeOverride);
+    const workerLaunchArgs = resolveWorkerLaunchArgsFromEnv(
+      params.launchEnv,
+      workerRole,
+      undefined,
+      preferredReasoning,
+    );
+    const workerCli = resolveTeamWorkerCliForResolvedLaunchArgs(
+      workerIndex,
+      params.workerCount,
+      workerLaunchArgs,
+      params.launchEnv,
+    );
+
+    plans.push(Object.freeze({
+      workerName,
+      workerRole,
+      taskRoles: Object.freeze(uniqueTaskRoles),
+      preferredReasoning,
+      workerLaunchArgs: Object.freeze([...workerLaunchArgs]),
+      workerCli,
+    }));
+  }
+
+  return Object.freeze(plans);
+}
+
 
 async function writeDecompositionArtifacts(
   teamName: string,
@@ -2266,11 +3687,7 @@ async function writeDecompositionArtifacts(
 
   const manifest = await readTeamManifestV2(teamName, cwd);
   if (manifest) {
-    await writeFile(
-      join(root, 'manifest.v2.json'),
-      JSON.stringify({ ...manifest, team_decomposition: metadata }, null, 2),
-      'utf8',
-    );
+    await writeTeamManifestV2State({ ...manifest, team_decomposition: { ...metadata } }, cwd);
   }
 }
 
@@ -2302,12 +3719,13 @@ export async function settleStartupAttemptResults(
   });
 }
 
+
 export async function startTeam(
   teamName: string,
   task: string,
   agentType: string,
   workerCount: number,
-  tasks: Array<{ subject: string; description: string; owner?: string; blocked_by?: string[]; depends_on?: string[]; symbolic_depends_on?: string[]; role?: string; delegation?: TeamTask['delegation']; requires_code_change?: boolean; filePaths?: string[]; domains?: string[]; lane?: string; allocation_reason?: string; symbolic_id?: string }>,
+  tasks: Array<{ subject: string; description: string; owner?: string; blocked_by?: string[]; depends_on?: string[]; symbolic_depends_on?: string[]; role?: string; delegation?: TeamTask['delegation']; coordination?: TeamTask['coordination']; requires_code_change?: boolean; filePaths?: string[]; domains?: string[]; lane?: string; allocation_reason?: string; symbolic_id?: string }>,
   cwd: string,
   options: TeamStartOptions = {},
 ): Promise<TeamRuntime> {
@@ -2317,13 +3735,20 @@ export async function startTeam(
     : (typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.trim() !== ''
         ? process.env.CODEX_HOME.trim()
         : undefined);
-  const launchEnv = codexHomeOverride
-    ? { ...process.env, CODEX_HOME: codexHomeOverride }
-    : process.env;
+  const launchEnv = {
+    ...process.env,
+    ...(codexHomeOverride ? { CODEX_HOME: codexHomeOverride } : {}),
+  };
+  const workerLaunchMode = resolveTeamWorkerLaunchMode(launchEnv);
+  // Issue #3629: codexHomeOverride may be undefined for project-scope
+  // leaders — teamCommand exports only child-exportable homes. Workers then
+  // resolve project scope (and credential provenance) in their own process.
+  // Model/reasoning lookups fall back to env.CODEX_HOME (explicit) or the
+  // default Codex home, matching what a standalone worker launch would read.
+
   await assertNestedTeamAllowed(leaderCwd);
   const effectiveWorktreeMode = resolveEffectiveTeamWorktreeMode(leaderCwd, options.worktreeMode);
   const displayName = sanitizeTeamName(teamName);
-  const workerLaunchMode = resolveTeamWorkerLaunchMode(launchEnv);
   const displayMode = workerLaunchMode === 'interactive' ? 'split_pane' : 'auto';
   const rawIdentityScope = resolveTeamIdentityScope(launchEnv);
   const resolvedLeaderSessionId = await resolveLeaderSessionId(leaderCwd, launchEnv);
@@ -2340,19 +3765,12 @@ export async function startTeam(
     : rawIdentityScope;
   const sanitized = buildInternalTeamName(displayName, identityScope);
   const leaderSessionId = identityScope.sessionId || identityScope.paneId || identityScope.tmuxTarget || identityScope.runId;
+  const existingStartupConfig = await readTeamConfig(sanitized, leaderCwd);
+  await reconcileGonePaneDescendantCleanupDebt(sanitized, leaderCwd, existingStartupConfig ?? undefined);
 
   await assertTeamStartupIsNonDestructive(sanitized, leaderCwd, leaderSessionId);
   if (displayName !== sanitized) {
     await assertTeamStartupIsNonDestructive(displayName, leaderCwd, leaderSessionId);
-  }
-
-  if (workerLaunchMode === 'interactive') {
-    if (!isTmuxAvailable()) {
-      throw new Error('Team mode requires tmux. Install with: apt install tmux / brew install tmux');
-    }
-    if (!hasCurrentTmuxClientContext()) {
-      throw new Error('Team mode requires running inside tmux current leader pane');
-    }
   }
 
   const teamStateRoot = resolveCanonicalTeamStateRoot(leaderCwd);
@@ -2376,7 +3794,16 @@ export async function startTeam(
   const approvedExecution = selectedApprovedExecutionHint
     ? buildApprovedTeamExecutionBinding(selectedApprovedExecutionHint)
     : null;
-  const ultragoalContext = await resolveLeaderOwnedUltragoalContext(leaderCwd);
+  const explicitUltragoalLinkedTeam = isExplicitUltragoalLinkedTeam(
+    task,
+    requestedApprovedExecution ?? approvedExecution,
+    selectedApprovedExecutionHint,
+  );
+  const ultragoalOutcome = await resolveLeaderOwnedUltragoalContextOutcome(leaderCwd);
+  if (explicitUltragoalLinkedTeam && ultragoalOutcome.status !== 'valid') {
+    throw new Error(`invalid_ultragoal_team_context:${ultragoalOutcome.warning?.message ?? ultragoalOutcome.status}`);
+  }
+  const ultragoalContext = ultragoalOutcome.status === 'valid' ? ultragoalOutcome.context : null;
   const approvedContextSection = joinContextSections(
     buildApprovedTeamHandoffSection(selectedApprovedExecutionHint),
     renderLeaderOwnedUltragoalContextSection(ultragoalContext),
@@ -2398,11 +3825,45 @@ export async function startTeam(
   for (let i = 1; i <= workerCount; i++) {
     workerWorkspaceByName.set(`worker-${i}`, { cwd: leaderCwd });
   }
+  if (activeWorktreeMode) {
+    assertCleanLeaderWorkspaceForWorkerWorktrees(leaderCwd);
+  }
+
+  const workerLaunchPolicyPlan = buildWorkerLaunchPolicyPlan({
+    workerCount,
+    tasks,
+    agentType,
+    launchEnv,
+    codexHomeOverride,
+  });
+  for (const workerLaunchPolicy of workerLaunchPolicyPlan) {
+    assertTeamWorkerCliPolicyCompatibility(
+      workerLaunchPolicy.workerCli,
+      [...workerLaunchPolicy.workerLaunchArgs],
+    );
+  }
+  if (workerLaunchMode === 'prompt') {
+    assertPromptModeWorkerCliSupported(
+      workerLaunchPolicyPlan.map((workerLaunchPolicy) => workerLaunchPolicy.workerCli),
+      launchEnv,
+    );
+  }
+  if (workerLaunchMode === 'herdr') {
+    if (!(await isHerdrBinaryCallable())) {
+      throw new Error('Team mode herdr backend requires the herdr binary. Install from https://herdr.dev (curl -fsSL https://herdr.dev/install.sh | sh, or brew install herdr) and retry.');
+    }
+  } else if (workerLaunchMode === 'interactive') {
+    if (!isTmuxAvailable()) {
+      throw new Error('Team mode requires tmux. Install with: apt install tmux / brew install tmux');
+    }
+    if (!hasCurrentTmuxClientContext()) {
+      throw new Error('Team mode requires running inside tmux current leader pane');
+    }
+  }
 
   await detectAndCleanStaleTeam(sanitized, leaderCwd, workerCount, options.confirmStaleCleanup);
 
   if (activeWorktreeMode) {
-    assertCleanLeaderWorkspaceForWorkerWorktrees(leaderCwd);
     for (let i = 1; i <= workerCount; i++) {
       const workerName = `worker-${i}`;
       const planned = planWorktreeTarget({
@@ -2434,15 +3895,47 @@ export async function startTeam(
   let sessionCreated = false;
   const createdWorkerPaneIds: string[] = [];
   let createdLeaderPaneId: string | undefined;
+  // A returned interactive session has successfully tagged these panes. Rollback
+  // must retain that ownership authorization through its final kill proof.
+  const startupTaggedPaneOwnerIds = new Map<string, string>();
+  const authorizeStartupRollbackPaneEffect = (paneId: string): boolean => {
+    const expectedOwnerId = startupTaggedPaneOwnerIds.get(paneId);
+    if (!expectedOwnerId) return true;
+    const currentOwner = readPaneTeamOwnerTagResult(paneId);
+    return currentOwner.status === 'value' && currentOwner.value === expectedOwnerId;
+  };
+
+
   let config: TeamConfig | null = null;
-  const sharedWorkerLaunchArgs = resolveTeamWorkerLaunchArgs({
-    existingRaw: launchEnv.OMX_TEAM_WORKER_LAUNCH_ARGS,
-    fallbackModel: resolveAgentDefaultModel(agentType, codexHomeOverride),
-  });
-  const workerCliPlan = resolveTeamWorkerCliPlan(workerCount, sharedWorkerLaunchArgs, launchEnv);
-  if (workerLaunchMode === 'prompt') {
-    assertPromptModeWorkerCliSupported(workerCliPlan);
-  }
+  // Only transport/debt fields belong to startup after workers can execute.
+  const persistStartupTransport = async (): Promise<void> => {
+    const startup = config;
+    if (!startup) throw new Error(`team_config_missing:${sanitized}`);
+    config = await withTeamTaskMembershipBarrier(sanitized, leaderCwd, async () => {
+      const current = await readTeamConfig(sanitized, leaderCwd);
+      if (!current) throw new Error(`team_config_missing:${sanitized}`);
+      current.tmux_session = startup.tmux_session;
+      current.tmux_session_id = startup.tmux_session_id;
+      current.tmux_session_created = startup.tmux_session_created;
+      current.tmux_pane_owner_id = startup.tmux_pane_owner_id;
+      current.leader_pane_id = startup.leader_pane_id;
+      current.leader_pane_pid = startup.leader_pane_pid;
+      current.hud_pane_id = startup.hud_pane_id;
+      current.hud_pane_pid = startup.hud_pane_pid;
+      current.resize_hook_name = startup.resize_hook_name;
+      current.resize_hook_target = startup.resize_hook_target;
+      current.startup_cleanup_panes = startup.startup_cleanup_panes;
+      current.workers = current.workers.flatMap((worker) => {
+        const transport = startup.workers.find((candidate) => candidate.name === worker.name);
+        return transport ? [{ ...worker, pane_id: transport.pane_id, pid: transport.pid }]
+          : worker.index <= workerCount ? [] : [worker];
+      });
+      current.worker_count = current.workers.length;
+      await saveTeamConfig(current, leaderCwd);
+      return current;
+    });
+  };
+  const workerPaneIds = Array.from({ length: workerCount }, () => undefined as string | undefined);
   const workerReadyTimeoutMs = resolveWorkerReadyTimeoutMs(launchEnv);
   const workerStartupEvidenceTimeoutMs = resolveWorkerStartupEvidenceTimeoutMs(
     launchEnv,
@@ -2504,8 +3997,12 @@ export async function startTeam(
     // 4. Create tasks. Repo-aware DAG dependencies are symbolic until the
     // state layer returns concrete task IDs, so create those tasks dependency
     // free and patch runtime dependency fields after ID assignment.
+    const coordinationPlans = synthesizeCoordinationPlans(tasks.map((task) => ({
+      ...task,
+      depends_on: task.depends_on ?? task.blocked_by ?? task.symbolic_depends_on,
+    })));
     const createdTasks: TeamTask[] = [];
-    for (const t of tasks) {
+    for (const [taskIndex, t] of tasks.entries()) {
       const hasSymbolicDagIdentity = Boolean(t.symbolic_id);
       const created = await createStateTask(sanitized, {
         subject: t.subject,
@@ -2516,6 +4013,9 @@ export async function startTeam(
         depends_on: hasSymbolicDagIdentity ? undefined : t.depends_on ?? t.blocked_by,
         role: t.role,
         delegation: t.delegation ?? synthesizeDelegationPlan(t),
+        coordination: t.coordination
+          ? { ...t.coordination, source: 'explicit' }
+          : coordinationPlans[taskIndex] ?? synthesizeCoordinationPlan(t),
         requires_code_change: t.requires_code_change,
         filePaths: t.filePaths,
         domains: t.domains,
@@ -2573,36 +4073,36 @@ export async function startTeam(
       trigger: string;
       triggerIntent: TeamReminderIntent;
       initialPrompt?: string;
-      workerLaunchArgs: string[];
+      workerLaunchArgs: readonly string[];
       workerCli: TeamWorkerCli;
+      toolContext: ReturnType<typeof resolveWorktreeToolContext>;
     }>;
 
     for (let i = 1; i <= workerCount; i++) {
-      const workerName = `worker-${i}`;
+      const workerLaunchPolicy = workerLaunchPolicyPlan[i - 1];
+      if (!workerLaunchPolicy) {
+        throw new Error(`missing worker launch policy for worker-${i}`);
+      }
+      const workerName = workerLaunchPolicy.workerName;
       const workerWorkspace = workerWorkspaceByName.get(workerName) ?? { cwd: leaderCwd };
       const workerTasks = allTasks.filter(t => t.owner === workerName);
-      const taskRoles = workerTasks.map(t => t.role).filter(Boolean) as string[];
-      const uniqueTaskRoles = new Set(taskRoles);
-      const workerRole = taskRoles.length > 0 && uniqueTaskRoles.size === 1
-        ? taskRoles[0]
-        : agentType;
-      const runtimeRole = workerRole;
+      const runtimeRole = workerLaunchPolicy.workerRole;
       const rawRolePromptContent = await loadRolePrompt(runtimeRole, join(leaderCwd, '.codex', 'prompts'))
         ?? await loadRolePrompt(runtimeRole, codexPromptsDir());
-      const preferredReasoning = resolveAgentReasoningEffort(runtimeRole, codexHomeOverride)
-        ?? resolveAgentReasoningEffort(agentType, codexHomeOverride);
-      const workerLaunchArgs = resolveWorkerLaunchArgsFromEnv(
-        launchEnv,
-        runtimeRole,
-        undefined,
-        preferredReasoning,
-        workerCliPlan[i - 1],
-      );
-      const resolvedWorkerModel = parseTeamWorkerLaunchArgs(workerLaunchArgs).modelOverride ?? undefined;
+      const workerLaunchArgs = workerLaunchPolicy.workerLaunchArgs;
+      const workerCli = workerLaunchPolicy.workerCli;
+      const resolvedWorkerModel = parseTeamWorkerLaunchArgs([...workerLaunchArgs]).modelOverride ?? undefined;
       const rolePromptContent = rawRolePromptContent
         ? composeRoleInstructionsForRole(runtimeRole, rawRolePromptContent, resolvedWorkerModel)
         : null;
       const workerWorktreePath = workerWorkspace.worktreePath ?? undefined;
+      const toolContext = resolveWorktreeToolContext({
+        cwd: workerWorkspace.cwd,
+        scope: 'team',
+        repoRoot: workerWorkspace.worktreeRepoRoot ?? leaderCwd,
+        worktreeRoot: workerWorkspace.worktreePath ?? workerWorkspace.cwd,
+        env: launchEnv,
+      });
       const fallbackInstructionsPath = workerInstructionsPath ?? join(leaderCwd, 'AGENTS.md');
       const instructionsFilePath = workerWorktreePath
         ? await writeWorkerWorktreeRootAgentsFile({
@@ -2613,6 +4113,7 @@ export async function startTeam(
           teamStateRoot,
           leaderCwd,
           worktreePath: workerWorktreePath,
+          toolContext,
         })
         : rolePromptContent
           ? await writeWorkerRoleInstructionsFile(sanitized, workerName, leaderCwd, fallbackInstructionsPath, runtimeRole, rolePromptContent)
@@ -2624,6 +4125,7 @@ export async function startTeam(
         rolePromptContent: rawRolePromptContent ?? undefined,
         worktreeRootAgentsCanonical: Boolean(workerWorkspace.worktreePath),
         taskHints: effectiveDecompositionMetadata?.task_hints,
+        standingDirectives: (await readDirectiveLines(leaderCwd)).join('\n'),
         approvedContextSection,
         approvedContextSummary: approvedContextSection
           ? undefined
@@ -2636,7 +4138,7 @@ export async function startTeam(
         resolveInstructionStateRoot(workerWorkspace.worktreePath),
       );
       const trigger = triggerDirective.text;
-      const initialPrompt = workerCliPlan[i - 1] === 'gemini' ? trigger : undefined;
+      const initialPrompt = workerCli === 'gemini' ? trigger : undefined;
       if (initialPrompt) {
         await writeWorkerInbox(sanitized, workerName, inbox, leaderCwd);
       }
@@ -2644,7 +4146,7 @@ export async function startTeam(
         workerName,
         workerWorkspace,
         workerTasks,
-        workerRole,
+        workerRole: runtimeRole,
         rolePromptContent,
         instructionsFilePath,
         inbox,
@@ -2652,7 +4154,8 @@ export async function startTeam(
         triggerIntent: triggerDirective.intent,
         initialPrompt,
         workerLaunchArgs,
-        workerCli: workerCliPlan[i - 1],
+        workerCli,
+        toolContext,
       });
     }
 
@@ -2662,7 +4165,13 @@ export async function startTeam(
         [TEAM_LEADER_CWD_ENV]: leaderCwd,
         [MODEL_INSTRUCTIONS_FILE_ENV]: plan.instructionsFilePath,
         OMX_TEAM_DISPLAY_NAME: displayName,
+        // Issue #3629: prompt-mode workers are direct codex children and do
+        // read this CODEX_HOME. It is the child-export value: unset for
+        // project-scope leaders (codex then uses the caller's own home, the
+        // same credentials a plain `codex` run would use) and explicit
+        // CODEX_HOME passthrough otherwise.
         ...(codexHomeOverride ? { CODEX_HOME: codexHomeOverride } : {}),
+        ...worktreeToolContextEnv(plan.toolContext),
       };
       if (plan.workerWorkspace.worktreePath) {
         env.OMX_TEAM_WORKTREE_PATH = plan.workerWorkspace.worktreePath;
@@ -2677,15 +4186,14 @@ export async function startTeam(
         cwd: plan.workerWorkspace.cwd,
         env,
         initialPrompt: plan.initialPrompt,
-        launchArgs: plan.workerLaunchArgs,
+        launchArgs: [...plan.workerLaunchArgs],
         workerCli: plan.workerCli,
         workerRole: plan.workerRole,
       };
     });
 
-    const workerPaneIds = Array.from({ length: workerCount }, () => undefined as string | undefined);
 
-    const materializeWorkerStartupState = async (
+    const materializeWorkerStartupIdentity = async (
       bootstrapPlan: typeof workerBootstrapPlans[number],
       workerIndex: number,
       paneId: string | undefined,
@@ -2696,7 +4204,7 @@ export async function startTeam(
         index: workerIndex,
         role: bootstrapPlan.workerRole,
         worker_cli: bootstrapPlan.workerCli,
-        assigned_tasks: bootstrapPlan.workerTasks.map((task) => task.id),
+        assigned_tasks: config?.workers[workerIndex - 1]?.assigned_tasks ?? [],
         working_dir: workerWorkspace.cwd,
         worktree_repo_root: workerWorkspace.worktreeRepoRoot,
         worktree_path: workerWorkspace.worktreePath,
@@ -2706,11 +4214,18 @@ export async function startTeam(
         team_state_root: teamStateRoot,
       };
 
-      if (workerLaunchMode === 'interactive') {
-        const panePid = getWorkerPanePid(sessionName, workerIndex, paneId);
-        if (panePid) identity.pid = panePid;
-      } else if (config?.workers[workerIndex - 1]?.pid) {
-        identity.pid = config.workers[workerIndex - 1].pid;
+      const persistedPanePid = config?.workers[workerIndex - 1]?.pid;
+      if (workerLaunchMode === 'interactive' && paneId) {
+        if (typeof persistedPanePid !== 'number' || !Number.isSafeInteger(persistedPanePid) || persistedPanePid <= 0) {
+          throw new Error(`startup_worker_pane_pid_unavailable:${paneId}`);
+        }
+        const paneProof = readExactPaneProofSync(paneId);
+        if (paneProof.status !== 'live' || paneProof.pid !== persistedPanePid) {
+          throw new Error(`startup_worker_pane_identity_changed:${paneId}`);
+        }
+        identity.pid = persistedPanePid;
+      } else if (typeof persistedPanePid === 'number') {
+        identity.pid = persistedPanePid;
       }
 
       if (paneId) identity.pane_id = paneId;
@@ -2720,7 +4235,6 @@ export async function startTeam(
         config.workers[workerIndex - 1].pane_id = paneId;
         config.workers[workerIndex - 1].role = bootstrapPlan.workerRole;
         config.workers[workerIndex - 1].worker_cli = bootstrapPlan.workerCli;
-        config.workers[workerIndex - 1].assigned_tasks = bootstrapPlan.workerTasks.map((task) => task.id);
         config.workers[workerIndex - 1].working_dir = workerWorkspace.cwd;
         config.workers[workerIndex - 1].worktree_repo_root = workerWorkspace.worktreeRepoRoot;
         config.workers[workerIndex - 1].worktree_path = workerWorkspace.worktreePath;
@@ -2731,43 +4245,151 @@ export async function startTeam(
       }
 
       await writeWorkerIdentity(sanitized, bootstrapPlan.workerName, identity, leaderCwd);
-      await writeWorkerInbox(sanitized, bootstrapPlan.workerName, bootstrapPlan.inbox, leaderCwd);
     };
 
     // 6. Create worker runtime (interactive tmux panes or prompt-mode child processes)
+    await writeTeamPreflightContextPacket({
+      teamName: sanitized,
+      displayName,
+      teamStateRoot,
+      leaderCwd,
+      task,
+      workerCount,
+      workerBootstrapPlans,
+      approvedExecution,
+      ultragoalOutcome,
+    });
     await cleanupTeamWorkerLaunchOrphanedMcpProcesses({
       cleanup: options.cleanupLaunchOrphanedMcpProcesses,
       writeWarning: options.writeCleanupWarning,
     });
     const startupTiming = createStartupTimingRecorder(sanitized, leaderCwd);
+    // For herdr mode, all workers are ready after createHerdrTeam returns.
+    // For interactive/prompt modes, readiness is determined per-worker.
+    let herdrTeamReady = false;
+    let workerStartupArgs: ReadonlyArray<ReadonlyArray<string>> | undefined;
+
+    // Initial prompts can execute during pane/process creation, before it returns.
+    config = await withTeamTaskMembershipBarrier(sanitized, leaderCwd, async () => {
+      const current = await readTeamConfig(sanitized, leaderCwd);
+      if (!current) throw new Error(`team_config_missing:${sanitized}`);
+      config = current;
+      const startupTasks = await listTasks(sanitized, leaderCwd);
+      for (let i = 1; i <= workerCount; i++) {
+        const plan = workerBootstrapPlans[i - 1]!;
+        current.workers[i - 1]!.assigned_tasks = startupTasks
+          .filter((task) => task.owner === plan.workerName).map((task) => task.id);
+        await materializeWorkerStartupIdentity(plan, i, undefined);
+        await writeWorkerInbox(sanitized, plan.workerName, plan.inbox, leaderCwd);
+      }
+      await saveTeamConfig(current, leaderCwd);
+      return current;
+    });
 
     if (workerLaunchMode === 'interactive') {
-      const createdSession = createTeamSession(sanitized, workerCount, leaderCwd, sharedWorkerLaunchArgs, workerStartups);
+      const createdSession = createTeamSession(
+        sanitized,
+        workerCount,
+        leaderCwd,
+        Array.from(workerLaunchPolicyPlan[0]?.workerLaunchArgs ?? []),
+        workerStartups,
+        { ownerSessionId: leaderSessionId, teamPaneOwnerId: config.tmux_pane_owner_id },
+      );
       sessionName = createdSession.name;
       sessionCreated = true;
       createdWorkerPaneIds.push(...createdSession.workerPaneIds);
       createdLeaderPaneId = createdSession.leaderPaneId;
       applyCreatedInteractiveSessionToConfig(config, createdSession, workerPaneIds);
+      workerStartupArgs = createdSession.workerStartupArgs;
+      const createdOwnerId = typeof createdSession.teamPaneOwnerId === 'string'
+        ? createdSession.teamPaneOwnerId.trim()
+        : '';
+      if (createdOwnerId) {
+        for (const paneId of [
+          createdSession.leaderPaneId,
+          ...createdSession.workerPaneIds,
+          createdSession.hudPaneId,
+        ]) {
+          if (typeof paneId === 'string' && paneId.trim().startsWith('%')) {
+            startupTaggedPaneOwnerIds.set(paneId, createdOwnerId);
+          }
+        }
+      }
+
       for (const [index, paneId] of createdSession.workerPaneIds.entries()) {
         startupTiming.mark('split_returned', { worker: `worker-${index + 1}`, pane_id: paneId });
+      }
+    } else if (workerLaunchMode === 'herdr') {
+      const herdrPlans: HerdrWorkerSpawnPlan[] = [];
+      for (let i = 1; i <= workerCount; i++) {
+        const startup = workerStartups[i - 1];
+        const workerLaunchPolicy = workerLaunchPolicyPlan[i - 1];
+        if (!startup || !workerLaunchPolicy) {
+          throw new Error(`missing worker launch plan for worker-${i}`);
+        }
+        const spec = buildWorkerProcessLaunchSpec(
+          sanitized,
+          i,
+          startup.launchArgs,
+          startup.cwd,
+          startup.env,
+          startup.workerCli,
+          startup.initialPrompt,
+          startup.workerRole,
+        );
+        herdrPlans.push({
+          kind: spec.workerCli,
+          agentArgs: spec.args,
+          env: spec.env,
+          cwd: startup.cwd,
+          initialPrompt: startup.initialPrompt,
+        });
+      }
+      const herdrTeam = await createHerdrTeam(sanitized, leaderCwd, herdrPlans, { env: launchEnv });
+      // createHerdrTeam returns only after every agent reached an idle,
+      // promptable state (agent-start readiness + settle polling): that is
+      // the herdr equivalent of observing a ready prompt in a tmux pane.
+      herdrTeamReady = true;
+      sessionName = herdrTeam.name;
+      sessionCreated = true;
+      config.tmux_session = herdrTeam.name;
+      config.leader_pane_id = null;
+      config.hud_pane_id = null;
+      config.leader_pane_pid = null;
+      config.hud_pane_pid = null;
+      config.resize_hook_name = null;
+      config.resize_hook_target = null;
+      for (const worker of herdrTeam.workers) {
+        if (config.workers[worker.index - 1]) {
+          config.workers[worker.index - 1].pane_id = worker.paneId;
+          config.workers[worker.index - 1].pid = undefined;
+        }
+        workerPaneIds[worker.index - 1] = worker.paneId;
+        createdWorkerPaneIds.push(worker.paneId);
+        startupTiming.mark('split_returned', { worker: `worker-${worker.index}`, pane_id: worker.paneId });
       }
     } else {
       config.tmux_session = `prompt-${sanitized}`;
       config.leader_pane_id = null;
       config.hud_pane_id = null;
+      config.leader_pane_pid = null;
+      config.hud_pane_pid = null;
       config.resize_hook_name = null;
       config.resize_hook_target = null;
       for (let i = 1; i <= workerCount; i++) {
-        const startup = workerStartups[i - 1] || {};
-        const workerName = `worker-${i}`;
+        const startup = workerStartups[i - 1];
+        const workerLaunchPolicy = workerLaunchPolicyPlan[i - 1];
+        if (!startup || !workerLaunchPolicy) {
+          throw new Error(`missing worker launch plan for worker-${i}`);
+        }
         const child = spawnPromptWorker(
           sanitized,
-          workerName,
+          workerLaunchPolicy.workerName,
           i,
-          startup.cwd || leaderCwd,
-          startup.launchArgs || sharedWorkerLaunchArgs,
-          startup.env || {},
-          startup.workerCli || workerCliPlan[i - 1],
+          startup.cwd,
+          startup.launchArgs,
+          startup.env,
+          startup.workerCli,
           startup.initialPrompt,
           startup.workerRole,
         );
@@ -2777,17 +4399,17 @@ export async function startTeam(
       }
     }
 
-    // Materialize durable startup state for every worker before any per-worker
-    // readiness wait or startup-evidence gate can block later workers.
+    await persistStartupTransport();
+
+    // Refresh transport identities only; a running worker may already have a follow-up inbox.
     for (let i = 1; i <= workerCount; i++) {
       const bootstrapPlan = workerBootstrapPlans[i - 1];
       if (!bootstrapPlan) {
         throw new Error(`missing bootstrap plan for worker-${i}`);
       }
-      await materializeWorkerStartupState(bootstrapPlan, i, workerPaneIds[i - 1]);
-      startupTiming.mark('identity_inbox_written', { worker: bootstrapPlan.workerName, pane_id: workerPaneIds[i - 1] });
+      await materializeWorkerStartupIdentity(bootstrapPlan, i, workerPaneIds[i - 1]);
+      startupTiming.mark('identity_written', { worker: bootstrapPlan.workerName, pane_id: workerPaneIds[i - 1] });
     }
-    await saveTeamConfig(config, leaderCwd);
 
     // 7. Start all safe per-worker readiness/dispatch attempts concurrently.
     // Pane creation and worktree provisioning above remain dependency-bound and
@@ -2806,21 +4428,20 @@ export async function startTeam(
         };
       }
 
+      // Each worker has its own readiness state; don't leak evidence from other workers.
+      let startupReadyPromptObserved = herdrTeamReady || workerLaunchMode === 'herdr';
+
       const workerName = bootstrapPlan.workerName;
       const paneId = workerPaneIds[workerIndex - 1];
       const workerTasks = bootstrapPlan.workerTasks;
-      const inbox = bootstrapPlan.inbox;
       const trigger = bootstrapPlan.trigger;
       const triggerIntent = bootstrapPlan.triggerIntent;
       const initialPrompt = bootstrapPlan.initialPrompt;
       const startupStartedAt = performance.now();
 
-      const taskRoles = workerTasks
-        .map((task) => task.role)
-        .filter((role): role is string => Boolean(role));
-      const uniqueTaskRoles = [...new Set(taskRoles)];
-      if (uniqueTaskRoles.length > 1) {
-        console.log(`[omx:team] ${workerName}: mixed task roles [${uniqueTaskRoles.join(', ')}], falling back to ${agentType}`);
+      const taskRoles = workerLaunchPolicyPlan[workerIndex - 1]?.taskRoles ?? [];
+      if (taskRoles.length > 1) {
+        console.log(`[omx:team] ${workerName}: mixed task roles [${taskRoles.join(', ')}], falling back to ${agentType}`);
       }
 
 
@@ -2831,8 +4452,8 @@ export async function startTeam(
           workerName,
           workerIndex,
           paneId,
-          workerCli: workerCliPlan[workerIndex - 1],
-          inbox,
+          workerCli: bootstrapPlan.workerCli,
+          finalArgs: workerStartupArgs?.[workerIndex - 1],
           triggerMessage: trigger,
           intent: triggerIntent,
           taskIds: workerTasks.map((task) => task.id),
@@ -2840,15 +4461,55 @@ export async function startTeam(
           timing: startupTiming,
         })
         : null;
+      if (startupDirectOutcome?.reason === 'codex_bypass_mdm_incompatible') {
+        await recordRecoverableStartupIssue({
+          teamName: sanitized,
+          workerName,
+          taskIds: workerTasks.map((task) => task.id),
+          reason: startupDirectOutcome.reason,
+          cwd: leaderCwd,
+        });
+        return {
+          ok: false,
+          workerIndex,
+          workerName,
+          error: new Error(`worker_startup_incompatible:${workerName}:${startupDirectOutcome.reason}`),
+        };
+      }
 
-      let startupReadyPromptObserved = false;
-      let startupReadyPromptTimedOut = false;
       if (workerLaunchMode === 'interactive' && !skipWorkerReadyWait && !initialPrompt && !startupDirectOutcome?.ok) {
         startupTiming.mark('ready_wait_start', { worker: workerName, pane_id: paneId });
-        const ready = await waitForWorkerReadyAsync(sessionName, workerIndex, workerReadyTimeoutMs, paneId);
+        let readinessIncompatibility: string | null = null;
+        const ready = await waitForWorkerReadyDetailedAsync(sessionName, workerIndex, workerReadyTimeoutMs, paneId, config!.workers[workerIndex - 1]?.pid, config!.tmux_pane_owner_id ?? undefined, config!.hud_pane_id ?? undefined, {
+          workerCli: bootstrapPlan.workerCli,
+          finalArgs: workerStartupArgs?.[workerIndex - 1],
+          onIncompatible: (reason) => { readinessIncompatibility = reason; },
+        });
         startupTiming.mark('ready_wait_end', { worker: workerName, pane_id: paneId, ok: ready });
+        if (readinessIncompatibility) {
+          await recordRecoverableStartupIssue({
+            teamName: sanitized,
+            workerName,
+            taskIds: workerTasks.map((task) => task.id),
+            reason: readinessIncompatibility,
+            cwd: leaderCwd,
+          });
+          return {
+            ok: false,
+            workerIndex,
+            workerName,
+            error: new Error(`worker_startup_incompatible:${workerName}:${readinessIncompatibility}`),
+          };
+        }
         if (!ready) {
-          const workerAlive = isWorkerPaneOpen(sessionName, workerIndex, paneId);
+          const workerAlive = isWorkerPaneOpen(
+            sessionName,
+            workerIndex,
+            paneId,
+            config!.workers[workerIndex - 1]?.pid,
+            config!.tmux_pane_owner_id ?? undefined,
+            config!.hud_pane_id ?? undefined,
+          );
           if (workerAlive) {
             await recordRecoverableStartupIssue({
               teamName: sanitized,
@@ -2857,7 +4518,6 @@ export async function startTeam(
               reason: 'ready_prompt_timeout',
               cwd: leaderCwd,
             });
-            startupReadyPromptTimedOut = true;
           } else {
             return {
               ok: false,
@@ -2882,8 +4542,7 @@ export async function startTeam(
             workerName,
             workerIndex,
             paneId,
-            workerCli: workerCliPlan[workerIndex - 1],
-            inbox,
+            workerCli: bootstrapPlan.workerCli,
             triggerMessage: trigger,
             intent: triggerIntent,
             cwd: leaderCwd,
@@ -2908,8 +4567,8 @@ export async function startTeam(
           if (dispatchOutcome.ok) break;
           if (attempt < startupDispatchRetries) {
             if (workerLaunchMode === 'interactive') {
-              if (dismissTrustPromptIfPresent(sessionName, workerIndex, paneId)) {
-                await waitForWorkerReadyAsync(sessionName, workerIndex, workerReadyTimeoutMs, paneId);
+              if (dismissTrustPromptIfPresent(sessionName, workerIndex, paneId, config!.workers[workerIndex - 1]?.pid, config!.tmux_pane_owner_id ?? undefined, config!.hud_pane_id ?? undefined)) {
+                await waitForWorkerReadyAsync(sessionName, workerIndex, workerReadyTimeoutMs, paneId, config!.workers[workerIndex - 1]?.pid, config!.tmux_pane_owner_id ?? undefined, config!.hud_pane_id ?? undefined);
               } else {
                 await new Promise((resolve) => setTimeout(resolve, Math.max(0, startupRetryDelayS * 1000)));
               }
@@ -2923,22 +4582,14 @@ export async function startTeam(
       if (!dispatchOutcome.ok) {
         const workerAlive = workerLaunchMode === 'prompt'
           ? isPromptWorkerAlive(config!, config!.workers[workerIndex - 1]!)
-          : isWorkerPaneOpen(sessionName, workerIndex, paneId);
-        if (
-          workerLaunchMode === 'interactive'
-          && workerAlive
-          && !startupReadyPromptTimedOut
-          && isRecoverableInteractiveStartupReason(dispatchOutcome.reason)
-        ) {
-          await recordRecoverableStartupIssue({
-            teamName: sanitized,
-            workerName,
-            taskIds: workerTasks.map((task) => task.id),
-            reason: dispatchOutcome.reason,
-            cwd: leaderCwd,
-          });
-          return { ok: true, workerIndex, workerName };
-        }
+          : isWorkerPaneOpen(
+            sessionName,
+            workerIndex,
+            paneId,
+            config!.workers[workerIndex - 1]?.pid,
+            config!.tmux_pane_owner_id ?? undefined,
+            config!.hud_pane_id ?? undefined,
+          );
         if (workerLaunchMode === 'prompt' && !workerAlive) {
           await recordPromptStartupWorkerStopped({
             teamName: sanitized,
@@ -2978,7 +4629,9 @@ export async function startTeam(
     if (firstStartupError) {
       throw firstStartupError.error;
     }
-    await saveTeamConfig(config, leaderCwd);
+    // Startup attempts only read config; workers may have changed canonical task assignments meanwhile.
+    config = await readTeamConfig(sanitized, leaderCwd);
+    if (!config) throw new Error(`team_config_missing:${sanitized}`);
     await startupTiming.flush();
 
     return {
@@ -2990,6 +4643,54 @@ export async function startTeam(
     };
   } catch (error) {
     const rollbackErrors: string[] = [];
+    let preserveRollbackState = false;
+    if (error instanceof CreateTeamSessionPartialError && config) {
+      const partialSession = error.partialSession;
+      sessionName = partialSession.name;
+      sessionCreated = true;
+      createdWorkerPaneIds.push(...partialSession.workerPaneIds);
+      createdLeaderPaneId = partialSession.leaderPaneId;
+      applyCreatedInteractiveSessionToConfig(config, partialSession, workerPaneIds);
+      await persistStartupTransport();
+      const cleanupDebt = [
+        ...error.cleanupErrors,
+        ...error.proofUnavailable.map((proof) => `pane_proof_unavailable:${proof.paneId}:${proof.reason}`),
+      ];
+      if (cleanupDebt.length > 0) {
+        await appendTeamEvent(sanitized, {
+          type: 'team_leader_nudge',
+          worker: 'leader-fixed',
+          reason: `startup_create_session_cleanup_debt:${cleanupDebt.join(';')}; retry preserved session resources`,
+        }, leaderCwd).catch(() => {});
+      }
+      // CreateTeamSessionPartialError means create-time teardown did not reach a
+      // proven-gone state. Preserve its config, hook registration, state and
+      // worktrees exactly as saved above for a later retry; generic rollback
+      // would otherwise destroy the retry evidence.
+      // Surface the proof debt without hiding the actionable original startup
+      // failure carried by CreateTeamSessionPartialError.
+      rethrowStartupRollbackProofDebt('startup_rollback', error, error.proofUnavailable);
+      throw error;
+    }
+    if (config && error instanceof Error && error.message.startsWith('startup_worker_pane_identity_changed:')) {
+      const startupCleanupDebt = config.workers.flatMap((worker) => {
+        if (!worker.pane_id || typeof worker.pid !== 'number' || !Number.isSafeInteger(worker.pid) || worker.pid <= 0) return [];
+        const proof = readExactPaneProofSync(worker.pane_id);
+        return proof.status === 'live' && proof.pid !== worker.pid
+          ? [{ status: 'unavailable' as const, paneId: worker.pane_id, reason: 'pane_pid_changed' as const, detail: `expected ${worker.pid}, got ${proof.pid}` }]
+          : [];
+      });
+      if (startupCleanupDebt.length > 0) {
+        await persistStartupTransport();
+        await appendTeamEvent(sanitized, {
+          type: 'team_leader_nudge',
+          worker: 'leader-fixed',
+          reason: `startup_worker_pane_cleanup_debt:${startupCleanupDebt.map((proof) => `${proof.paneId}:${proof.reason}`).join(',')}; retry preserved session resources`,
+        }, leaderCwd).catch(() => {});
+        assertPaneTeardownProofsAvailable('startup_rollback', startupCleanupDebt);
+      }
+    }
+
 
     if (sessionCreated) {
       if (config?.resize_hook_name && config.resize_hook_target) {
@@ -3003,40 +4704,86 @@ export async function startTeam(
         }
       }
 
-      if (config) {
-        config.resize_hook_name = null;
-        config.resize_hook_target = null;
-        try {
-          await saveTeamConfig(config, leaderCwd);
-        } catch (cleanupError) {
-          rollbackErrors.push(`saveTeamConfig(clear resize hook): ${String(cleanupError)}`);
-        }
-      }
-
       // In split-pane topology, we must not kill the entire tmux session; kill only created panes.
       if (sessionName.includes(':')) {
-        for (const [index, paneId] of createdWorkerPaneIds.entries()) {
-          const panePid = getWorkerPanePid(sessionName, index + 1, paneId);
-          if (panePid) {
-            await terminateTrackedProcessTree(panePid);
+        const paneProcessProofUnavailable: ExactPaneUnavailableProof[] = [];
+        for (const paneId of createdWorkerPaneIds) {
+          const teardown = await terminateExactPaneProcessTree(
+            paneId,
+            config?.workers.find((worker) => worker.pane_id === paneId)?.pid,
+            undefined,
+            undefined,
+            authorizeStartupRollbackPaneEffect,
+          );
+          if (teardown.proofUnavailable) {
+            if (config) await persistGonePaneDescendantCleanupDebt({ teamName: sanitized, cwd: leaderCwd, config, paneId, teardown });
+            paneProcessProofUnavailable.push(teardown.proofUnavailable);
+            break;
           }
-          try {
-            await killWorkerByPaneIdAsync(paneId, createdLeaderPaneId);
-          } catch (err) {
-            process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
+          if (!teardown.terminated && teardown.stopped) {
+            if (config) await persistGonePaneDescendantCleanupDebt({ teamName: sanitized, cwd: leaderCwd, config, paneId, teardown });
+            paneProcessProofUnavailable.push({
+              status: 'unavailable',
+              paneId,
+              reason: 'pane_proof_lost_during_process_teardown',
+              detail: 'exact pane authority was lost before the tracked process tree was resolved',
+            });
+            break;
           }
         }
-        if (config?.hud_pane_id) {
-          try {
-            await killWorkerByPaneIdAsync(config.hud_pane_id, createdLeaderPaneId);
-          } catch (err) {
-            process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
+
+        if (paneProcessProofUnavailable.length > 0) {
+          if (config) await persistStartupTransport();
+          assertPaneTeardownProofsAvailable('startup_rollback', paneProcessProofUnavailable);
+        }
+        const rollbackPanePids = Object.fromEntries((config?.workers ?? [])
+          .filter((worker) => typeof worker.pane_id === 'string' && typeof worker.pid === 'number')
+          .map((worker) => [worker.pane_id as string, worker.pid as number]));
+        if (config?.hud_pane_id && typeof config.hud_pane_pid === 'number') {
+          rollbackPanePids[config.hud_pane_id] = config.hud_pane_pid;
+        }
+        const rollbackPaneIds = [
+          ...createdWorkerPaneIds,
+          ...(config?.hud_pane_id && typeof config.hud_pane_pid === 'number' ? [config.hud_pane_id] : []),
+        ].filter((paneId): paneId is string => typeof paneId === 'string' && paneId.trim().startsWith('%'));
+        const rollbackPaneTeardown = await teardownWorkerPanes(rollbackPaneIds, {
+          leaderPaneId: createdLeaderPaneId,
+          expectedPanePids: rollbackPanePids,
+          authorizePaneKill: (paneId) => authorizeStartupRollbackPaneEffect(paneId),
+        });
+        const resolvedRollbackPaneIds = new Set([
+          ...rollbackPaneTeardown.provenGonePaneIds,
+          ...rollbackPaneTeardown.killedPaneIds,
+        ]);
+        if (config && (rollbackPaneTeardown.proofUnavailable.length > 0 || rollbackPaneTeardown.kill.failed > 0)) {
+          config.workers = config.workers.filter((worker) => !worker.pane_id || !resolvedRollbackPaneIds.has(worker.pane_id));
+          config.worker_count = config.workers.length;
+          if (config.hud_pane_id && resolvedRollbackPaneIds.has(config.hud_pane_id)) {
+            config.hud_pane_id = null;
+            config.hud_pane_pid = null;
           }
+        }
+        if (rollbackPaneTeardown.proofUnavailable.length > 0) {
+          if (config) {
+            try {
+              await persistStartupTransport();
+            } catch (cleanupError) {
+              rollbackErrors.push(`saveTeamConfig(preserve rollback state): ${String(cleanupError)}`);
+            }
+          }
+          assertPaneTeardownProofsAvailable('startup_rollback', rollbackPaneTeardown.proofUnavailable);
+        }
+        if (rollbackPaneTeardown.kill.failed > 0) {
+          if (config) await persistStartupTransport();
+          const originalMessage = error instanceof Error ? error.message : String(error);
+          throw new Error(`${originalMessage}; rollback encountered errors: paneTeardown:${rollbackPaneTeardown.kill.failedPaneIds.join(',')}`);
         }
       } else {
         try {
-          destroyTeamSession(sessionName);
+          if (!config) throw new Error('detached_session_destroy_authorization_unavailable:missing_config');
+          await destroyConfiguredDetachedTeamSession(sanitized, leaderCwd, config);
         } catch (cleanupError) {
+          preserveRollbackState = true;
           rollbackErrors.push(`destroyTeamSession: ${String(cleanupError)}`);
         }
       }
@@ -3084,11 +4831,21 @@ export async function startTeam(
     }
     restoreTeamModelInstructionsFile(sanitized);
 
+    let descendantCleanupDebtUnresolved = false;
     try {
-      await cleanupTeamState(sanitized, leaderCwd);
+      await reconcileGonePaneDescendantCleanupDebt(sanitized, leaderCwd, config ?? undefined);
     } catch (cleanupError) {
-      rollbackErrors.push(`cleanupTeamState: ${String(cleanupError)}`);
+      descendantCleanupDebtUnresolved = true;
+      rollbackErrors.push(`reconcileGonePaneDescendantCleanupDebt: ${String(cleanupError)}`);
     }
+    if (!descendantCleanupDebtUnresolved && !preserveRollbackState) {
+      try {
+        await cleanupTeamState(sanitized, leaderCwd);
+      } catch (cleanupError) {
+        rollbackErrors.push(`cleanupTeamState: ${String(cleanupError)}`);
+      }
+    }
+
     if (provisionedWorktrees.length > 0) {
       try {
         await rollbackProvisionedWorktrees(provisionedWorktrees, {
@@ -3108,34 +4865,77 @@ export async function startTeam(
   }
 }
 
+function monitorMembership(config: TeamConfig) {
+  const { created_at, team_instance_id, worker_launch_mode, tmux_session, tmux_session_id, tmux_pane_owner_id, hud_pane_id, workers } = config;
+  return {
+    created_at, team_instance_id, worker_launch_mode, tmux_session, tmux_session_id, tmux_pane_owner_id, hud_pane_id,
+    // Task assignment can bump the config generation without invalidating worker observations.
+    workers: workers.map(({ assigned_tasks: _assignedTasks, ...worker }) => worker),
+  };
+}
+
 /**
  * Monitor team state by polling files. Returns a snapshot.
  */
-export async function monitorTeam(teamName: string, cwd: string): Promise<TeamSnapshot | null> {
-  const monitorStartMs = performance.now();
+export async function monitorTeam(
+  teamName: string,
+  cwd: string,
+  options: { readOnly?: boolean } = {},
+): Promise<TeamSnapshot | null> {
   const sanitized = resolveTeamNameForCurrentContext(teamName, cwd);
-  const config = await readTeamConfig(sanitized, cwd);
+  const observation = {
+    readOnly: options.readOnly === true,
+    monitorStartMs: performance.now(),
+    taskActionRecommendations: new Set<string>(),
+  };
+  while (true) {
+    const snapshot = await monitorTeamSnapshot(sanitized, cwd, observation);
+    if (snapshot !== 'rescan') return snapshot;
+  }
+}
+
+async function monitorTeamSnapshot(
+  sanitized: string,
+  cwd: string,
+  { readOnly, monitorStartMs, taskActionRecommendations }: {
+    readOnly: boolean;
+    monitorStartMs: number;
+    taskActionRecommendations: Set<string>;
+  },
+): Promise<TeamSnapshot | null | 'rescan'> {
+  const config = readOnly
+    ? await readTeamConfigSnapshot(sanitized, cwd)
+    : await readTeamConfig(sanitized, cwd);
   if (!config) return null;
-  const manifest = await readTeamManifestV2(sanitized, cwd);
+  const manifest = readOnly
+    ? await readTeamManifestV2Snapshot(sanitized, cwd)
+    : await readTeamManifestV2(sanitized, cwd);
   const dispatchPolicy = resolveDispatchPolicy(manifest?.policy, config.worker_launch_mode);
   const previousSnapshot = await readMonitorSnapshot(sanitized, cwd);
 
   const sessionName = config.tmux_session;
   const listTasksStartMs = performance.now();
-  const allTasks = await listTasks(sanitized, cwd);
-  const listTasksMs = performance.now() - listTasksStartMs;
+  const allTasks = readOnly
+    ? await listTasksSnapshot(sanitized, cwd)
+    : await listTasks(sanitized, cwd);
+  let listTasksMs = performance.now() - listTasksStartMs;
 
   const reclaimedTaskIds: string[] = [];
+  const expiredUnreclaimedTaskIds: string[] = [];
   for (const task of allTasks) {
     if (task.status !== 'in_progress' || !task.claim?.leased_until) continue;
     if (new Date(task.claim.leased_until) > new Date()) continue;
+    if (readOnly) {
+      expiredUnreclaimedTaskIds.push(task.id);
+      continue;
+    }
     const reclaimed = await reclaimExpiredTaskClaim(sanitized, task.id, cwd);
     if (reclaimed.ok && reclaimed.reclaimed) reclaimedTaskIds.push(task.id);
   }
-  let taskView = reclaimedTaskIds.length > 0 ? await listTasks(sanitized, cwd) : allTasks;
-  const taskById = new Map(taskView.map((task) => [task.id, task] as const));
+  const scannedTasks = !readOnly && reclaimedTaskIds.length > 0 ? await listTasks(sanitized, cwd) : allTasks;
+  const taskById = new Map(scannedTasks.map((task) => [task.id, task] as const));
   const inProgressByOwner = new Map<string, TeamTask[]>();
-  for (const task of taskView) {
+  for (const task of scannedTasks) {
     if (task.status !== 'in_progress' || !task.owner) continue;
     const existing = inProgressByOwner.get(task.owner) || [];
     existing.push(task);
@@ -3150,9 +4950,7 @@ export async function monitorTeam(teamName: string, cwd: string): Promise<TeamSn
   const workerScanStartMs = performance.now();
   const workerSignals = await Promise.all(
     config.workers.map(async (worker) => {
-      const alive = config.worker_launch_mode === 'prompt'
-        ? isPromptWorkerAlive(config, worker)
-        : isWorkerAlive(sessionName, worker.index, worker.pane_id);
+      const alive = await isTeamWorkerAliveForMode(config, sessionName, worker);
       const [status, heartbeat] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
@@ -3203,10 +5001,13 @@ export async function monitorTeam(teamName: string, cwd: string): Promise<TeamSn
   }
 
   for (const taskId of reclaimedTaskIds) {
-    recommendations.push(`Reclaimed expired claim for task-${taskId}`);
+    taskActionRecommendations.add(`Reclaimed expired claim for task-${taskId}`);
+  }
+  for (const taskId of expiredUnreclaimedTaskIds) {
+    recommendations.push(`Expired claim remains unreclaimed for task-${taskId}`);
   }
   const rebalanceDecisions = buildRebalanceDecisions({
-    tasks: taskView,
+    tasks: scannedTasks,
     workers: workers.map((worker) => ({
       name: worker.name,
       role: config.workers.find((entry) => entry.name === worker.name)?.role,
@@ -3216,126 +5017,204 @@ export async function monitorTeam(teamName: string, cwd: string): Promise<TeamSn
     reclaimedTaskIds,
   });
 
-  let assignedDuringMonitor = false;
   for (const decision of rebalanceDecisions) {
     if (decision.type === 'assign' && decision.taskId && decision.workerName) {
+      if (readOnly) {
+        recommendations.push(`Would assign task-${decision.taskId} to ${decision.workerName}: ${decision.reason}`);
+        continue;
+      }
       try {
         await assignTask(sanitized, decision.workerName, decision.taskId, cwd);
-        recommendations.push(`Assigned task-${decision.taskId} to ${decision.workerName}: ${decision.reason}`);
-        assignedDuringMonitor = true;
+        taskActionRecommendations.add(`Assigned task-${decision.taskId} to ${decision.workerName}: ${decision.reason}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        recommendations.push(`Unable to assign task-${decision.taskId} to ${decision.workerName}: ${message}`);
+        taskActionRecommendations.add(`Unable to assign task-${decision.taskId} to ${decision.workerName}: ${message}`);
       }
     } else {
       recommendations.push(decision.reason);
     }
   }
 
-  if (assignedDuringMonitor) {
-    taskView = await listTasks(sanitized, cwd);
-  }
+  recommendations.push(...taskActionRecommendations);
 
-  // Count tasks
-  const taskCounts = {
-    total: taskView.length,
-    pending: taskView.filter(t => t.status === 'pending').length,
-    blocked: taskView.filter(t => t.status === 'blocked').length,
-    in_progress: taskView.filter(t => t.status === 'in_progress').length,
-    completed: taskView.filter(t => t.status === 'completed').length,
-    failed: taskView.filter(t => t.status === 'failed').length,
+  const deliveryWorkers = config.workers.filter((worker) => worker.worktree_path && worker.worktree_repo_root);
+  const resolveMonitorPhase = async (integrationByWorker: Record<string, TeamWorkerIntegrationState>) => {
+    const deliveryRecommendations: string[] = [];
+    let integrationPending = false;
+    let integrationFailed = false;
+    for (const worker of deliveryWorkers) {
+      const delivery = integrationByWorker[worker.name];
+      if (hasWorkerIntegrationBlocker(delivery)) {
+        integrationFailed = true;
+        deliveryRecommendations.push(`Integration unresolved for ${worker.name}; resolve delivery failure before terminal success`);
+        continue;
+      }
+      if (gitOperationError(worker.worktree_repo_root!, worker.worktree_path!)) {
+        integrationFailed = true;
+        deliveryRecommendations.push(`Integration unresolved for ${worker.name}; unfinished Git operation or unavailable state preserved before terminal success`);
+        continue;
+      }
+      const workerHead = resolveWorkerHead(worker.worktree_path!);
+      const status = runGitCommand(worker.worktree_repo_root!, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], worker.worktree_path!);
+      const contained = workerHead && leaderContainsCommit(worker.worktree_repo_root!, cwd, workerHead);
+      const delivered = workerHead && delivery?.last_integrated_head === workerHead
+        && delivery.delivery_leader_commit && leaderContainsCommit(worker.worktree_repo_root!, cwd, delivery.delivery_leader_commit);
+      if (!workerHead || !status.ok || status.stdout.trim() || (!contained && !delivered)) {
+        integrationPending = true;
+        deliveryRecommendations.push(`Integration pending for ${worker.name}; verify code delivery before terminal success`);
+      }
+    }
+
+    const reconcileMonitorPhase = async (taskView: TeamTask[]) => {
+      const taskCounts = {
+        total: taskView.length,
+        pending: taskView.filter(t => t.status === 'pending').length,
+        blocked: taskView.filter(t => t.status === 'blocked').length,
+        in_progress: taskView.filter(t => t.status === 'in_progress').length,
+        completed: taskView.filter(t => t.status === 'completed').length,
+        failed: taskView.filter(t => t.status === 'failed').length,
+      };
+      const verificationPendingTasks = taskView.filter(
+        (task) => task.status === 'completed'
+          && task.requires_code_change === true
+          && !hasStructuredVerificationEvidence(task.result),
+      );
+      const allTasksTerminal = taskCounts.pending === 0 && taskCounts.blocked === 0 && taskCounts.in_progress === 0;
+      const allWorkersDead = workers.length > 0 && deadWorkers.length === workers.length;
+      const allWorkersDeadWithWork = allWorkersDead && !allTasksTerminal;
+      const deadWorkerStall = config.worker_launch_mode !== 'interactive' && allWorkersDeadWithWork;
+      const deliveryCanDecidePhase = allTasksTerminal && taskCounts.failed === 0 && deliveryWorkers.length > 0;
+      const persistedPhase = await readTeamPhaseState(sanitized, cwd);
+      // Liveness and Git checks can decide the outcome, including in the CLI poll.
+      if (!readOnly && !persistedPhase?.terminal_epoch && (allWorkersDeadWithWork || deliveryCanDecidePhase)
+        && !isDeepStrictEqual(scannedTasks, taskView)) {
+        return 'rescan' as const;
+      }
+      const targetPhase = deadWorkerStall
+        ? 'failed'
+        : inferPhaseTargetFromTaskCounts(taskCounts, {
+          verificationPending: verificationPendingTasks.length > 0 || integrationPending,
+        });
+      const deliveryBlocked = integrationFailed && (targetPhase === 'complete' || targetPhase === 'team-verify');
+      const phaseState = reconcilePhaseStateForMonitor(persistedPhase, deliveryBlocked ? 'team-fix' : targetPhase);
+      if (!readOnly) {
+        await writeTeamPhaseState(sanitized, phaseState, cwd);
+        await syncRootTeamModeStateForMonitor(sanitized, phaseState, integrationPending || integrationFailed, cwd);
+      }
+      return { phaseState, taskView, taskCounts, allTasksTerminal, deadWorkerStall, verificationPendingTasks, deliveryRecommendations };
+    };
+    // Task mutations and shutdown's terminal epoch share this barrier.
+    return readOnly
+      ? await reconcileMonitorPhase(scannedTasks)
+      : await withTeamTaskMembershipBarrier(sanitized, cwd, async () => {
+        const current = await readTeamConfig(sanitized, cwd);
+        if (!current) return null;
+        if (!isDeepStrictEqual(monitorMembership(config), monitorMembership(current))) return 'rescan' as const;
+        const rereadStartMs = performance.now();
+        const tasks = await listTasks(sanitized, cwd);
+        listTasksMs += performance.now() - rereadStartMs;
+        return await reconcileMonitorPhase(tasks);
+      });
   };
 
-  const verificationPendingTasks = taskView.filter(
-    (task) => task.status === 'completed'
-      && task.requires_code_change === true
-      && !hasStructuredVerificationEvidence(task.result),
-  );
-  if (verificationPendingTasks.length > 0) {
-    for (const task of verificationPendingTasks) {
-      recommendations.push(`Verification evidence missing for task-${task.id}; require structured PASS/FAIL evidence before terminal success`);
-    }
+  // Polls sharing the leader index publish receipts and classify delivery in Git operation order.
+  const leaderGitDir = !readOnly && deliveryWorkers.length > 0
+    ? runGitCommand(cwd, ['rev-parse', '--absolute-git-dir'])
+    : null;
+  const phaseSnapshot = leaderGitDir?.ok && leaderGitDir.stdout
+    ? await withTeamIntegrationLock(leaderGitDir.stdout, async () => {
+        const current = await readTeamConfig(sanitized, cwd);
+        if (!current) return null;
+        if (!isDeepStrictEqual(monitorMembership(config), monitorMembership(current))) return 'rescan' as const;
+        const integrationByWorker = await integrateWorkerCommitsIntoLeader({ teamName: sanitized, config: current, cwd });
+        return await resolveMonitorPhase(integrationByWorker);
+      })
+    : await resolveMonitorPhase(previousSnapshot?.integrationByWorker ?? {});
+  if (phaseSnapshot === null || phaseSnapshot === 'rescan') return phaseSnapshot;
+  const { phaseState, taskView, taskCounts, allTasksTerminal, deadWorkerStall, verificationPendingTasks, deliveryRecommendations } = phaseSnapshot;
+  const phase = phaseState.current_phase;
+
+  for (const task of verificationPendingTasks) {
+    recommendations.push(`Verification evidence missing for task-${task.id}; require structured PASS/FAIL evidence before terminal success`);
   }
-
-  const allTasksTerminal = taskCounts.pending === 0 && taskCounts.blocked === 0 && taskCounts.in_progress === 0;
-  const deadWorkerStall =
-    config.worker_launch_mode === 'prompt'
-    && config.workers.length > 0
-    && deadWorkers.length >= config.workers.length
-    && !allTasksTerminal;
-
-  const persistedPhase = await readTeamPhaseState(sanitized, cwd);
-  const targetPhase = deadWorkerStall
-    ? 'failed'
-    : inferPhaseTargetFromTaskCounts(taskCounts, {
-      verificationPending: verificationPendingTasks.length > 0,
-    });
-  const phaseState: TeamPhaseState = reconcilePhaseStateForMonitor(persistedPhase, targetPhase);
-  await writeTeamPhaseState(sanitized, phaseState, cwd);
-  const phase: TeamPhase | TerminalPhase = phaseState.current_phase;
-  await syncRootTeamModeStateOnTerminalPhase(sanitized, phase, cwd);
-
+  recommendations.push(...deliveryRecommendations);
   if (deadWorkerStall) {
     recommendations.push('All workers are dead while work remains; mark the team failed or restart with fresh workers.');
   }
 
-  await emitMonitorDerivedEvents(sanitized, taskView, workers, previousSnapshot, config.worker_launch_mode, cwd);
-  const integrationByWorker = await integrateWorkerCommitsIntoLeader({
-    teamName: sanitized,
-    config,
-    previous: previousSnapshot,
-    cwd,
-  });
+  if (!readOnly) {
+    await emitMonitorWorkerEvents(sanitized, workers, previousSnapshot, config.worker_launch_mode, cwd);
+  }
   const mailboxDeliveryStartMs = performance.now();
-  const mailboxNotifiedByMessageId = await deliverPendingMailboxMessages(
-    sanitized,
-    config,
-    workers,
-    previousSnapshot?.mailboxNotifiedByMessageId ?? {},
-    dispatchPolicy,
-    cwd
-  );
+  const mailboxNotifiedByMessageId = phaseState.terminal_epoch
+    ? {}
+    : readOnly
+      ? (previousSnapshot?.mailboxNotifiedByMessageId ?? {})
+      : await deliverPendingMailboxMessages(
+        sanitized,
+        config,
+        workers,
+        previousSnapshot?.mailboxNotifiedByMessageId ?? {},
+        dispatchPolicy,
+        cwd,
+      );
   const mailboxDeliveryMs = performance.now() - mailboxDeliveryStartMs;
 
   // Prune ephemeral status messages from leader mailbox (TTL: 60s)
-  try {
-    const leaderMailbox = await listMailboxMessages(sanitized, 'leader-fixed', cwd);
-    const now = Date.now();
-    for (const msg of leaderMailbox) {
-      if (msg.from_worker === 'system' && msg.created_at) {
-        const age = now - new Date(msg.created_at).getTime();
-        if (age > 60_000) {
-          await markMessageDelivered(sanitized, 'leader-fixed', msg.message_id, cwd);
+  if (!readOnly) {
+    try {
+      const leaderMailbox = await listMailboxMessages(sanitized, 'leader-fixed', cwd);
+      const now = Date.now();
+      for (const msg of leaderMailbox) {
+        if (msg.from_worker === 'system' && msg.created_at) {
+          const age = now - new Date(msg.created_at).getTime();
+          if (age > 60_000) {
+            await markMessageDelivered(sanitized, 'leader-fixed', msg.message_id, cwd);
+          }
         }
       }
+    } catch (err) {
+      process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
     }
-  } catch (err) {
-    process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
   }
 
-  const updatedAt = new Date().toISOString();
-  const totalMs = performance.now() - monitorStartMs;
-  await writeMonitorSnapshot(
-    sanitized,
+  const captureTimings = () => ({
+    list_tasks_ms: Number(listTasksMs.toFixed(2)),
+    worker_scan_ms: Number(workerScanMs.toFixed(2)),
+    mailbox_delivery_ms: Number(mailboxDeliveryMs.toFixed(2)),
+    total_ms: Number((performance.now() - monitorStartMs).toFixed(2)),
+    updated_at: new Date().toISOString(),
+  });
+  const monitorTimings = readOnly ? captureTimings() : await withTeamTaskMembershipBarrier(sanitized, cwd, async () => {
+    const current = await readTeamConfig(sanitized, cwd);
+    if (!current || current.created_at !== config.created_at || current.team_instance_id !== config.team_instance_id) {
+      return captureTimings();
+    }
+    // Another poll can advance the snapshot after this poll reads the phase's tasks.
+    const snapshotTasksStartMs = performance.now();
+    const snapshotTasks = await listTasks(sanitized, cwd);
+    listTasksMs += performance.now() - snapshotTasksStartMs;
+    await publishTerminalTaskEvents(sanitized, cwd, current, snapshotTasks);
+    // Integration was published before phase classification and may have advanced since then.
+    const latest = await readMonitorSnapshot(sanitized, cwd, { forUpdate: true });
+    // Use one sample for the returned and persisted timings, before the snapshot write and lock release.
+    const timings = captureTimings();
+    await writeMonitorSnapshot(
+      sanitized,
       {
-        taskStatusById: Object.fromEntries(taskView.map((t) => [t.id, t.status])),
+        taskStatusById: Object.fromEntries(snapshotTasks.map((t) => [t.id, t.status])),
         workerAliveByName: Object.fromEntries(workers.map((w) => [w.name, w.alive])),
         workerStateByName: Object.fromEntries(workers.map((w) => [w.name, w.status.state])),
         workerTurnCountByName: Object.fromEntries(workers.map((w) => [w.name, w.heartbeat?.turn_count ?? 0])),
         workerTaskIdByName: Object.fromEntries(workers.map((w) => [w.name, w.status.current_task_id ?? ''])),
         mailboxNotifiedByMessageId,
-        completedEventTaskIds: previousSnapshot?.completedEventTaskIds ?? {},
-        integrationByWorker,
-        monitorTimings: {
-          list_tasks_ms: Number(listTasksMs.toFixed(2)),
-          worker_scan_ms: Number(workerScanMs.toFixed(2)),
-          mailbox_delivery_ms: Number(mailboxDeliveryMs.toFixed(2)),
-          total_ms: Number(totalMs.toFixed(2)),
-          updated_at: updatedAt,
-        },
+        integrationByWorker: latest?.integrationByWorker ?? {},
+        monitorTimings: timings,
       },
       cwd
-  );
+    );
+    return timings;
+  });
 
   return {
     teamName: sanitized,
@@ -3349,13 +5228,7 @@ export async function monitorTeam(teamName: string, cwd: string): Promise<TeamSn
     deadWorkers,
     nonReportingWorkers,
     recommendations,
-    performance: {
-      list_tasks_ms: Number(listTasksMs.toFixed(2)),
-      worker_scan_ms: Number(workerScanMs.toFixed(2)),
-      mailbox_delivery_ms: Number(mailboxDeliveryMs.toFixed(2)),
-      total_ms: Number(totalMs.toFixed(2)),
-      updated_at: updatedAt,
-    },
+    performance: monitorTimings,
   };
 }
 
@@ -3369,8 +5242,13 @@ export async function assignTask(
   cwd: string,
 ): Promise<void> {
   const sanitized = sanitizeTeamName(teamName);
-  const task = await readTask(sanitized, taskId, cwd);
-  if (!task) throw new Error(`Task ${taskId} not found`);
+  return await withTeamTaskMembershipBarrier(sanitized, cwd, async () => {
+    const phaseState = await readTeamPhaseState(sanitized, cwd);
+    if (phaseState?.terminal_epoch || (phaseState && isTerminalPhase(phaseState.current_phase))) {
+      throw new Error(teamContinuationRequiredDiagnostic(phaseState));
+    }
+    const task = await readTask(sanitized, taskId, cwd);
+    if (!task) throw new Error(`Task ${taskId} not found`);
   const manifest = await readTeamManifestV2(sanitized, cwd);
   const governance = resolveGovernancePolicy(manifest?.governance);
 
@@ -3389,6 +5267,13 @@ export async function assignTask(
   const workerInfo = config.workers.find(w => w.name === workerName);
   if (!workerInfo) throw new Error(`Worker ${workerName} not found in team`);
   const dispatchPolicy = resolveDispatchPolicy(manifest?.policy, config.worker_launch_mode);
+
+  const outstandingTask = (await listTasks(sanitized, cwd)).find((current) =>
+    current.id !== taskId && current.owner === workerName
+    && (current.status === 'pending' || current.status === 'in_progress'));
+  if (outstandingTask) {
+    throw new Error(`Worker ${workerName} already owns outstanding task ${outstandingTask.id}`);
+  }
 
   const claim = await claimTask(sanitized, taskId, workerName, task.version ?? 1, cwd);
   if (!claim.ok) {
@@ -3416,10 +5301,20 @@ export async function assignTask(
         : undefined,
       renderLeaderOwnedUltragoalContextSection(persistedUltragoalContext),
     );
-    const taskForInbox = task.delegation
-      ? task
-      : (await updateTask(sanitized, taskId, { delegation: synthesizeDelegationPlan(task) }, cwd)) ?? task;
-    const inbox = generateTaskAssignmentInbox(workerName, sanitized, taskForInbox, { approvedContextSection });
+    const currentTasks = await listTasks(sanitized, cwd);
+    const currentCoordinationPlan = currentTasks.length > 0
+      ? synthesizeCoordinationPlans(currentTasks).find((_, index) => currentTasks[index]?.id === task.id) ?? synthesizeCoordinationPlan(task)
+      : synthesizeCoordinationPlan(task);
+    const hasCurrentCoordination = task.coordination?.source === 'explicit' || coordinationPlansEqual(task.coordination, currentCoordinationPlan);
+    const taskForInbox = task.delegation && hasCurrentCoordination
+      ? claim.task
+      : (await updateTask(sanitized, taskId, {
+          delegation: task.delegation ?? synthesizeDelegationPlan(task),
+          coordination: task.coordination?.source === 'explicit' ? task.coordination : currentCoordinationPlan,
+        }, cwd)) ?? claim.task;
+    // Re-read on every assignment so directives added mid-run reach active workers.
+    const standingDirectives = (await readDirectiveLines(cwd)).join('\n');
+    const inbox = generateTaskAssignmentInbox(workerName, sanitized, taskForInbox, { approvedContextSection, standingDirectives });
     const maxAssignRetries = 2;
     const assignRetryDelayS = 2;
     let outcome: DispatchOutcome = { ok: false, transport: 'none', reason: 'not_attempted' };
@@ -3429,13 +5324,13 @@ export async function assignTask(
       resolveInstructionStateRoot(workerInfo.worktree_path),
     );
     for (let attempt = 1; attempt <= maxAssignRetries; attempt++) {
+      await writeWorkerInbox(sanitized, workerName, inbox, cwd);
       outcome = await dispatchCriticalInboxInstruction({
         teamName: sanitized,
         config,
         workerName,
         workerIndex: workerInfo.index,
         paneId: workerInfo.pane_id,
-        inbox,
         triggerMessage: triggerDirective.text,
         intent: triggerDirective.intent,
         cwd,
@@ -3444,12 +5339,15 @@ export async function assignTask(
       });
       if (outcome.ok) break;
       if (attempt < maxAssignRetries && config.worker_launch_mode === 'interactive' && config.tmux_session) {
-        if (dismissTrustPromptIfPresent(config.tmux_session, workerInfo.index, workerInfo.pane_id)) {
+        if (dismissTrustPromptIfPresent(config.tmux_session, workerInfo.index, workerInfo.pane_id, workerInfo.pid, config.tmux_pane_owner_id ?? undefined, config.hud_pane_id ?? undefined)) {
           waitForWorkerReady(
             config.tmux_session,
             workerInfo.index,
             resolveWorkerReadyTimeoutMs(process.env),
             workerInfo.pane_id,
+            workerInfo.pid,
+            config.tmux_pane_owner_id ?? undefined,
+            config.hud_pane_id ?? undefined,
           );
         } else {
           await new Promise<void>(r => setTimeout(r, assignRetryDelayS * 1000));
@@ -3486,6 +5384,7 @@ export async function assignTask(
     if (reason === 'worker_notify_failed') throw new Error('worker_notify_failed');
     throw new Error(`worker_assignment_failed:${reason}`);
   }
+  });
 }
 
 /**
@@ -3525,19 +5424,66 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
   const confirmIssues = options.confirmIssues === true;
   let skipWorkerAcks = false;
   const sanitized = resolveTeamNameForCurrentContext(teamName, cwd);
-  const config = await readTeamConfig(sanitized, cwd);
+  let config = await readTeamConfig(sanitized, cwd);
   if (!config) {
-    // No config -- just try to kill tmux session and clean up
-    try {
-      destroyTeamSession(`omx-team-${sanitized}`);
-    } catch (err) {
-      process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
-    }
+    await reconcileDetachedSessionDestroyReceipt(sanitized, cwd, null);
+    await reconcileGonePaneDescendantCleanupDebt(sanitized, cwd);
+    // A missing config is not authority over a conventionally named tmux
+    // session. It may be another team's or a recycled user session.
     await cleanupTeamState(sanitized, cwd);
     await syncTeamModeStateOnShutdown(sanitized, cwd);
     restoreTeamModelInstructionsFile(sanitized);
-    return { commitHygieneArtifacts: null };
+    return { commitHygieneArtifacts: null, configExisted: false };
   }
+  // Reconcile accepted detached-session destruction before any other shutdown
+  // effect. A receipt is the only durable authority across the kill/query crash
+  // window and is deliberately fail-closed on malformed or unavailable input.
+  const detachedSessionDestroyed = await reconcileDetachedSessionDestroyReceipt(sanitized, cwd, config);
+  config = await readTeamConfig(sanitized, cwd);
+  if (!config) throw new Error(`shutdown_config_missing_after_detached_reconciliation:${sanitized}`);
+  config = await reconcileStartupCleanupPanes(config, cwd);
+  const restoredHudDebtRoot = join(config.team_state_root ?? resolveCanonicalTeamStateRoot(cwd), 'team', sanitized);
+  const configuredRestoredHudPaneId = typeof config.hud_pane_id === 'string' && /^%[0-9]+$/.test(config.hud_pane_id)
+    ? config.hud_pane_id
+    : null;
+  const configuredRestoredHudPanePid = typeof config.hud_pane_pid === 'number'
+    && Number.isSafeInteger(config.hud_pane_pid)
+    && config.hud_pane_pid > 0
+    ? config.hud_pane_pid
+    : null;
+  if (configuredRestoredHudPaneId && configuredRestoredHudPanePid) {
+    try {
+      // A restored-HUD debt is finalized only when this canonical config
+      // transaction records its exact frozen pane identity. A stale config may
+      // point to a different HUD after a crash, so replay the pinned debt
+      // rather than treating that mismatch as successful finalization.
+      finalizeRestoredHudCleanupDebtSync(
+        cwd,
+        configuredRestoredHudPaneId,
+        configuredRestoredHudPanePid,
+        restoredHudDebtRoot,
+        true,
+      );
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.startsWith('restored_hud_cleanup_debt_unresolved:')) {
+        throw error;
+      }
+      // The config identity is not the debt identity. Remove it durably before
+      // replaying the pinned obligation: a later detached-session teardown must
+      // not treat a live, same-PID/owner non-HUD pane as the restored HUD.
+      config = await mutateShutdownConfig(config, cwd, (current) => {
+        current.hud_pane_id = null;
+        current.hud_pane_pid = undefined;
+      });
+
+      reconcileRestoredHudCleanupDebtSync(cwd, restoredHudDebtRoot);
+    }
+  } else {
+    reconcileRestoredHudCleanupDebtSync(cwd, restoredHudDebtRoot);
+  }
+  const priorScaleDownCleanup = await reconcileScaleDownCleanupDebt(sanitized, cwd, config);
+  if (!priorScaleDownCleanup.ok) throw new Error(priorScaleDownCleanup.error);
+  await reconcileGonePaneDescendantCleanupDebt(sanitized, cwd, config);
   const manifest = await readTeamManifestV2(sanitized, cwd);
   const leaderSessionId = typeof manifest?.leader?.session_id === 'string'
     ? manifest.leader.session_id.trim()
@@ -3547,27 +5493,18 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
     manifest?.policy as Partial<TeamGovernance> | undefined,
   );
 
-  if (!force) {
-    const classification = await classifyShutdown({
+  const classification = await withTeamTaskMembershipBarrier(sanitized, cwd, async () => {
+    if (!force) assertShutdownGitOperationsIdle(config!, cwd);
+    const current = await classifyShutdown({
       teamName: sanitized,
       cwd,
-      config,
+      config: config!,
       governance,
       confirmIssues,
     });
-    const { gate, dirtyWorkers, requiresIssueConfirmation, useCleanFastPath } = classification;
+    const { gate, requiresIssueConfirmation } = current;
 
-    await appendTeamEvent(
-      sanitized,
-      {
-        type: 'shutdown_gate',
-        worker: 'leader-fixed',
-        reason: `allowed=${gate.allowed} total=${gate.total} pending=${gate.pending} blocked=${gate.blocked} in_progress=${gate.in_progress} completed=${gate.completed} failed=${gate.failed} cleanup_requires_all_workers_inactive=${governance.cleanup_requires_all_workers_inactive} dirty_workers=${dirtyWorkers.join('|') || 'none'} confirm_issues=${confirmIssues} clean_fast_path=${useCleanFastPath}`,
-      },
-      cwd,
-    ).catch(() => {});
-
-    if (!gate.allowed) {
+    if (!force && !gate.allowed) {
       if (requiresIssueConfirmation) {
         throw new Error(
           `shutdown_confirm_issues_required:failed=${gate.failed}:rerun=omx team shutdown ${sanitized} --confirm-issues`,
@@ -3578,25 +5515,68 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
       );
     }
 
+    const now = new Date().toISOString();
+    const existingPhase = await readTeamPhaseState(sanitized, cwd);
+    const terminalReason = force ? 'forced_shutdown' : 'shutdown_gate_passed';
+    await writeTeamPhaseState(sanitized, {
+      current_phase: existingPhase?.current_phase ?? 'team-exec',
+      max_fix_attempts: existingPhase?.max_fix_attempts ?? 3,
+      current_fix_attempt: existingPhase?.current_fix_attempt ?? 0,
+      transitions: existingPhase?.transitions ?? [],
+      updated_at: now,
+      terminal_epoch: existingPhase?.terminal_epoch ?? now,
+      terminal_reason: existingPhase?.terminal_reason ?? terminalReason,
+      final_task_counts: {
+        total: gate.total,
+        pending: gate.pending,
+        blocked: gate.blocked,
+        in_progress: gate.in_progress,
+        completed: gate.completed,
+        failed: gate.failed,
+      },
+    }, cwd);
+    return current;
+  });
+  const terminalPhase = await readTeamPhaseState(sanitized, cwd);
+  if (terminalPhase && terminalEpochStartedHookForTest) {
+    await terminalEpochStartedHookForTest(sanitized, cwd, terminalPhase);
+  }
+  const { gate, dirtyWorkers, useCleanFastPath } = classification;
+
+  await appendTeamEvent(
+    sanitized,
+    {
+      type: force ? 'shutdown_gate_forced' : 'shutdown_gate',
+      worker: 'leader-fixed',
+      reason: force
+        ? `force_bypass total=${gate.total} pending=${gate.pending} blocked=${gate.blocked} in_progress=${gate.in_progress} completed=${gate.completed} failed=${gate.failed}`
+        : `allowed=${gate.allowed} total=${gate.total} pending=${gate.pending} blocked=${gate.blocked} in_progress=${gate.in_progress} completed=${gate.completed} failed=${gate.failed} cleanup_requires_all_workers_inactive=${governance.cleanup_requires_all_workers_inactive} dirty_workers=${dirtyWorkers.join('|') || 'none'} confirm_issues=${confirmIssues} clean_fast_path=${useCleanFastPath}`,
+    },
+    cwd,
+  ).catch(() => {});
+
+  if (force || detachedSessionDestroyed) {
+    // Explicit force means teardown now. Do not spend the graceful ack window
+    // waiting for interactive panes or prompt workers that will be killed below.
+    skipWorkerAcks = true;
+  } else {
     skipWorkerAcks = useCleanFastPath;
   }
 
-  if (force) {
-    await appendTeamEvent(sanitized, {
-      type: 'shutdown_gate_forced',
-      worker: 'leader-fixed',
-      reason: 'force_bypass',
-    }, cwd).catch(() => {});
-  }
-
-  if (force && config.worker_launch_mode === 'prompt') {
-    // Prompt-mode workers are raw CLI children, not team-runtime workers that
-    // participate in the shutdown-ack handshake. Waiting the full ack window
-    // before force-killing them only adds deterministic suite slowness.
-    skipWorkerAcks = true;
-  }
-
   const sessionName = config.tmux_session;
+  const sharedSessionTopology = config.worker_launch_mode === 'interactive' && sessionName.includes(':')
+    ? resolveSharedSessionShutdownTopology(sessionName, config.leader_pane_id, sanitized)
+    : null;
+  if (sharedSessionTopology?.status === 'unavailable') {
+    throw new Error(`shutdown_shared_session_topology_unavailable:${sharedSessionTopology.detail}`);
+  }
+  if (typeof config.hud_pane_id === 'string' && /^%[0-9]+$/.test(config.hud_pane_id)
+    && typeof config.hud_pane_pid === 'number' && Number.isSafeInteger(config.hud_pane_pid) && config.hud_pane_pid > 0) {
+    const persistedHudProof = readExactPaneProofSync(config.hud_pane_id);
+    if (persistedHudProof.status === 'live' && persistedHudProof.pid !== config.hud_pane_pid) {
+      throw new Error(`shutdown_shared_session_HUD_pane_identity_changed:${config.hud_pane_id}`);
+    }
+  }
   const dispatchPolicy = resolveDispatchPolicy(manifest?.policy, config.worker_launch_mode);
   const shutdownRequestTimes = new Map<string, string>();
 
@@ -3612,13 +5592,13 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
           sanitized,
           resolveInstructionStateRoot(w.worktree_path),
         );
+        await writeWorkerInbox(sanitized, w.name, generateShutdownInbox(sanitized, w.name), cwd);
         await dispatchCriticalInboxInstruction({
           teamName: sanitized,
           config,
           workerName: w.name,
           workerIndex: w.index,
           paneId: w.pane_id,
-          inbox: generateShutdownInbox(sanitized, w.name),
           triggerMessage: triggerDirective.text,
           intent: triggerDirective.intent,
           cwd,
@@ -3656,21 +5636,19 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
         throw new Error(`shutdown_rejected:${detail}`);
       }
 
-      const anyAlive = config.workers.some((w) => (
-        config.worker_launch_mode === 'prompt'
-          ? isPromptWorkerAlive(config, w)
-          : isWorkerAlive(sessionName, w.index, w.pane_id)
-      ));
+      const anyAliveSignals = await Promise.all(
+        config!.workers.map((w) => isTeamWorkerAliveForMode(config!, sessionName, w)),
+      );
+      const anyAlive = anyAliveSignals.some(Boolean);
       if (!anyAlive) break;
       // Sleep 2s
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
 
-    const anyAliveAfterWait = config.workers.some((w) => (
-      config.worker_launch_mode === 'prompt'
-        ? isPromptWorkerAlive(config, w)
-        : isWorkerAlive(sessionName, w.index, w.pane_id)
-    ));
+    const anyAliveAfterWaitSignals = await Promise.all(
+      config!.workers.map((w) => isTeamWorkerAliveForMode(config!, sessionName, w)),
+    );
+    const anyAliveAfterWait = anyAliveAfterWaitSignals.some(Boolean);
     if (anyAliveAfterWait && !force) {
       // Workers may have accepted shutdown but not exited (Codex TUI requires explicit exit).
       // In this case, proceed to force kill panes (next step) rather than failing and leaving state around.
@@ -3680,27 +5658,364 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
   // 3. Force kill remaining workers
   const leaderPaneId = config.leader_pane_id;
   const hudPaneId = config.hud_pane_id;
-  if (config.worker_launch_mode === 'interactive') {
-    const sharedSessionTopology = sessionName.includes(':')
-      ? resolveSharedSessionShutdownTopology(sessionName, leaderPaneId)
+  const leaderPanePid = config.leader_pane_pid;
+  const hudPanePid = config.hud_pane_pid;
+  if (config.worker_launch_mode === 'interactive' && !detachedSessionDestroyed) {
+
+    const effectiveLeaderPaneId = sharedSessionTopology?.status === 'available'
+      ? sharedSessionTopology.leaderPaneId
+      : leaderPaneId;
+
+    const tmuxPaneOwnerId = typeof config.tmux_pane_owner_id === 'string' ? config.tmux_pane_owner_id.trim() : '';
+    const ownerReadWarnings = new Set<string>();
+    const warnOwnerReadError = (kind: string, paneId: string, error: string): void => {
+      const key = `${kind}:${paneId}:${error}`;
+      if (ownerReadWarnings.has(key)) return;
+      ownerReadWarnings.add(key);
+      console.warn(`[team shutdown] ${sanitized}: skipped shared-session ${kind} ${paneId} because team owner tag could not be read: ${error}`);
+    };
+    const trustedHudRestoreLeaderPaneId = sharedSessionTopology
+      ? (isTrustedSharedSessionLeaderPaneForHudRestore({
+        paneId: effectiveLeaderPaneId,
+        teamPaneOwnerId: tmuxPaneOwnerId,
+        legacyInstanceId: leaderSessionId,
+      }) ? effectiveLeaderPaneId : null)
+      : effectiveLeaderPaneId;
+    const reclaimableHudPaneIds = sharedSessionTopology
+      ? sharedSessionTopology.hudPaneIds.filter((paneId) => isSharedSessionHudPaneReclaimable({
+        paneId,
+        persistedHudPaneId: hudPaneId,
+        leaderOwnedHudPaneIds: sharedSessionTopology.leaderOwnedHudPaneIds,
+        teamPaneOwnerId: tmuxPaneOwnerId,
+        onOwnerReadError: (candidateHudPaneId, error) => {
+          warnOwnerReadError('HUD pane', candidateHudPaneId, error);
+        },
+      }))
+      : (hudPaneId ? [hudPaneId] : []);
+    const effectiveHudPaneId = reclaimableHudPaneIds[0] ?? null;
+    const explicitPersistedWorkerPaneIds = new Set(config.workers
+      .map((worker) => (typeof worker.pane_id === 'string' ? worker.pane_id.trim() : ''))
+      .filter((paneId) => /^%[0-9]+$/.test(paneId))
+      .filter((paneId) => paneId !== leaderPaneId && paneId !== hudPaneId));
+    // Every persisted worker pane is a canonical shutdown member. Command markers
+    // only discover additional candidates; they cannot erase canonical membership.
+    const canonicalExplicitWorkerPaneIds = new Set(explicitPersistedWorkerPaneIds);
+    const initiallyTaggedWorkerPaneIds = new Set<string>();
+    const authorizedDiscoveredWorkerPaneIds = sharedSessionTopology
+      ? collectAuthorizedSharedSessionWorkerPaneIds(
+        [...new Set([
+          ...canonicalExplicitWorkerPaneIds,
+          ...sharedSessionTopology.teamWorkerPaneIds,
+        ])],
+        tmuxPaneOwnerId,
+        canonicalExplicitWorkerPaneIds,
+        undefined,
+        initiallyTaggedWorkerPaneIds,
+      )
+      : (sessionName ? listPaneIds(sessionName) : []);
+    const excludedSharedWorkerPaneIds = new Set(
+      [effectiveLeaderPaneId, effectiveHudPaneId]
+        .filter((paneId): paneId is string => typeof paneId === 'string' && /^%[0-9]+$/.test(paneId)),
+    );
+    const sharedWorkerPaneIds = [...new Set(authorizedDiscoveredWorkerPaneIds)];
+    if (sharedSessionTopology && sharedWorkerPaneIds.some((paneId) => excludedSharedWorkerPaneIds.has(paneId))) {
+      throw new Error(`shutdown_shared_session_worker_target_invalid:${sharedWorkerPaneIds.filter((paneId) => excludedSharedWorkerPaneIds.has(paneId)).join(',')}`);
+    }
+    // Freeze this union before any shared-session topology effect. HUD teardown
+    // and restoration must never cause later worker target rediscovery.
+    const shutdownPaneIds = sharedSessionTopology
+      ? sharedWorkerPaneIds
+      : collectShutdownPaneIds({
+        config,
+        candidatePaneIds: authorizedDiscoveredWorkerPaneIds,
+        leaderPaneId: effectiveLeaderPaneId,
+        hudPaneId: effectiveHudPaneId,
+      });
+    const canonicalWorkerPaneIds = [...shutdownPaneIds];
+    const expectedSharedWorkerPanePids = new Map<string, number>();
+    const prekillResolvedWorkerPaneIds = new Set<string>();
+    type FrozenSharedPaneAuthorization = {
+      paneId: string;
+      pid: number;
+      owner: string | null;
+    };
+    const freezeSharedPaneAuthorization = (
+      paneId: string,
+      kind: 'HUD pane' | 'restore leader pane',
+      expectedPid?: number | null,
+    ): FrozenSharedPaneAuthorization => {
+      const proof = readExactPaneProofSync(paneId);
+      if (proof.status !== 'live') {
+        throw new Error(`shutdown_shared_session_${kind.replaceAll(' ', '_')}_proof_unavailable:${paneId}`);
+      }
+      if (typeof expectedPid === 'number') {
+        if (!Number.isSafeInteger(expectedPid) || expectedPid <= 0) {
+          throw new Error(`shutdown_shared_session_${kind.replaceAll(' ', '_')}_pid_missing:${paneId}`);
+        }
+        if (proof.pid !== expectedPid) {
+          throw new Error(`shutdown_shared_session_${kind.replaceAll(' ', '_')}_identity_changed:${paneId}`);
+        }
+      }
+      const owner = readPaneTeamOwnerTagResult(paneId);
+      if (owner.status === 'error') {
+        throw new Error(`shutdown_shared_session_${kind.replaceAll(' ', '_')}_owner_unavailable:${paneId}:${owner.error}`);
+      }
+      if (owner.status !== 'value' || !tmuxPaneOwnerId || owner.value !== tmuxPaneOwnerId) {
+        throw new Error(`shutdown_shared_session_${kind.replaceAll(' ', '_')}_owner_changed:${paneId}`);
+      }
+      return { paneId, pid: proof.pid, owner: owner.value };
+    };
+    const assertSharedPaneAuthorizationContinuous = (
+      authorization: FrozenSharedPaneAuthorization,
+      kind: 'HUD pane' | 'restore leader pane',
+    ): void => {
+      const scope = sharedSessionTopology ? 'shared_session' : 'detached_session';
+      const proof = readExactPaneProofSync(authorization.paneId);
+      if (proof.status !== 'live' || proof.pid !== authorization.pid) {
+        throw new Error(`shutdown_${scope}_${kind.replaceAll(' ', '_')}_identity_changed:${authorization.paneId}`);
+      }
+      const owner = readPaneTeamOwnerTagResult(authorization.paneId);
+      if (owner.status === 'error') {
+        throw new Error(`shutdown_${scope}_${kind.replaceAll(' ', '_')}_owner_unavailable:${authorization.paneId}:${owner.error}`);
+      }
+      const currentOwner = owner.status === 'value' ? owner.value : null;
+      if (currentOwner !== authorization.owner) {
+        throw new Error(`shutdown_${scope}_${kind.replaceAll(' ', '_')}_owner_changed:${authorization.paneId}`);
+      }
+    };
+    const persistedHudPaneId = typeof hudPaneId === 'string' && /^%[0-9]+$/.test(hudPaneId)
+      ? hudPaneId
       : null;
-    const effectiveLeaderPaneId = sharedSessionTopology?.leaderPaneId ?? leaderPaneId;
-    const effectiveHudPaneId = sharedSessionTopology?.hudPaneIds.find((paneId) => paneId === hudPaneId)
-      ?? sharedSessionTopology?.hudPaneIds[0]
-      ?? hudPaneId;
-    const livePaneIds = sharedSessionTopology?.livePaneIds ?? listPaneIds(sessionName);
-    let shutdownPaneIds = collectShutdownPaneIds({
-      config,
-      livePaneIds,
-      leaderPaneId: effectiveLeaderPaneId,
-      hudPaneId: effectiveHudPaneId,
-    });
+    const persistedLeaderPaneId = typeof leaderPaneId === 'string' && /^%[0-9]+$/.test(leaderPaneId)
+      ? leaderPaneId
+      : null;
+    if (persistedHudPaneId && effectiveHudPaneId === persistedHudPaneId && (typeof hudPanePid !== 'number' || !Number.isSafeInteger(hudPanePid) || hudPanePid <= 0)) {
+      const scope = sharedSessionTopology ? 'shared_session' : 'detached_session';
+      throw new Error(`shutdown_${scope}_HUD_pane_pid_missing:${effectiveHudPaneId}`);
+    }
+    const frozenHudAuthorization = effectiveHudPaneId
+      ? (sharedSessionTopology
+        ? freezeSharedPaneAuthorization(
+          effectiveHudPaneId,
+          'HUD pane',
+          effectiveHudPaneId === persistedHudPaneId ? hudPanePid : undefined,
+        )
+        : (() => {
+          if (!persistedHudPaneId || effectiveHudPaneId !== persistedHudPaneId || !tmuxPaneOwnerId
+            || typeof hudPanePid !== 'number' || !Number.isSafeInteger(hudPanePid) || hudPanePid <= 0) {
+            throw new Error(`shutdown_detached_session_HUD_pane_authorization_unavailable:${effectiveHudPaneId}`);
+          }
+          const proof = readExactPaneProofSync(effectiveHudPaneId);
+          if (proof.status !== 'live' || proof.pid !== hudPanePid) {
+            throw new Error(`shutdown_detached_session_HUD_pane_identity_changed:${effectiveHudPaneId}`);
+          }
+          const owner = readPaneTeamOwnerTagResult(proof.paneId);
+          if (owner.status !== 'value' || owner.value !== tmuxPaneOwnerId) {
+            throw new Error(`shutdown_detached_session_HUD_pane_owner_changed:${effectiveHudPaneId}`);
+          }
+          const finalProof = readExactPaneProofSync(proof.paneId);
+          if (finalProof.status !== 'live' || finalProof.pid !== hudPanePid) {
+            throw new Error(`shutdown_detached_session_HUD_pane_identity_changed:${effectiveHudPaneId}`);
+          }
+          return { paneId: finalProof.paneId, pid: hudPanePid, owner: tmuxPaneOwnerId };
+        })())
+      : null;
+    if (persistedLeaderPaneId && trustedHudRestoreLeaderPaneId === persistedLeaderPaneId && (typeof leaderPanePid !== 'number' || !Number.isSafeInteger(leaderPanePid) || leaderPanePid <= 0)) {
+      throw new Error(`shutdown_shared_session_restore_leader_pane_pid_missing:${trustedHudRestoreLeaderPaneId}`);
+    }
+    const frozenRestoreLeaderAuthorization = sharedSessionTopology && trustedHudRestoreLeaderPaneId
+      ? freezeSharedPaneAuthorization(
+        trustedHudRestoreLeaderPaneId,
+        'restore leader pane',
+        trustedHudRestoreLeaderPaneId === persistedLeaderPaneId ? leaderPanePid : undefined,
+      )
+      : null;
+
+    const assertCompleteSharedWorkerPaneProofs = (allowResolvedGone = false): void => {
+
+      const unavailable = readExactPaneProofsSync(canonicalWorkerPaneIds).flatMap((proof) => {
+        if (proof.status !== 'live') {
+          if (allowResolvedGone && proof.status === 'gone' && prekillResolvedWorkerPaneIds.has(proof.paneId)) return [];
+          return proof.status === 'unavailable'
+            ? [proof]
+            : [{ status: 'unavailable' as const, paneId: proof.paneId, reason: 'pane_proof_lost_during_process_teardown' as const }];
+        }
+
+
+        const persistedPid = config!.workers.find((worker) => worker.pane_id?.trim() === proof.paneId)?.pid;
+        if (canonicalExplicitWorkerPaneIds.has(proof.paneId)
+          && (typeof persistedPid !== 'number' || !Number.isSafeInteger(persistedPid) || persistedPid <= 0)) {
+          return [{ status: 'unavailable' as const, paneId: proof.paneId, reason: 'pane_pid_changed' as const, detail: 'canonical persisted pane PID is missing' }];
+        }
+        const expectedPid = typeof persistedPid === 'number' ? persistedPid : expectedSharedWorkerPanePids.get(proof.paneId);
+        if (typeof expectedPid === 'number' && proof.pid !== expectedPid) {
+          return [{ status: 'unavailable' as const, paneId: proof.paneId, reason: 'pane_pid_changed' as const, detail: `expected ${expectedPid}, got ${proof.pid}` }];
+        }
+        expectedSharedWorkerPanePids.set(proof.paneId, proof.pid);
+        return [];
+      });
+      assertPaneTeardownProofsAvailable('shutdown', unavailable);
+    };
+    const frozenSharedWorkerOwnerIds = new Map<string, string>();
+    if (sharedSessionTopology) {
+      assertCompleteSharedWorkerPaneProofs();
+      for (const paneId of canonicalWorkerPaneIds) {
+        const owner = readPaneTeamOwnerTagResult(paneId);
+        if (owner.status === 'error') {
+          throw new Error(`shutdown_shared_session_worker_owner_unavailable:${paneId}:${owner.error}`);
+        }
+        if (owner.status !== 'value' || !tmuxPaneOwnerId || owner.value !== tmuxPaneOwnerId) {
+          throw new Error(`shutdown_shared_session_worker_owner_changed:${paneId}`);
+        }
+        frozenSharedWorkerOwnerIds.set(paneId, owner.value);
+      }
+    }
+    const authorizeFrozenSharedWorkerProcessSignal = (paneId: string, panePid: number): boolean => {
+      const expectedPid = expectedSharedWorkerPanePids.get(paneId)
+        ?? config!.workers.find((worker) => worker.pane_id === paneId)?.pid;
+      if (expectedPid !== panePid) return false;
+      if (sharedSessionTopology && frozenSharedWorkerOwnerIds.has(paneId)) {
+        const expectedOwner = frozenSharedWorkerOwnerIds.get(paneId);
+        const owner = readPaneTeamOwnerTagResult(paneId);
+        return owner.status === 'value' && owner.value === expectedOwner && expectedOwner === tmuxPaneOwnerId;
+      }
+      const owner = readPaneTeamOwnerTagResult(paneId);
+      return owner.status === 'value' && owner.value === tmuxPaneOwnerId;
+    };
+
     if (shouldPrekillInteractiveShutdownProcessTrees(sessionName)) {
-      const workerPanePids = shutdownPaneIds
-        .map((paneId) => getWorkerPanePid(sessionName, 1, paneId))
-        .filter((pid): pid is number => typeof pid === 'number' && Number.isFinite(pid) && pid > 0);
-      for (const panePid of workerPanePids) {
-        await terminateTrackedProcessTree(panePid);
+      const paneProcessProofUnavailable: ExactPaneUnavailableProof[] = [];
+      for (const paneId of shutdownPaneIds) {
+        const teardown = await terminateExactPaneProcessTree(
+          paneId,
+          config.workers.find((worker) => worker.pane_id === paneId)?.pid ?? expectedSharedWorkerPanePids.get(paneId),
+          undefined,
+          undefined,
+          authorizeFrozenSharedWorkerProcessSignal,
+        );
+        if (teardown.proofUnavailable) {
+          await persistGonePaneDescendantCleanupDebt({ teamName: sanitized, cwd, config, paneId, teardown });
+          paneProcessProofUnavailable.push(teardown.proofUnavailable);
+          break;
+        }
+        if (!teardown.terminated && teardown.stopped) {
+          await persistGonePaneDescendantCleanupDebt({ teamName: sanitized, cwd, config, paneId, teardown });
+          paneProcessProofUnavailable.push({
+            status: 'unavailable',
+            paneId,
+            reason: 'pane_proof_lost_during_process_teardown',
+            detail: 'exact pane authority was lost before the tracked process tree was resolved',
+          });
+          break;
+        }
+        if (teardown.terminated && readExactPaneProofSync(paneId).status === 'gone') {
+          prekillResolvedWorkerPaneIds.add(paneId);
+          config = await mutateShutdownConfig(config, cwd, (current) => {
+            for (const worker of current.workers) {
+              if (worker.pane_id === paneId) {
+                worker.pane_id = undefined;
+                worker.pid = undefined;
+              }
+            }
+          });
+        }
+
+
+      }
+      if (paneProcessProofUnavailable.length > 0) {
+        assertPaneTeardownProofsAvailable('shutdown', paneProcessProofUnavailable);
+      }
+
+    }
+
+    // Revalidate ownership of the frozen discovered members, then re-prove the
+    // frozen complete worker set in one snapshot immediately before the first
+    // HUD topology effect. This never admits a newly discovered pane.
+    if (sharedSessionTopology) {
+      const reauthorizedDiscoveredWorkerPaneIds = collectAuthorizedSharedSessionWorkerPaneIds(
+        authorizedDiscoveredWorkerPaneIds,
+        tmuxPaneOwnerId,
+        canonicalExplicitWorkerPaneIds,
+        initiallyTaggedWorkerPaneIds,
+      );
+
+      if (reauthorizedDiscoveredWorkerPaneIds.length !== authorizedDiscoveredWorkerPaneIds.length
+        || reauthorizedDiscoveredWorkerPaneIds.some((paneId) => !authorizedDiscoveredWorkerPaneIds.includes(paneId))) {
+        throw new Error('shutdown_shared_session_worker_owner_changed');
+      }
+      assertCompleteSharedWorkerPaneProofs(true);
+
+    }
+
+    let restoredHudPaneId: string | null = null;
+    if (effectiveHudPaneId) {
+      // Confirm restoration authority before removing the shared HUD, then
+      // check it again immediately before the split below.
+      if (sessionName.includes(':') && frozenRestoreLeaderAuthorization) {
+        assertSharedPaneAuthorizationContinuous(frozenRestoreLeaderAuthorization, 'restore leader pane');
+      }
+      if (frozenHudAuthorization) {
+        assertSharedPaneAuthorizationContinuous(frozenHudAuthorization, 'HUD pane');
+      }
+      const hudTeardown = await teardownWorkerPanes([effectiveHudPaneId], {
+        leaderPaneId: effectiveLeaderPaneId,
+        expectedPanePids: frozenHudAuthorization
+          ? { [frozenHudAuthorization.paneId]: frozenHudAuthorization.pid }
+          : undefined,
+        authorizePaneKill: frozenHudAuthorization
+          ? () => {
+            assertSharedPaneAuthorizationContinuous(frozenHudAuthorization, 'HUD pane');
+            return true;
+          }
+          : undefined,
+      });
+      assertPaneTeardownProofsAvailable('shutdown', hudTeardown.proofUnavailable);
+      if (hudTeardown.kill.failed > 0) {
+        throw new Error(`shutdown_pane_teardown_failed:${hudTeardown.kill.failedPaneIds.join(',')}`);
+      }
+
+      config = await mutateShutdownConfig(config, cwd, (current) => {
+        current.hud_pane_id = null;
+        current.hud_pane_pid = undefined;
+      });
+
+      if (sessionName.includes(':')) {
+        if (frozenRestoreLeaderAuthorization) {
+          assertSharedPaneAuthorizationContinuous(frozenRestoreLeaderAuthorization, 'restore leader pane');
+        }
+        restoredHudPaneId = restoreStandaloneHudPane(trustedHudRestoreLeaderPaneId, cwd, {
+          sessionId: leaderSessionId,
+          expectedLeaderPanePid: frozenRestoreLeaderAuthorization?.pid,
+          expectedLeaderPaneOwnerId: tmuxPaneOwnerId,
+          stateRoot: join(config.team_state_root ?? resolveCanonicalTeamStateRoot(cwd), 'team', sanitized),
+          assertLeaderPaneAuthorization: frozenRestoreLeaderAuthorization
+            ? () => assertSharedPaneAuthorizationContinuous(frozenRestoreLeaderAuthorization, 'restore leader pane')
+            : undefined,
+        });
+        if (!restoredHudPaneId) {
+          const reason = trustedHudRestoreLeaderPaneId
+            ? 'failed to restore standalone HUD pane'
+            : 'skipped standalone HUD restore because leader pane ownership could not be verified';
+          console.warn(`[team shutdown] ${sanitized}: ${reason}`);
+        }
+      }
+      if (restoredHudPaneId) {
+        const restoredHudProof = readExactPaneProofSync(restoredHudPaneId);
+        if (restoredHudProof.status !== 'live') {
+          throw new Error(`shutdown_restored_hud_pane_proof_unavailable:${restoredHudPaneId}`);
+        }
+        config = await mutateShutdownConfig(config, cwd, (current) => {
+          current.hud_pane_id = restoredHudPaneId;
+          current.hud_pane_pid = restoredHudProof.pid;
+        });
+
+        finalizeRestoredHudCleanupDebtSync(
+          cwd,
+          restoredHudPaneId,
+          restoredHudProof.pid,
+          join(config.team_state_root ?? resolveCanonicalTeamStateRoot(cwd), 'team', sanitized),
+          true,
+        );
       }
     }
 
@@ -3710,50 +6025,96 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
       const unregistered = unregisterResizeHook(config.resize_hook_target, resizeHookName);
       if (!unregistered && isTmuxAvailable()) {
         const baseSession = sessionName.split(':')[0];
-        const sessionStillActive = listTeamSessions().includes(baseSession);
-        if (sessionStillActive) {
+        const teamSessions = listTeamSessions();
+        if (teamSessions === null || teamSessions.includes(baseSession)) {
           resizeHookWarning = `failed to unregister resize hook ${resizeHookName}`;
         }
       }
+
     }
-    config.resize_hook_name = null;
-    config.resize_hook_target = null;
-    await saveTeamConfig(config, cwd);
     if (resizeHookWarning) {
       console.warn(`[team shutdown] ${sanitized}: ${resizeHookWarning}; continuing teardown`);
     }
-    let restoredHudPaneId: string | null = null;
-    if (effectiveHudPaneId) {
-      await killWorkerByPaneIdAsync(effectiveHudPaneId, effectiveLeaderPaneId ?? undefined);
-      if (sessionName.includes(':')) {
-        restoredHudPaneId = restoreStandaloneHudPane(effectiveLeaderPaneId, cwd);
+    const workerTeardown = await teardownWorkerPanes(
+      shutdownPaneIds.filter((paneId) => !prekillResolvedWorkerPaneIds.has(paneId)),
+      {
+        leaderPaneId: effectiveLeaderPaneId,
+        hudPaneId: restoredHudPaneId ?? effectiveHudPaneId,
+        expectedPanePids: {
+          ...Object.fromEntries(expectedSharedWorkerPanePids),
+          ...Object.fromEntries(config.workers
+            .filter((worker) => typeof worker.pane_id === 'string' && typeof worker.pid === 'number')
+            .map((worker) => [worker.pane_id as string, worker.pid as number])),
+        },
+        authorizePaneKill: sharedSessionTopology
+          ? (paneId) => {
+            const expectedOwner = frozenSharedWorkerOwnerIds.get(paneId);
+            if (expectedOwner === undefined) return false;
+            const currentOwner = readPaneTeamOwnerTagResult(paneId);
+            return currentOwner.status === 'value'
+              && currentOwner.value === expectedOwner
+              && expectedOwner === tmuxPaneOwnerId;
+          }
+          : undefined,
+      },
+    );
+    const goneWorkerPaneIds = new Set([...prekillResolvedWorkerPaneIds, ...workerTeardown.provenGonePaneIds, ...workerTeardown.killedPaneIds]);
+    if (goneWorkerPaneIds.size > 0 || (workerTeardown.proofUnavailable.length === 0 && workerTeardown.kill.failed === 0)) {
+      config = await mutateShutdownConfig(config, cwd, (current) => {
+        current.resize_hook_name = null;
+        current.resize_hook_target = null;
         if (!restoredHudPaneId) {
-          console.warn(`[team shutdown] ${sanitized}: failed to restore standalone HUD pane`);
+          current.hud_pane_id = null;
+          current.hud_pane_pid = undefined;
         }
-      }
+        for (const worker of current.workers) {
+          if (worker.pane_id && goneWorkerPaneIds.has(worker.pane_id)) {
+            worker.pane_id = undefined;
+            worker.pid = undefined;
+          }
+        }
+      });
     }
-    shutdownPaneIds = collectShutdownPaneIds({
-      config,
-      livePaneIds: listPaneIds(sessionName),
-      restoredStandaloneHudPaneId: restoredHudPaneId,
-      leaderPaneId: effectiveLeaderPaneId,
-      hudPaneId: effectiveHudPaneId,
-    });
-    await teardownWorkerPanes(shutdownPaneIds, {
-      leaderPaneId: effectiveLeaderPaneId,
-      hudPaneId: restoredHudPaneId ?? effectiveHudPaneId,
-    });
-
-    // 4. Destroy tmux session
-    if (!sessionName.includes(':')) {
+    assertPaneTeardownProofsAvailable('shutdown', workerTeardown.proofUnavailable);
+    if (workerTeardown.kill.failed > 0) {
+      throw new Error(`shutdown_pane_teardown_failed:${workerTeardown.kill.failedPaneIds.join(',')}`);
+    }
+  } else if (config.worker_launch_mode === 'herdr') {
+    const herdrTeardownFailures: string[] = [];
+    let herdrWorkspaceClosed = false;
+    for (const w of config.workers) {
+      if (typeof w.pane_id !== 'string' || w.pane_id === '') continue;
       try {
-        destroyTeamSession(sessionName);
-      } catch (err) {
-        process.stderr.write(`[team/runtime] operation failed: ${err}\n`);
+        await interruptHerdrWorker(w.pane_id);
+      } catch {
+        // Best-effort interrupt: teardown below still removes the pane.
+      }
+      try {
+        await teardownHerdrWorker(w.pane_id);
+      } catch (error) {
+        herdrTeardownFailures.push(`${w.name}:${error instanceof Error ? error.message : String(error)}`);
       }
     }
-  } else {
+    const firstHerdrPane = config.workers
+      .map((w) => w.pane_id)
+      .find((paneId): paneId is string => typeof paneId === 'string' && paneId !== '');
+    if (firstHerdrPane) {
+      try {
+        await destroyHerdrTeam(herdrWorkspaceIdFromPaneId(firstHerdrPane));
+        herdrWorkspaceClosed = true;
+      } catch (error) {
+        herdrTeardownFailures.push(`workspace:${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (herdrTeardownFailures.length > 0 && !herdrWorkspaceClosed) {
+      throw new Error(`shutdown_herdr_teardown_failed:${herdrTeardownFailures.join(',')}`);
+    }
+    if (herdrTeardownFailures.length > 0 && herdrWorkspaceClosed) {
+      console.warn(`[team shutdown] ${sanitized}: herdr pane teardown issues: ${herdrTeardownFailures.join(',')}`);
+    }
+  } else if (config.worker_launch_mode === 'prompt') {
     const promptTeardownFailures: string[] = [];
+    const promptTeardownResults: Map<string, { terminated: boolean }> = new Map();
     for (const w of config.workers) {
       const teardown = await teardownPromptWorker(
         sanitized,
@@ -3762,16 +6123,29 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
         cwd,
         'shutdown',
       );
+      promptTeardownResults.set(w.name, { terminated: teardown.terminated });
       if (!teardown.terminated) {
         promptTeardownFailures.push(`${w.name}:${teardown.error || 'unknown_error'}`);
       }
     }
+    // Persist successful prompt teardowns before aborting on failures (P1 4361203081).
+    // This ensures a retry never signals a reused PID for successfully terminated workers.
+    config = await mutateShutdownConfig(config, cwd, (current) => {
+      for (const worker of current.workers) {
+        const teardownResult = promptTeardownResults.get(worker.name);
+        if (teardownResult?.terminated) {
+          worker.pid = undefined;
+        }
+      }
+    });
     if (promptTeardownFailures.length > 0) {
       throw new Error(`shutdown_prompt_teardown_failed:${promptTeardownFailures.join(',')}`);
     }
   }
 
+  assertShutdownGitOperationsIdle(config, cwd);
   const shutdownReports = await prepareWorkerWorktreeShutdownReports(config, cwd);
+  const provisionedWorktrees = collectProvisionedShutdownWorktrees(config);
 
   const commitHygieneEntries: TeamOperationalCommitEntry[] = [];
   for (const report of shutdownReports) {
@@ -3810,7 +6184,7 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
   }
 
   const artifactCwd = resolveTeamCommitHygieneArtifactCwd(config, cwd);
-  const taskView = await listTasks(sanitized, cwd).catch(() => [])
+  const taskView = await listTasks(sanitized, cwd)
   const internalLedger = await appendTeamCommitHygieneEntries(sanitized, commitHygieneEntries, artifactCwd)
   const commitHygieneArtifactTeamNames = resolveCommitHygieneArtifactTeamNames(config, sanitized);
   let commitHygieneArtifacts: TeamCommitHygieneArtifactPaths | null = null;
@@ -3825,6 +6199,14 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
     })
     const writtenArtifacts = await writeTeamCommitHygieneContext(artifactTeamName, commitHygieneContext, artifactCwd)
     commitHygieneArtifacts ??= writtenArtifacts
+  }
+
+  // Force stops workers; it is not permission to discard work that failed to save.
+  for (const worktree of provisionedWorktrees) {
+    const report = shutdownReports.find((entry) => entry.worktreePath === worktree.worktreePath);
+    if (!report?.sourceRef || (report.mergeOutcome !== 'merged' && report.mergeOutcome !== 'noop')) {
+      throw new Error(`shutdown_worktree_preservation_failed:${worktree.worktreePath}:${report?.mergeDetail ?? 'shutdown report unavailable'}; worktree and team state retained`);
+    }
   }
 
   // 5. Remove worker worktree-root instructions and team-scoped fallback instructions.
@@ -3849,34 +6231,74 @@ export async function shutdownTeam(teamName: string, cwd: string, options: Shutd
   restoreTeamModelInstructionsFile(sanitized);
 
   const cleanupErrors: string[] = [];
-  const provisionedWorktrees = collectProvisionedShutdownWorktrees(config);
-  if (provisionedWorktrees.length > 0) {
-    try {
-      await rollbackProvisionedWorktrees(provisionedWorktrees, {
-        skipBranchDeletion: false,
-      });
-    } catch (err) {
-      cleanupErrors.push(`rollbackProvisionedWorktrees: ${String(err)}`);
+  for (const worktree of provisionedWorktrees) {
+    const head = runGitCommand(worktree.repoRoot, ['rev-parse', 'HEAD'], worktree.worktreePath);
+    const saved = head.ok && runGitCommand(worktree.repoRoot, ['merge-base', '--is-ancestor', head.stdout, 'HEAD'], cwd).ok;
+    await removeGeneratedShutdownReport(worktree.repoRoot, worktree.worktreePath);
+    await archiveIgnoredCompletionEvidence(worktree.worktreePath);
+    const status = runGitCommand(worktree.repoRoot, ['status', '--porcelain', '--untracked-files=all', '--ignored', '--ignore-submodules=none'], worktree.worktreePath);
+    if (!saved || !status.ok || status.stdout) {
+      throw new Error(`shutdown_worktree_preservation_failed:${worktree.worktreePath}:worktree changed or could not be verified; worktree and team state retained`);
     }
   }
+  if (provisionedWorktrees.length > 0) {
+    assertShutdownGitOperationsIdle(config, cwd);
+    // Keep recovery state if removal itself fails, including after a partial cleanup.
+    await rollbackProvisionedWorktrees(provisionedWorktrees, {
+      force: false,
+      skipBranchDeletion: false,
+    });
+  }
 
-  // 7. Cleanup state
-  let teamStateCleaned = false;
-  try {
-    await cleanupTeamState(sanitized, cwd);
-    teamStateCleaned = true;
-  } catch (err) {
-    cleanupErrors.push(`cleanupTeamState: ${String(err)}`);
+  // Preserve detached-session authority for retries until worktrees are saved and removed.
+  if (config.worker_launch_mode === 'interactive' && !detachedSessionDestroyed && !sessionName.includes(':')) {
+    await destroyConfiguredDetachedTeamSession(sanitized, cwd, config);
   }
-  if (teamStateCleaned) {
-    await syncTeamModeStateOnShutdown(sanitized, cwd, leaderSessionId);
-  }
+
+  // 7. Retire Team-scoped global projections before deleting the exact state
+  // that proves their ownership. Hold the Team barrier across retirement and
+  // deletion so a concurrent send cannot publish after the final scan.
+  await withTeamTaskMembershipBarrier(sanitized, cwd, async () => {
+    const terminalProjectionErrors: string[] = [];
+    const terminalTargets = new Set(['leader-fixed', ...config.workers.map((worker) => worker.name)]);
+    try {
+      for (const request of await listDispatchRequests(sanitized, cwd)) terminalTargets.add(request.to_worker);
+      await removeDispatchRequestsForWorkers(sanitized, [...terminalTargets], cwd);
+    } catch (err) {
+      terminalProjectionErrors.push(`removeDispatchRequestsForWorkers: ${String(err)}`);
+    }
+    try {
+      await retireTeamMailboxMessages(sanitized, [...terminalTargets], cwd);
+    } catch (err) {
+      terminalProjectionErrors.push(`retireTeamMailboxMessages: ${String(err)}`);
+    }
+    try {
+      await discardTeamNoticesForTeam(config.team_state_root ?? resolveCanonicalTeamStateRoot(cwd), sanitized);
+    } catch (err) {
+      terminalProjectionErrors.push(`discardTeamNoticesForTeam: ${String(err)}`);
+    }
+    cleanupErrors.push(...terminalProjectionErrors);
+
+    // 8. Cleanup exact Team state only after its global projections are retired.
+    let teamStateCleaned = false;
+    if (terminalProjectionErrors.length === 0) {
+      try {
+        await cleanupTeamState(sanitized, cwd);
+        teamStateCleaned = true;
+      } catch (err) {
+        cleanupErrors.push(`cleanupTeamState: ${String(err)}`);
+      }
+    }
+    if (teamStateCleaned) {
+      await syncTeamModeStateOnShutdown(sanitized, cwd, leaderSessionId);
+    }
+  });
 
   if (cleanupErrors.length > 0) {
     throw new Error(cleanupErrors.join(' | '));
   }
 
-  return { commitHygieneArtifacts }
+  return { commitHygieneArtifacts, configExisted: true };
 }
 
 /**
@@ -3906,7 +6328,14 @@ export async function resumeTeam(teamName: string, cwd: string): Promise<TeamRun
       `approved_execution_binding_stale:${approvedExecutionState.binding.prd_path}:${approvedExecutionState.binding.task}`,
     );
   }
-  if (config.worker_launch_mode === 'prompt') {
+  if (config.worker_launch_mode === 'herdr') {
+    const aliveSignals = await Promise.all(
+      config.workers
+        .filter((worker) => typeof worker.pane_id === 'string' && worker.pane_id !== '')
+        .map((worker) => isHerdrWorkerAlive(worker.pane_id as string)),
+    );
+    if (!aliveSignals.some(Boolean)) return null;
+  } else if (config.worker_launch_mode === 'prompt') {
     const handleTeamConfig = { ...config, name: sanitized };
     const hasLivePromptWorker = config.workers.some((worker) => isPromptWorkerAlive(handleTeamConfig, worker));
     if (!hasLivePromptWorker) return null;
@@ -3914,7 +6343,7 @@ export async function resumeTeam(teamName: string, cwd: string): Promise<TeamRun
     const missingHandles = config.workers
       .filter((worker) => {
         if (!Number.isFinite(worker.pid) || (worker.pid ?? 0) <= 0) return false;
-        return isPidAlive(worker.pid as number);
+        return probePidLiveness(worker.pid as number) !== 'gone';
       })
       .filter((worker) => !getPromptWorkerHandle(sanitized, worker.name));
     if (missingHandles.length > 0) {
@@ -3949,7 +6378,9 @@ export async function resumeTeam(teamName: string, cwd: string): Promise<TeamRun
 async function findActiveTeams(cwd: string, leaderSessionId: string): Promise<string[]> {
   const root = teamRuntimeTeamsRoot(cwd);
   if (!existsSync(root)) return [];
-  const sessions = new Set(listTeamSessions());
+  const listedSessions = listTeamSessions();
+  const sessions = listedSessions !== null ? new Set(listedSessions) : null;
+
   const entries = await readdir(root, { withFileTypes: true });
   const active: string[] = [];
   for (const e of entries) {
@@ -3973,6 +6404,21 @@ async function findActiveTeams(cwd: string, leaderSessionId: string): Promise<st
       }
       continue;
     }
+    if (workerLaunchMode === 'herdr') {
+      const herdrAlive = await Promise.all(
+        (cfg?.workers ?? [])
+          .filter((worker) => typeof worker.pane_id === 'string' && worker.pane_id !== '')
+          .map((worker) => isHerdrWorkerAlive(worker.pane_id as string)),
+      );
+      if (herdrAlive.some(Boolean)) {
+        active.push(teamName);
+      }
+      continue;
+    }
+    if (sessions === null) {
+      // An interactive (tmux) team exists but tmux cannot be queried.
+      throw new Error('tmux_session_query_unavailable');
+    }
     if (sessions.has(tmuxSession)) active.push(teamName);
   }
   return active;
@@ -3987,8 +6433,21 @@ async function detectAndCleanStaleTeam(
   const stateDir = teamRuntimeTeamRoot(teamName, leaderCwd);
   if (!existsSync(stateDir)) return;
 
-  const sessions = new Set(listTeamSessions());
-  if (sessions.has(`omx-team-${teamName}`)) return;
+  const existingConfig = await readTeamConfig(teamName, leaderCwd);
+  if (existingConfig?.worker_launch_mode === 'herdr') {
+    // Herdr teams have no tmux session; liveness comes from their panes.
+    const herdrAlive = await Promise.all(
+      (existingConfig.workers ?? [])
+        .filter((worker) => typeof worker.pane_id === 'string' && worker.pane_id !== '')
+        .map((worker) => isHerdrWorkerAlive(worker.pane_id as string)),
+    );
+    if (herdrAlive.some(Boolean)) return;
+  } else {
+    const listedSessions = listTeamSessions();
+    if (listedSessions === null) return;
+    const sessions = new Set(listedSessions);
+    if (sessions.has(`omx-team-${teamName}`)) return;
+  }
 
   const repoRootResult = spawnSync('git', ['rev-parse', '--show-toplevel'], {
     cwd: leaderCwd, encoding: 'utf-8', windowsHide: true,
@@ -4056,33 +6515,13 @@ async function isTaskApprovedForExecution(teamName: string, taskId: string, cwd:
   return record?.status === 'approved';
 }
 
-async function emitMonitorDerivedEvents(
+async function emitMonitorWorkerEvents(
   teamName: string,
-  tasks: TeamTask[],
   workers: TeamSnapshot['workers'],
   previous: TeamMonitorSnapshotState | null,
   workerLaunchMode: TeamConfig['worker_launch_mode'],
   cwd: string,
 ): Promise<void> {
-  for (const task of tasks) {
-    const prevStatus = previous?.taskStatusById[task.id];
-    if (prevStatus && prevStatus !== 'completed' && task.status === 'completed') {
-      // Skip if a task_completed event was already emitted by transitionTaskStatus (issue #161).
-      if (previous?.completedEventTaskIds?.[task.id]) continue;
-      await appendTeamEvent(
-        teamName,
-        {
-          type: 'task_completed',
-          worker: task.owner || 'unknown',
-          task_id: task.id,
-          message_id: null,
-          reason: undefined,
-        },
-        cwd
-      );
-    }
-  }
-
   for (const worker of workers) {
     const prevAlive = previous?.workerAliveByName[worker.name];
     const shouldEmitInitialPromptWorkerStop = workerLaunchMode === 'prompt' && prevAlive === undefined;
@@ -4151,9 +6590,41 @@ async function emitMonitorDerivedEvents(
   }
 }
 
+/** Backend-aware worker liveness: prompt children, herdr panes, or tmux panes. */
+async function isTeamWorkerAliveForMode(
+  config: TeamConfig,
+  sessionName: string,
+  worker: TeamConfig['workers'][number],
+): Promise<boolean> {
+  if (config.worker_launch_mode === 'prompt') {
+    return isPromptWorkerAlive(config, worker);
+  }
+  if (config.worker_launch_mode === 'herdr') {
+    if (typeof worker.pane_id !== 'string' || worker.pane_id === '') return false;
+    return isHerdrWorkerAlive(worker.pane_id);
+  }
+  return isWorkerAlive(sessionName, worker.index, worker.pane_id, worker.pid, config.tmux_pane_owner_id ?? undefined, config.hud_pane_id ?? undefined);
+}
+
 async function notifyWorkerOutcome(config: TeamConfig, workerIndex: number, message: string, workerPaneId?: string): Promise<DispatchOutcome> {
   const worker = config.workers.find((candidate) => candidate.index === workerIndex);
   if (!worker) return { ok: false, transport: 'none', reason: 'worker_not_found' };
+
+  if (config.worker_launch_mode === 'herdr') {
+    if (typeof worker.pane_id !== 'string' || worker.pane_id === '') {
+      return { ok: false, transport: 'herdr_prompt', reason: 'herdr_pane_id_missing' };
+    }
+    try {
+      await submitToHerdrWorker(worker.pane_id, message);
+      return { ok: true, transport: 'herdr_prompt', reason: 'herdr_prompt_sent' };
+    } catch (error) {
+      return {
+        ok: false,
+        transport: 'herdr_prompt',
+        reason: `herdr_prompt_failed:${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
 
   if (config.worker_launch_mode === 'prompt') {
     const handle = getPromptWorkerHandle(config.name, worker.name);
@@ -4174,7 +6645,7 @@ async function notifyWorkerOutcome(config: TeamConfig, workerIndex: number, mess
     return { ok: false, transport: 'tmux_send_keys', reason: 'tmux_unavailable' };
   }
   try {
-    await sendToWorker(config.tmux_session, workerIndex, message, workerPaneId, worker.worker_cli);
+    await sendToWorker(config.tmux_session, workerIndex, message, workerPaneId, worker.worker_cli, worker.pid ?? undefined, config.tmux_pane_owner_id ?? undefined, config.hud_pane_id ?? undefined);
     return { ok: true, transport: 'tmux_send_keys', reason: 'tmux_send_keys_sent' };
   } catch (error) {
     return {
@@ -4239,7 +6710,7 @@ async function attemptStartupDirectTrigger(params: {
   workerIndex: number;
   paneId?: string;
   workerCli?: TeamWorkerCli;
-  inbox: string;
+  finalArgs?: readonly string[];
   triggerMessage: string;
   intent?: TeamReminderIntent;
   taskIds: string[];
@@ -4253,7 +6724,7 @@ async function attemptStartupDirectTrigger(params: {
     workerIndex,
     paneId,
     workerCli,
-    inbox,
+    finalArgs,
     triggerMessage,
     intent,
     taskIds,
@@ -4261,7 +6732,7 @@ async function attemptStartupDirectTrigger(params: {
     timing,
   } = params;
 
-  const safety = await evaluateStartupDirectTriggerSafety(config.tmux_session, workerIndex, paneId, workerCli);
+  const safety = await evaluateStartupDirectTriggerSafety(config.tmux_session, workerIndex, paneId, workerCli, finalArgs);
   if (!safety.safe) {
     timing.mark('startup_direct_bypass', {
       worker: workerName,
@@ -4269,15 +6740,17 @@ async function attemptStartupDirectTrigger(params: {
       ok: false,
       reason: `startup_direct_unsafe:${safety.reason}`,
     });
+    if (safety.reason === 'codex_bypass_mdm_incompatible') {
+      return { ok: false, transport: 'none', reason: safety.reason };
+    }
     return null;
   }
 
-  const queued = await queueInboxInstruction({
+  const queued = await queueInboxNotification({
     teamName,
     workerName,
     workerIndex,
     paneId,
-    inbox,
     triggerMessage,
     intent,
     cwd,
@@ -4333,6 +6806,11 @@ async function attemptStartupDirectTrigger(params: {
       reason,
       cwd,
     });
+    return {
+      ...queued,
+      ok: false,
+      reason,
+    };
   }
 
   return {
@@ -4348,7 +6826,6 @@ async function dispatchCriticalInboxInstruction(params: {
   workerIndex: number;
   paneId?: string;
   workerCli?: TeamWorkerCli;
-  inbox: string;
   triggerMessage: string;
   intent?: TeamReminderIntent;
   cwd: string;
@@ -4366,7 +6843,6 @@ async function dispatchCriticalInboxInstruction(params: {
     workerIndex,
     paneId,
     workerCli,
-    inbox,
     triggerMessage,
     intent,
     cwd,
@@ -4382,12 +6858,11 @@ async function dispatchCriticalInboxInstruction(params: {
   };
 
   if (config.worker_launch_mode === 'prompt') {
-    return await queueInboxInstruction({
+    return await queueInboxNotification({
       teamName,
       workerName,
       workerIndex,
       paneId,
-      inbox,
       triggerMessage,
       intent,
       cwd,
@@ -4399,12 +6874,11 @@ async function dispatchCriticalInboxInstruction(params: {
   }
 
   if (dispatchPolicy.dispatch_mode === 'transport_direct') {
-    return await queueInboxInstruction({
+    return await queueInboxNotification({
       teamName,
       workerName,
       workerIndex,
       paneId,
-      inbox,
       triggerMessage,
       intent,
       cwd,
@@ -4415,12 +6889,11 @@ async function dispatchCriticalInboxInstruction(params: {
     });
   }
 
-  const queued = await queueInboxInstruction({
+  const queued = await queueInboxNotification({
     teamName,
     workerName,
     workerIndex,
     paneId,
-    inbox,
     triggerMessage,
     intent,
     cwd,
@@ -4870,47 +7343,135 @@ async function deliverPendingMailboxMessages(
 ): Promise<Record<string, string>> {
   const nextNotifications: Record<string, string> = {};
   const pendingIdsAcrossTeam = new Set<string>();
+  // Collect enqueued requests: request ID => { workerName, workerInfo, messageId }
+  const enqueuedRequests: Array<{ workerName: string; workerInfo: WorkerInfo; messageId: string; requestId: string }> = [];
 
-  for (const worker of workers) {
-    const workerInfo = config.workers.find((w) => w.name === worker.name);
-    if (!workerInfo) continue;
-    const mailbox = await listMailboxMessages(teamName, worker.name, cwd);
-    const pending = mailbox.filter((m) => !m.delivered_at);
-    if (pending.length === 0) continue;
+  // Phase 1+1.5: Identify, re-validate, and enqueue unnotified messages inside the barrier.
+  // The structure is: Phase 1 discovery → test hook → Phase 1.5 re-validation/enqueue
+  // This ensures the hook runs after initial discovery but before the final validation step.
+  await withTeamTaskMembershipBarrier(teamName, cwd, async () => {
+    // Phase 1: Discover pending messages across all workers.
+    type DiscoveredWorkerData = {
+      worker: typeof workers[number];
+      workerInfo: WorkerInfo;
+      pending: Awaited<ReturnType<typeof listMailboxMessages>>;
+      unnotified: Awaited<ReturnType<typeof listMailboxMessages>>;
+    };
+    const discoveredByWorker = new Map<string, DiscoveredWorkerData>();
+    
+    for (const worker of workers) {
+      const workerInfo = config.workers.find((w) => w.name === worker.name);
+      if (!workerInfo) continue;
+      const mailbox = await listMailboxMessages(teamName, worker.name, cwd);
+      const pending = mailbox.filter((m) => !m.delivered_at);
+      if (pending.length === 0) continue;
 
-    const pendingIds = pending.map((m) => m.message_id);
-    for (const id of pendingIds) pendingIdsAcrossTeam.add(id);
+      const pendingIds = pending.map((m) => m.message_id);
+      for (const id of pendingIds) pendingIdsAcrossTeam.add(id);
 
-    // Preserve already-tracked notification timestamps in the next snapshot.
-    for (const msg of pending) {
-      nextNotifications[msg.message_id] = msg.notified_at || previousNotifications[msg.message_id] || '';
-    }
-
-    // Only notify for messages that have never been successfully notified.
-    // Using a message-ID set prevents re-notification on every monitor poll
-    // (issue #116). A message is considered notified when either:
-    //   - notified_at is set in the mailbox file (persisted by markMessageNotified), or
-    //   - the message_id exists in previousNotifications from the last snapshot.
-    // Both checks use Boolean() so an empty-string value is treated as unnotified.
-    const unnotified = pending.filter(
-      (m) => !m.notified_at && !previousNotifications[m.message_id],
-    );
-    if (unnotified.length === 0) continue;
-    if (!worker.alive) continue;
-
-    for (const msg of unnotified) {
-      const outcome = await dispatchPendingMailboxMessage({
-        teamName,
-        workerName: worker.name,
-        workerInfo,
-        messageId: msg.message_id,
-        config,
-        dispatchPolicy,
-        cwd,
-      });
-      if (outcome.ok) {
-        nextNotifications[msg.message_id] = new Date().toISOString();
+      // Preserve already-tracked notification timestamps in the next snapshot.
+      for (const msg of pending) {
+        nextNotifications[msg.message_id] = msg.notified_at || previousNotifications[msg.message_id] || '';
       }
+
+      // Only notify for messages that have never been successfully notified.
+      // Using a message-ID set prevents re-notification on every monitor poll
+      // (issue #116). A message is considered notified when either:
+      //   - notified_at is set in the mailbox file (persisted by markMessageNotified), or
+      //   - the message_id exists in previousNotifications from the last snapshot.
+      // Both checks use Boolean() so an empty-string value is treated as unnotified.
+      const unnotified = pending.filter(
+        (m) => !m.notified_at && !previousNotifications[m.message_id],
+      );
+      if (unnotified.length === 0) continue;
+      if (!worker.alive) continue;
+
+      discoveredByWorker.set(worker.name, { worker, workerInfo, pending, unnotified });
+    }
+    
+    // Test hook: allow injecting operations between Phase 1 (discovery) and Phase 1.5 (re-validation/enqueue).
+    // This enables testing that the Phase 1.5 re-validation prevents stale enqueues.
+    const hook = mailboxDeliveryAfterPhase1HookForTest;
+    if (hook) {
+      await hook(teamName, cwd);
+    }
+    
+    // Phase 1.5: Re-validate and enqueue unnotified messages.
+    // Must run after the test hook so we can detect changes (e.g., marks-as-delivered) from the hook.
+    for (const { worker, workerInfo, unnotified } of discoveredByWorker.values()) {
+      for (const msg of unnotified) {
+        // Re-validate that the message is still unnotified inside the barrier,
+        // since an acknowledgement (send-side operation) could have raced and
+        // marked it delivered after the initial discovery, or the test hook could have changed state.
+        const currentMailbox = await listMailboxMessages(teamName, worker.name, cwd);
+        const currentMsg = currentMailbox.find((m) => m.message_id === msg.message_id);
+        if (!currentMsg || currentMsg.delivered_at) {
+          // Message was acked after our discovery; skip it.
+          continue;
+        }
+        
+        // Phase 1.5 final check: Re-validate one final time that the message is still undelivered,
+        // since an ack could land between the previous check and this enqueue.
+        const preEnqueueMailbox = await listMailboxMessages(teamName, worker.name, cwd);
+        const preEnqueueMsg = preEnqueueMailbox.find((m) => m.message_id === currentMsg.message_id);
+        if (!preEnqueueMsg || preEnqueueMsg.delivered_at) {
+          // Message was acked; skip enqueue.
+          continue;
+        }
+        
+        const triggerDirective = buildMailboxTriggerDirective(
+          worker.name,
+          teamName,
+          1,
+          resolveInstructionStateRoot(workerInfo.worktree_path),
+        );
+        const transportPreference = resolveWorkerMailboxTransportPreference(config, dispatchPolicy);
+        const queued = await enqueueDispatchRequest(
+          teamName,
+          {
+            kind: 'mailbox',
+            to_worker: worker.name,
+            worker_index: workerInfo.index,
+            pane_id: workerInfo.pane_id,
+            trigger_message: triggerDirective.text,
+            intent: triggerDirective.intent,
+            message_id: currentMsg.message_id,
+            transport_preference: transportPreference,
+            fallback_allowed: transportPreference === 'hook_preferred_with_fallback',
+          },
+          cwd,
+        );
+        enqueuedRequests.push({
+          workerName: worker.name,
+          workerInfo,
+          messageId: currentMsg.message_id,
+          requestId: queued.request.request_id,
+        });
+      }
+    }
+  });
+
+  // Test hook: allow injecting operations after Phase 1.5 enqueue and before Phase 2 finalization.
+  const enqueueHook = mailboxDeliveryAfterEnqueueHookForTest;
+  if (enqueueHook) {
+    await enqueueHook(teamName, cwd);
+  }
+
+  // Phase 2: Finalize and notify outside the barrier to avoid holding the lock
+  // during slow operations like waitForDispatchReceipt.
+  for (const { workerName, workerInfo, messageId, requestId } of enqueuedRequests) {
+    const outcome = await finalizeDispatchedMailboxMessage({
+      teamName,
+      workerName,
+      workerInfo,
+      messageId,
+      requestId,
+      config,
+      dispatchPolicy,
+      cwd,
+    });
+    if (outcome.ok) {
+      nextNotifications[messageId] = new Date().toISOString();
     }
   }
 
@@ -4942,16 +7503,17 @@ function isExistingMailboxNotificationOutcome(outcome: DispatchOutcome): boolean
   return outcome.ok && outcome.reason === 'existing_message_already_notified';
 }
 
-async function dispatchPendingMailboxMessage(params: {
+async function finalizeDispatchedMailboxMessage(params: {
   teamName: string;
   workerName: string;
   workerInfo: WorkerInfo;
   messageId: string;
+  requestId: string;
   config: TeamConfig;
   dispatchPolicy: TeamPolicy;
   cwd: string;
 }): Promise<DispatchOutcome> {
-  const { teamName, workerName, workerInfo, messageId, config, dispatchPolicy, cwd } = params;
+  const { teamName, workerName, workerInfo, messageId, requestId, config, dispatchPolicy, cwd } = params;
   const triggerDirective = buildMailboxTriggerDirective(
     workerName,
     teamName,
@@ -4959,21 +7521,6 @@ async function dispatchPendingMailboxMessage(params: {
     resolveInstructionStateRoot(workerInfo.worktree_path),
   );
   const transportPreference = resolveWorkerMailboxTransportPreference(config, dispatchPolicy);
-  const queued = await enqueueDispatchRequest(
-    teamName,
-    {
-      kind: 'mailbox',
-      to_worker: workerName,
-      worker_index: workerInfo.index,
-      pane_id: workerInfo.pane_id,
-      trigger_message: triggerDirective.text,
-      intent: triggerDirective.intent,
-      message_id: messageId,
-      transport_preference: transportPreference,
-      fallback_allowed: transportPreference === 'hook_preferred_with_fallback',
-    },
-    cwd,
-  );
 
   if (transportPreference === 'hook_preferred_with_fallback') {
     return await finalizeQueuedMailboxDispatch({
@@ -4981,7 +7528,7 @@ async function dispatchPendingMailboxMessage(params: {
         ok: true,
         transport: 'hook',
         reason: 'queued_for_hook_dispatch',
-        request_id: queued.request.request_id,
+        request_id: requestId,
         message_id: messageId,
       },
       transportPreference,
@@ -4998,13 +7545,42 @@ async function dispatchPendingMailboxMessage(params: {
     });
   }
 
+  // Re-read the dispatch request to check if it was delivered after Phase 1.5 enqueue.
+  // An acknowledgement in prompt mode or transport_direct can land immediately after Phase 1.5
+  // and mark the request delivered before this finalization runs.
+  let currentRequest;
+  try {
+    currentRequest = await readDispatchRequest(teamName, requestId, cwd);
+  } catch (e) {
+    // Dispatch snapshot is unreadable/malformed; return failure so the message can be retried.
+    // Do not mark as notified, so the next monitor pass will attempt delivery again.
+    return { ok: false, transport: 'mailbox', reason: 'dispatch_request_read_failed', request_id: requestId, message_id: messageId };
+  }
+  
+  if (currentRequest === null) {
+    // Request is missing from the snapshot. Check if the mailbox message was delivered externally.
+    const mailboxMessages = await listMailboxMessages(teamName, workerName, cwd);
+    const mailboxMsg = mailboxMessages.find(m => m.message_id === messageId);
+    if (!mailboxMsg?.delivered_at) {
+      // Message is not marked delivered in the mailbox either, so we need to retry.
+      return { ok: false, transport: 'mailbox', reason: 'dispatch_request_missing', request_id: requestId, message_id: messageId };
+    }
+    // Message was delivered externally, skip notification.
+    return { ok: true, transport: 'mailbox', reason: 'stale_after_acknowledgement', request_id: requestId, message_id: messageId };
+  }
+
+  if (currentRequest.status === 'delivered') {
+    // Message was already delivered by an intervening acknowledgement.
+    return { ok: true, transport: 'mailbox', reason: 'stale_after_acknowledgement', request_id: requestId, message_id: messageId };
+  }
+
   const direct = await notifyWorkerOutcome(config, workerInfo.index, triggerDirective.text, workerInfo.pane_id);
-  const outcome: DispatchOutcome = { ...direct, request_id: queued.request.request_id, message_id: messageId };
+  const outcome: DispatchOutcome = { ...direct, request_id: requestId, message_id: messageId };
   if (outcome.ok) {
     await markMessageNotified(teamName, workerName, messageId, cwd).catch(() => false);
     await markDispatchRequestNotified(
       teamName,
-      queued.request.request_id,
+      requestId,
       { message_id: messageId, last_reason: outcome.reason },
       cwd,
     ).catch(() => null);
@@ -5013,12 +7589,13 @@ async function dispatchPendingMailboxMessage(params: {
     cwd,
     teamName,
     workerName,
-    requestId: queued.request.request_id,
+    requestId,
     messageId,
     outcome,
   });
   return outcome;
 }
+
 
 async function finalizeQueuedMailboxDispatch(params: {
   queuedOutcome: DispatchOutcome;

@@ -10,6 +10,13 @@ import {
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { getPackageRoot } from "../utils/package.js";
 import { readSessionState, isSessionStale } from "../hooks/session.js";
+import { renderAgentsTemplate, type SetupInstallMode, type SetupTeamMode } from "./setup.js";
+import { readPersistedSetupPreferencesSync } from "./setup-preferences.js";
+import {
+  extractUserOmxPolicyBlocks,
+  managedAgentsDelimiterError,
+  userPolicyDelimiterError,
+} from "../utils/agents-md.js";
 
 export const AGENTS_INIT_USAGE = [
   "Usage: omx agents-init [path] [--dry-run] [--force] [--verbose]",
@@ -85,28 +92,50 @@ function isManagedAgentsInitFile(content: string): boolean {
   return content.includes(MANAGED_MARKER);
 }
 
+function hasValidManualBlock(content: string): boolean {
+  const start = content.indexOf(MANUAL_START);
+  const end = content.indexOf(MANUAL_END);
+  return (
+    start > content.indexOf(MANAGED_MARKER) &&
+    end > start &&
+    start === content.lastIndexOf(MANUAL_START) &&
+    end === content.lastIndexOf(MANUAL_END)
+  );
+}
+
 function extractManualSection(
   existingContent: string | undefined,
   fallbackBody: string,
 ): string {
-  if (!existingContent) return fallbackBody.trim();
-  const start = existingContent.indexOf(MANUAL_START);
-  const end = existingContent.indexOf(MANUAL_END);
-  if (start === -1 || end === -1 || end < start) return fallbackBody.trim();
-  return (
-    existingContent.slice(start + MANUAL_START.length, end).trim() ||
-    fallbackBody.trim()
-  );
+  if (existingContent) {
+    const start = existingContent.indexOf(MANUAL_START);
+    const end = existingContent.indexOf(MANUAL_END);
+    if (start !== -1 && end > start) {
+      // The user owns all whitespace between the markers, even an empty body.
+      return existingContent.slice(start + MANUAL_START.length, end);
+    }
+  }
+  return `\n${fallbackBody}\n`;
 }
 
 function wrapManagedContent(body: string, manualBody: string): string {
-  return `${MANAGED_MARKER}\n${body.trimEnd()}\n\n${MANUAL_START}\n${manualBody.trim()}\n${MANUAL_END}\n`;
+  return `${MANAGED_MARKER}\n${body.trimEnd()}\n\n${MANUAL_START}${manualBody}${MANUAL_END}\n`;
 }
 
-export function applyProjectScopePathRewritesToAgentsTemplate(
-  content: string,
+// Keep explicit user policy blocks byte-for-byte even when they sit in the
+// generated body; malformed policy boundaries are skipped before writing.
+function preserveUserPolicyBlocks(
+  existingContent: string | undefined,
+  body: string,
+  manualBody: string,
 ): string {
-  return content.replaceAll("~/.codex", "./.codex");
+  if (!existingContent || userPolicyDelimiterError(existingContent)) return body;
+  const wrapped = wrapManagedContent(body, manualBody);
+  const missing = extractUserOmxPolicyBlocks(existingContent).filter(
+    (block) => !wrapped.includes(block),
+  );
+  if (missing.length === 0) return body;
+  return `${body.trimEnd()}\n\n${missing.join("\n\n")}`;
 }
 
 async function readProjectRootTemplate(): Promise<string> {
@@ -115,17 +144,44 @@ async function readProjectRootTemplate(): Promise<string> {
   return readFile(templatePath, "utf-8");
 }
 
+interface AgentsInitCapabilities {
+  installMode: SetupInstallMode;
+  teamMode: SetupTeamMode;
+}
+
+function resolveAgentsInitCapabilities(cwd: string): AgentsInitCapabilities {
+  const preferences = readPersistedSetupPreferencesSync(cwd);
+  const projectPreferences =
+    preferences && (!preferences.scope || preferences.scope === "project")
+      ? preferences
+      : undefined;
+  return {
+    installMode:
+      preferences?.scope === "project" && preferences.installMode === "plugin"
+        ? "plugin"
+        : "legacy",
+    teamMode: projectPreferences?.teamMode === "disabled" ? "disabled" : "enabled",
+  };
+}
+
 export async function renderManagedProjectRootAgents(
   existingContent?: string,
+  capabilities: Partial<AgentsInitCapabilities> = resolveAgentsInitCapabilities(process.cwd()),
 ): Promise<string> {
-  const template = applyProjectScopePathRewritesToAgentsTemplate(
+  const { markdown: template } = renderAgentsTemplate(
     await readProjectRootTemplate(),
+    "project",
+    capabilities.installMode ?? "legacy",
+    capabilities.teamMode ?? "enabled",
   );
   const manual = extractManualSection(
     existingContent,
     `## Local Notes\n- Add repo-specific architecture notes, workflow conventions, and verification commands here.\n- This block is preserved by \`omx agents-init\` refreshes.`,
   );
-  return wrapManagedContent(template, manual);
+  return wrapManagedContent(
+    preserveUserPolicyBlocks(existingContent, template, manual),
+    manual,
+  );
 }
 
 function formatList(
@@ -187,7 +243,19 @@ export async function renderManagedDirectoryAgents(
   const relativeDir = relative(process.cwd(), dir).replaceAll("\\", "/") || ".";
   const parentReference = renderParentReference(dir, assumeParentAgents);
   const body = `${parentReference}# ${title}\n\nThis AGENTS.md scopes guidance to \`${relativeDir}\`. Parent AGENTS guidance still applies unless this file narrows it for this subtree.\n\n## Bootstrap Guardrails\n- This is a lightweight scaffold generated by \`omx agents-init\`.\n- Refresh updates the layout summary below and preserves the manual notes block.\n- Keep only directory-specific guidance here; do not duplicate the root orchestration brain.\n\n## Current Layout\n\n### Files\n${formatList(snapshot.files).join("\n")}\n\n### Subdirectories\n${formatList(snapshot.directories, "/").join("\n")}`;
-  return wrapManagedContent(body, manual);
+  return wrapManagedContent(
+    preserveUserPolicyBlocks(existingContent, body, manual),
+    manual,
+  );
+}
+
+async function readAgentsFile(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
 async function ensureBackup(
@@ -204,7 +272,14 @@ async function ensureBackup(
   const backupPath = join(backupRoot, safeRelativePath);
   if (!dryRun) {
     await mkdir(dirname(backupPath), { recursive: true });
-    await copyFile(destinationPath, backupPath);
+    try {
+      await copyFile(destinationPath, backupPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(destinationPath)) {
+        return false;
+      }
+      throw error;
+    }
   }
   return true;
 }
@@ -222,26 +297,40 @@ function resolveTargetDirectories(targetDir: string): Promise<string[]> {
 
 async function syncManagedAgentsFile(
   destinationPath: string,
+  renderedFrom: string | undefined,
   content: string,
   options: Required<Pick<AgentsInitOptions, "dryRun" | "force" | "verbose">>,
   summary: AgentsInitSummary,
   backupRoot: string,
   skipReason?: string,
 ): Promise<ManagedFileDecision> {
-  const destinationExists = existsSync(destinationPath);
-  const existingContent = destinationExists
-    ? await readFile(destinationPath, "utf-8")
-    : undefined;
-
   if (skipReason) {
     summary.skipped += 1;
     return { action: "skipped", reason: skipReason, backedUp: false };
   }
 
-  if (!destinationExists) {
+  const skipChanged = (backedUp: boolean): ManagedFileDecision => {
+    summary.skipped += 1;
+    return {
+      action: "skipped",
+      reason: "AGENTS.md changed during refresh; review and retry",
+      backedUp,
+    };
+  };
+  const existingContent = await readAgentsFile(destinationPath);
+  if (existingContent !== renderedFrom) return skipChanged(false);
+
+  if (existingContent === undefined) {
     if (!options.dryRun) {
       await mkdir(dirname(destinationPath), { recursive: true });
-      await writeFile(destinationPath, content);
+      try {
+        await writeFile(destinationPath, content, { flag: "wx" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          return skipChanged(false);
+        }
+        throw error;
+      }
     }
     summary.updated += 1;
     return { action: "updated", backedUp: false };
@@ -252,7 +341,47 @@ async function syncManagedAgentsFile(
     return { action: "unchanged", backedUp: false };
   }
 
-  if (!isManagedAgentsInitFile(existingContent ?? "") && !options.force) {
+  const delimiterError =
+    managedAgentsDelimiterError(existingContent) ??
+    userPolicyDelimiterError(existingContent);
+  if (delimiterError) {
+    summary.skipped += 1;
+    return { action: "skipped", reason: delimiterError, backedUp: false };
+  }
+
+  const managed = isManagedAgentsInitFile(existingContent);
+  if (managed && existingContent.lastIndexOf(MANAGED_MARKER) !== 0) {
+    summary.skipped += 1;
+    return {
+      action: "skipped",
+      reason: "restore one MANAGED header at the start and move local notes inside the manual block",
+      backedUp: false,
+    };
+  }
+
+  if (managed && !hasValidManualBlock(existingContent)) {
+    summary.skipped += 1;
+    return {
+      action: "skipped",
+      reason: "restore one ordered MANUAL:START / MANUAL:END pair around local notes",
+      backedUp: false,
+    };
+  }
+
+  // The renderer carries forward only the body before the first closing marker.
+  if (managed) {
+    const end = existingContent.indexOf(MANUAL_END);
+    if (end !== -1 && existingContent.slice(end + MANUAL_END.length).trim()) {
+      summary.skipped += 1;
+      return {
+        action: "skipped",
+        reason: "review text after MANUAL:END and move local notes inside the manual block",
+        backedUp: false,
+      };
+    }
+  }
+
+  if (!managed && !options.force) {
     summary.skipped += 1;
     return {
       action: "skipped",
@@ -266,10 +395,14 @@ async function syncManagedAgentsFile(
     backupRoot,
     options.dryRun,
   );
-  if (backedUp) summary.backedUp += 1;
+  if (!backedUp) return skipChanged(false);
+  summary.backedUp += 1;
 
   if (!options.dryRun) {
-    await mkdir(dirname(destinationPath), { recursive: true });
+    // Backup can take long enough for an editor to save another revision.
+    if ((await readAgentsFile(destinationPath)) !== renderedFrom) {
+      return skipChanged(backedUp);
+    }
     await writeFile(destinationPath, content);
   }
   summary.updated += 1;
@@ -302,6 +435,7 @@ export async function agentsInit(
     );
 
   const summary = createEmptySummary();
+  const capabilities = resolveAgentsInitCapabilities(cwd);
   const plannedDirs = await resolveTargetDirectories(targetDir);
   const backupRoot = join(
     cwd,
@@ -325,15 +459,13 @@ export async function agentsInit(
   for (let index = 0; index < plannedDirs.length; index += 1) {
     const dir = plannedDirs[index];
     const destinationPath = join(dir, "AGENTS.md");
-    const existingContent = existsSync(destinationPath)
-      ? await readFile(destinationPath, "utf-8")
-      : undefined;
+    const existingContent = await readAgentsFile(destinationPath);
     const isRootTarget = index === 0;
     const relativeDir = relative(cwd, dir).replaceAll("\\", "/") || ".";
 
     const content =
       isRootTarget && targetDir === cwd
-        ? await renderManagedProjectRootAgents(existingContent)
+        ? await renderManagedProjectRootAgents(existingContent, capabilities)
         : await renderManagedDirectoryAgents(
             dir,
             existingContent,
@@ -348,6 +480,7 @@ export async function agentsInit(
 
     const decision = await syncManagedAgentsFile(
       destinationPath,
+      existingContent,
       content,
       { dryRun, force, verbose },
       summary,

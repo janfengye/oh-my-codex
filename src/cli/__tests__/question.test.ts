@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { questionCommand } from '../question.js';
+import { AUTOPILOT_DEEP_INTERVIEW_QUESTION_OWNER_ENV } from '../../question/autopilot-wait.js';
+import { readQuestionEvents } from '../../question/events.js';
 import { markQuestionAnswered, readQuestionRecord } from '../../question/state.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -34,11 +36,230 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+async function waitForQuestionRecordFile(
+  questionsDir: string,
+  diagnostics: () => string,
+  options: { attempts?: number; intervalMs?: number } = {},
+): Promise<string> {
+  const attempts = options.attempts ?? 250;
+  const intervalMs = options.intervalMs ?? 20;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const entries = await readdir(questionsDir);
+    const recordFile = entries.find((entry) => entry.endsWith('.json')) || '';
+    if (recordFile) return recordFile;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  assert.fail(`expected question record file, ${diagnostics()}`);
+}
+
+async function waitForQuestionRenderer(recordPath: string): Promise<Awaited<ReturnType<typeof readQuestionRecord>>> {
+  for (let attempt = 0; attempt < 250; attempt += 1) {
+    const record = await readQuestionRecord(recordPath);
+    if (record?.renderer) return record;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return readQuestionRecord(recordPath);
+}
+
 describe('omx question CLI', () => {
   beforeEach(() => {
     originalProcessExitCode = process.exitCode;
     process.exitCode = undefined;
   });
+
+  for (const phase of ['poll', 'error-commit'] as const) {
+    it(`returns the accepted answer when timeout races at ${phase}`, async () => {
+      const cwd = await makeRepo();
+      const stateModule = new URL('../../question/state.js', import.meta.url).href;
+      const cliModule = new URL('../question.js', import.meta.url).href;
+      const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import fs from 'node:fs/promises';
+        import { syncBuiltinESMExports } from 'node:module';
+        const read = fs.readFile, remove = fs.rm;
+        let state, reads = 0, injected = false, record;
+        const answer = async () => {
+          injected = true;
+          await state.submitQuestionAnswerById(process.cwd(), record.question_id, {
+            answer: { kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'] },
+          }, { sessionId: 'sess-q', closeQuestionRenderer: () => true });
+        };
+        fs.readFile = async (...args) => {
+          const contents = await read(...args);
+          if (String(args[0]).includes(${JSON.stringify(`${sep}questions${sep}`)}) && String(args[0]).endsWith('.json')) {
+            const current = JSON.parse(contents);
+            if (current.status === 'prompting') {
+              record = current; reads += 1;
+              if (!injected && ${JSON.stringify(phase)} === 'poll' && reads === 1) await answer();
+              await new Promise(r => setTimeout(r, 2));
+            }
+          }
+          return contents;
+        };
+        fs.rm = async (...args) => {
+          const result = await remove(...args);
+          if (!injected && ${JSON.stringify(phase)} === 'error-commit' && reads >= 2
+            && String(args[0]).endsWith('.submit.lock')) await answer();
+          return result;
+        };
+        syncBuiltinESMExports();
+        state = await import(${JSON.stringify(stateModule)});
+        const { questionCommand } = await import(${JSON.stringify(cliModule)});
+        await questionCommand(['--input', JSON.stringify({
+          session_id: 'sess-q', question: 'Pick one', options: [{label:'A',value:'a'}], allow_other: false,
+        }), '--json']);
+        if (!injected) throw new Error('Race was not exercised');
+      `], {
+        cwd, encoding: 'utf8',
+        env: makeQuestionCliEnv(cwd, { OMX_QUESTION_TEST_RENDERER: 'noop', OMX_QUESTION_WAIT_TIMEOUT_MS: '0' }),
+      });
+      const payload = JSON.parse(output);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.answer.value, 'a');
+      const events = (await readFile(join(cwd, '.omx/state/question-events.jsonl'), 'utf8'))
+        .trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(events.filter((event) => event.type === 'question-answered').length, 1);
+      assert.equal(events.some((event) => event.type === 'question-error'), false);
+    });
+  }
+
+  it('reports a structured failure and keeps an abandoned submit lock when the waiter times out', async () => {
+    const cwd = await makeRepo();
+    const cliModule = new URL('../question.js', import.meta.url).href;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
+      const read = fs.readFile;
+      let locked = false;
+      fs.readFile = async (...args) => {
+        const contents = await read(...args);
+        const path = String(args[0]);
+        if (!locked && path.includes(${JSON.stringify(`${sep}questions${sep}`)}) && path.endsWith('.json')
+          && JSON.parse(contents).status === 'prompting') {
+          locked = true;
+          await fs.mkdir(path + '.submit.lock');
+          await fs.writeFile(path + '.submit.lock/owner', '99999999.0.dead');
+          process.env.LOCK_PATH = path + '.submit.lock';
+        }
+        return contents;
+      };
+      syncBuiltinESMExports();
+      const { questionCommand } = await import(${JSON.stringify(cliModule)});
+      await questionCommand(['--input', JSON.stringify({
+        session_id: 'sess-q', question: 'Pick one', options: [{label:'A',value:'a'}], allow_other: false,
+      }), '--json']);
+      process.stderr.write('LOCK=' + process.env.LOCK_PATH + '\\n');
+    `], {
+      cwd, encoding: 'utf8', timeout: 30_000,
+      env: makeQuestionCliEnv(cwd, { OMX_QUESTION_TEST_RENDERER: 'noop', OMX_QUESTION_WAIT_TIMEOUT_MS: '0' }),
+    });
+    assert.equal(run.status, 1, run.stderr);
+    const payload = JSON.parse(run.stdout);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error.code, 'question_runtime_failed');
+    assert.match(payload.error.message, /question_submit_lock_recovery_required:/);
+    const lockPath = /LOCK=(.*)/.exec(run.stderr)?.[1];
+    assert.ok(lockPath, run.stderr);
+    assert.equal(await readFile(join(lockPath, 'owner'), 'utf8'), '99999999.0.dead');
+    const events = (await readFile(join(cwd, '.omx/state/question-events.jsonl'), 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(events.filter((event) => event.type === 'question-error').length, 1);
+  });
+
+  for (const lockAfterExit of ['released', 'replaced'] as const) {
+    it(`returns the accepted answer after a normally exiting lock owner leaves its lock ${lockAfterExit}`, async () => {
+      const cwd = await makeRepo();
+      const stateModule = new URL('../../question/state.js', import.meta.url).href;
+      const cliModule = new URL('../question.js', import.meta.url).href;
+      const writerCode = `
+        import fs from 'node:fs/promises';
+        import { syncBuiltinESMExports } from 'node:module';
+        const read = fs.readFile;
+        fs.readFile = async (...args) => {
+          const contents = await read(...args);
+          if (String(args[0]) === process.argv[1]) {
+            const released = new Promise(resolve => process.once('message', resolve));
+            process.send('locked');
+            await released;
+          }
+          return contents;
+        };
+        syncBuiltinESMExports();
+        const { markQuestionAnswered } = await import(${JSON.stringify(stateModule)});
+        await markQuestionAnswered(process.argv[1], {
+          kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'],
+        }, { closeQuestionRenderer: () => true });
+        process.disconnect();
+      `;
+      const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs/promises';
+        import { spawn } from 'node:child_process';
+        import { once } from 'node:events';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { join } from 'node:path';
+        const read = fs.readFile, remove = fs.rm;
+        let reads = 0, recordPath, writer, exercised = false;
+        fs.readFile = async (...args) => {
+          const contents = await read(...args);
+          const path = String(args[0]);
+          if (path.includes(${JSON.stringify(`${sep}questions${sep}`)}) && path.endsWith('.json')
+            && JSON.parse(contents).status === 'prompting') {
+            recordPath = path; reads += 1;
+            await new Promise(resolve => setTimeout(resolve, 2));
+          }
+          if (writer && !exercised && path === join(recordPath + '.submit.lock', 'owner')
+            && contents.startsWith(writer.pid + '.')) {
+            exercised = true;
+            const exited = once(writer, 'exit');
+            writer.send('release');
+            assert.deepEqual(await exited, [0, null]);
+            if (${JSON.stringify(lockAfterExit)} === 'replaced') {
+              const lock = recordPath + '.submit.lock';
+              await fs.mkdir(lock);
+              const token = process.pid + '.replacement';
+              await fs.writeFile(lock + '/owner', token);
+              setTimeout(async () => {
+                assert.equal(await read(lock + '/owner', 'utf8'), token);
+                await remove(lock, {recursive:true});
+              }, 75);
+            }
+          }
+          return contents;
+        };
+        fs.rm = async (...args) => {
+          const result = await remove(...args);
+          if (!writer && reads >= 2 && String(args[0]) === recordPath + '.submit.lock') {
+            writer = spawn(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(writerCode)}, recordPath], {
+              stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+            });
+            assert.deepEqual(await once(writer, 'message'), ['locked', undefined]);
+          }
+          return result;
+        };
+        syncBuiltinESMExports();
+        const { questionCommand } = await import(${JSON.stringify(cliModule)});
+        try {
+          await questionCommand(['--input', JSON.stringify({
+            session_id: 'sess-q', question: 'Pick one', options: [{label:'A',value:'a'}], allow_other:false,
+          }), '--json']);
+          assert.equal(exercised, true);
+          await assert.rejects(fs.stat(recordPath + '.submit.lock'), {code:'ENOENT'});
+        } finally {
+          if (writer && writer.exitCode === null) writer.kill('SIGKILL');
+        }
+      `], {
+        cwd, encoding: 'utf8', timeout: 30_000,
+        env: makeQuestionCliEnv(cwd, { OMX_QUESTION_TEST_RENDERER: 'noop', OMX_QUESTION_WAIT_TIMEOUT_MS: '0' }),
+      });
+      const payload = JSON.parse(output);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.answer.value, 'a');
+      const events = (await readFile(join(cwd, '.omx/state/question-events.jsonl'), 'utf8'))
+        .trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(events.filter((event) => event.type === 'question-answered').length, 1);
+      assert.equal(events.some((event) => event.type === 'question-error'), false);
+    });
+  }
 
   it('hard-fails worker contexts before UI launch', async () => {
     const cwd = await makeRepo();
@@ -89,22 +310,11 @@ describe('omx question CLI', () => {
     const closePromise = new Promise<number | null>((resolve) => child.on('close', resolve));
 
     const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
-    let recordFile = '';
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      try {
-        const { readdir } = await import('node:fs/promises');
-        const entries = await readdir(questionsDir);
-        recordFile = entries.find((entry) => entry.endsWith('.json')) || '';
-        if (recordFile) break;
-      } catch {}
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-
-    assert.notEqual(recordFile, '', `expected question record file, stderr=${stderr}`);
+    const recordFile = await waitForQuestionRecordFile(questionsDir, () => `stderr=${stderr}; stdout=${stdout}`);
     const recordPath = join(questionsDir, recordFile);
 
     let record = null;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; attempt < 250; attempt += 1) {
       record = await readQuestionRecord(recordPath);
       if (record?.status === 'prompting') break;
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -128,6 +338,257 @@ describe('omx question CLI', () => {
     assert.equal(payload.questions[0].question, 'Pick one');
     assert.equal(payload.prompt.source, 'deep-interview');
     assert.equal(payload.prompt.type, 'multi-answerable');
+  });
+
+  it('bridges active autopilot deep-interview questions into waiting-for-user state until answered', async () => {
+    const cwd = await makeRepo();
+    const sessionDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q');
+    const autopilotPath = join(sessionDir, 'autopilot-state.json');
+    const stateWrite = spawnSync(process.execPath, [omxBin, 'state', 'write', '--input', JSON.stringify({
+      mode: 'autopilot',
+      active: true,
+      current_phase: 'deep-interview',
+      run_outcome: 'continue',
+      session_id: 'sess-q',
+    }), '--json'], { cwd, env: makeQuestionCliEnv(cwd), encoding: 'utf8' });
+    assert.equal(stateWrite.status, 0, stateWrite.stderr || stateWrite.stdout);
+    const initialAutopilot = JSON.parse(await readFile(autopilotPath, 'utf8'));
+    assert.equal(Object.hasOwn(initialAutopilot, 'mode'), false);
+    await writeFile(join(sessionDir, 'deep-interview-state.json'), JSON.stringify({
+      mode: 'deep-interview',
+      active: true,
+      current_phase: 'intent-first',
+      session_id: 'sess-q',
+    }, null, 2));
+    await writeFile(join(sessionDir, 'skill-active-state.json'), JSON.stringify({
+      active: true,
+      skill: 'autopilot',
+      phase: 'deep-interview',
+      session_id: 'sess-q',
+      active_skills: [{ skill: 'autopilot', phase: 'deep-interview', active: true, session_id: 'sess-q' }],
+    }, null, 2));
+
+    const input = JSON.stringify({
+      question: 'Which provenance rule?',
+      options: [{ label: 'Exact page mapping', value: 'exact-page' }],
+      allow_other: false,
+      source: 'deep-interview',
+      session_id: 'sess-q',
+    });
+
+    const child = spawn(process.execPath, [omxBin, 'question', '--input', input, '--json'], {
+      cwd,
+      env: makeQuestionCliEnv(cwd, {
+        OMX_AUTO_UPDATE: '0',
+        OMX_NOTIFY_FALLBACK: '0',
+        OMX_HOOK_DERIVED_SIGNALS: '0',
+        OMX_QUESTION_TEST_RENDERER: 'noop',
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const closePromise = new Promise<number | null>((resolve) => child.on('close', resolve));
+
+    const questionsDir = join(sessionDir, 'questions');
+    const recordFile = await waitForQuestionRecordFile(questionsDir, () => `stderr=${stderr}; stdout=${stdout}`);
+    const recordPath = join(questionsDir, recordFile);
+
+    let record = null;
+    for (let attempt = 0; attempt < 250; attempt += 1) {
+      record = await readQuestionRecord(recordPath);
+      if (record?.status === 'prompting') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(record?.status, 'prompting', `expected prompting question record, stderr=${stderr}`);
+
+    const waitingAutopilot = JSON.parse(await readFile(autopilotPath, 'utf-8')) as {
+      current_phase?: string;
+      run_outcome?: string;
+      lifecycle_outcome?: string;
+      state?: { deep_interview_question?: { status?: string; previous_phase?: string } };
+    };
+    assert.equal(waitingAutopilot.current_phase, 'waiting-for-user');
+    assert.equal(waitingAutopilot.run_outcome, 'blocked_on_user');
+    assert.equal(waitingAutopilot.lifecycle_outcome, 'askuserQuestion');
+    assert.equal(waitingAutopilot.state?.deep_interview_question?.status, 'waiting_for_user');
+    assert.equal(waitingAutopilot.state?.deep_interview_question?.previous_phase, 'deep-interview');
+
+    await markQuestionAnswered(recordPath, {
+      kind: 'option',
+      value: 'exact-page',
+      selected_labels: ['Exact page mapping'],
+      selected_values: ['exact-page'],
+    });
+
+    const exitCode = await closePromise;
+    assert.equal(exitCode, 0, stderr || stdout);
+
+    const payload = JSON.parse(stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.answer.value, 'exact-page');
+    assert.equal(payload.answers[0].answer.value, 'exact-page');
+
+    const finalAutopilot = JSON.parse(await readFile(autopilotPath, 'utf-8')) as {
+      current_phase?: string;
+      run_outcome?: string;
+      lifecycle_outcome?: string;
+      state?: { deep_interview_question?: { status?: string; question_id?: string; satisfied_at?: string } };
+    };
+    assert.equal(finalAutopilot.current_phase, 'deep-interview');
+    assert.equal(finalAutopilot.run_outcome, 'continue');
+    assert.equal(finalAutopilot.lifecycle_outcome, undefined);
+    assert.equal(finalAutopilot.state?.deep_interview_question?.status, 'satisfied');
+    assert.equal(finalAutopilot.state?.deep_interview_question?.question_id, record?.question_id);
+    assert.ok(finalAutopilot.state?.deep_interview_question?.satisfied_at);
+  });
+
+  it('infers a missing autopilot mode only for valid session-scoped state', async () => {
+    const cwd = await makeRepo();
+    const stateDir = join(cwd, '.omx', 'state');
+    const state = { active: true, current_phase: 'deep-interview' };
+    await writeFile(join(stateDir, 'autopilot-state.json'), JSON.stringify(state));
+    const sessionDir = join(stateDir, 'sessions', 'sess-q');
+    const sessionPath = join(sessionDir, 'autopilot-state.json');
+    const helperModule = new URL('../../question/autopilot-wait.js', import.meta.url).href;
+    const runCheck = (sessionId: string | null): boolean => JSON.parse(execFileSync(
+      process.execPath,
+      ['--input-type=module', '-e', `
+        import { canStartAutopilotDeepInterviewQuestion } from ${JSON.stringify(helperModule)};
+        console.log(JSON.stringify(await canStartAutopilotDeepInterviewQuestion(process.cwd(), ${JSON.stringify(sessionId)} ?? undefined)));
+      `],
+      { cwd, env: makeQuestionCliEnv(cwd), encoding: 'utf8' },
+    ));
+
+    assert.equal(runCheck(null), false, 'mode-less root state must not supply session identity');
+    assert.equal(runCheck('sess-other'), false, 'another session must not fall back to root state');
+    assert.equal(runCheck('../outside'), false, 'invalid session identifiers must fail closed');
+    await writeFile(sessionPath, JSON.stringify(state));
+    assert.equal(runCheck('sess-q'), true);
+    for (const mode of [null, '', 'ralph']) {
+      await writeFile(sessionPath, JSON.stringify({ ...state, mode }));
+      assert.equal(runCheck('sess-q'), false, `explicit mode ${JSON.stringify(mode)} must not be replaced`);
+    }
+    for (const invalidState of [null, [], 'not-an-object']) {
+      await writeFile(sessionPath, JSON.stringify(invalidState));
+      assert.equal(runCheck('sess-q'), false);
+    }
+    await writeFile(sessionPath, JSON.stringify({ ...state, active: false }));
+    assert.equal(runCheck('sess-q'), false);
+    await writeFile(sessionPath, JSON.stringify({ ...state, current_phase: 'ultragoal' }));
+    assert.equal(runCheck('sess-q'), false);
+  });
+
+  it('allows the owning spawned deep-interview question after Autopilot records the wait', async () => {
+    const cwd = await makeRepo();
+    const sessionDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q');
+    const questionsDir = join(sessionDir, 'questions');
+    const autopilotPath = join(sessionDir, 'autopilot-state.json');
+    const obligationId = 'obligation-owner';
+    await writeFile(autopilotPath, JSON.stringify({
+      mode: 'autopilot',
+      active: true,
+      current_phase: 'waiting-for-user',
+      run_outcome: 'blocked_on_user',
+      lifecycle_outcome: 'askuserQuestion',
+      session_id: 'sess-q',
+      state: {
+        deep_interview_question: {
+          status: 'waiting_for_user',
+          source: 'omx-question',
+          obligation_id: obligationId,
+          previous_phase: 'deep-interview',
+          previous_run_outcome: 'interviewing',
+          previous_lifecycle_outcome: 'running',
+          requested_at: '2026-04-19T00:00:00.000Z',
+        },
+      },
+    }, null, 2));
+    await writeFile(join(sessionDir, 'deep-interview-state.json'), JSON.stringify({
+      mode: 'deep-interview',
+      active: false,
+      current_phase: 'intent-first',
+      session_id: 'sess-q',
+      question_enforcement: {
+        obligation_id: obligationId,
+        source: 'omx-question',
+        status: 'pending',
+        lifecycle_outcome: 'askuserQuestion',
+        requested_at: '2026-04-19T00:00:00.000Z',
+      },
+    }, null, 2));
+    await writeFile(join(sessionDir, 'skill-active-state.json'), JSON.stringify({
+      active: true,
+      skill: 'autopilot',
+      phase: 'deep-interview',
+      session_id: 'sess-q',
+      active_skills: [{ skill: 'autopilot', phase: 'deep-interview', active: true, session_id: 'sess-q' }],
+    }, null, 2));
+
+    const input = JSON.stringify({
+      question: 'Which filename policy?',
+      options: [{ label: 'Lowercase kebab', value: 'kebab' }],
+      allow_other: false,
+      source: 'deep-interview',
+      session_id: 'sess-q',
+    });
+
+    const child = spawn(process.execPath, [omxBin, 'question', '--input', input, '--json'], {
+      cwd,
+      env: makeQuestionCliEnv(cwd, {
+        OMX_AUTO_UPDATE: '0',
+        OMX_NOTIFY_FALLBACK: '0',
+        OMX_HOOK_DERIVED_SIGNALS: '0',
+        OMX_QUESTION_TEST_RENDERER: 'noop',
+        [AUTOPILOT_DEEP_INTERVIEW_QUESTION_OWNER_ENV]: obligationId,
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const closePromise = new Promise<number | null>((resolve) => child.on('close', resolve));
+
+    const recordFile = await waitForQuestionRecordFile(questionsDir, () => `stderr=${stderr}; stdout=${stdout}`);
+    const recordPath = join(questionsDir, recordFile);
+    let record = null;
+    for (let attempt = 0; attempt < 250; attempt += 1) {
+      record = await readQuestionRecord(recordPath);
+      if (record?.status === 'prompting') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(record?.status, 'prompting', `expected owner question to prompt, stderr=${stderr}; stdout=${stdout}`);
+
+    await markQuestionAnswered(recordPath, {
+      kind: 'option',
+      value: 'kebab',
+      selected_labels: ['Lowercase kebab'],
+      selected_values: ['kebab'],
+    });
+
+    const exitCode = await closePromise;
+    assert.equal(exitCode, 0, stderr || stdout);
+    const payload = JSON.parse(stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.answer.value, 'kebab');
+
+    const finalAutopilot = JSON.parse(await readFile(autopilotPath, 'utf-8')) as {
+      current_phase?: string;
+      run_outcome?: string;
+      lifecycle_outcome?: string;
+      state?: { deep_interview_question?: { status?: string; obligation_id?: string; question_id?: string } };
+    };
+    assert.equal(finalAutopilot.current_phase, 'deep-interview');
+    assert.equal(finalAutopilot.run_outcome, 'interviewing');
+    assert.equal(finalAutopilot.lifecycle_outcome, 'running');
+    assert.equal(finalAutopilot.state?.deep_interview_question?.status, 'satisfied');
+    assert.equal(finalAutopilot.state?.deep_interview_question?.obligation_id, obligationId);
+    assert.equal(finalAutopilot.state?.deep_interview_question?.question_id, record?.question_id);
   });
 
   it('omits legacy prompt and answer projections for batch payloads', async () => {
@@ -154,21 +615,11 @@ describe('omx question CLI', () => {
     const closePromise = new Promise<number | null>((resolve) => child.on('close', resolve));
 
     const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
-    let recordFile = '';
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      try {
-        const entries = await readdir(questionsDir);
-        recordFile = entries.find((entry) => entry.endsWith('.json')) || '';
-        if (recordFile) break;
-      } catch {}
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-
-    assert.notEqual(recordFile, '', `expected batch question record file, stderr=${stderr}`);
+    const recordFile = await waitForQuestionRecordFile(questionsDir, () => `stderr=${stderr}; stdout=${stdout}`);
     const recordPath = join(questionsDir, recordFile);
 
     let record = null;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    for (let attempt = 0; attempt < 250; attempt += 1) {
       record = await readQuestionRecord(recordPath);
       if (record?.status === 'prompting') break;
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -207,11 +658,14 @@ case "$1" in
     printf '%%0\\t1\\n%%2\\t0\\n'
     ;;
   display-message)
-    if [ "$2" = "-p" ] && [ "$3" = "-t" ] && [ "$4" = "%0" ] && [ "$5" = "#{session_attached}" ]; then
-      printf '1\n'
-      exit 0
-    fi
-    printf '%%0\n'
+    for format do :; done
+    case "$format" in
+      '#{session_attached}') printf '1\n' ;;
+      '#{pane_width}') printf '80\n' ;;
+      '#{pane_height}') printf '40\n' ;;
+      '#{session_id}'|'#{window_id}') printf '\n' ;;
+      *) printf '%%0\n' ;;
+    esac
     ;;
 esac
 `, { mode: 0o755 });
@@ -270,7 +724,14 @@ esac
 printf '%s\n' "$*" >> "${tmuxLogPath}"
 case "$1" in
   display-message)
-    printf '1\n'
+    for format do :; done
+    case "$format" in
+      '#{session_attached}') printf '1\n' ;;
+      '#{pane_width}') printf '80\n' ;;
+      '#{pane_height}') printf '40\n' ;;
+      '#{session_id}'|'#{window_id}') printf '\n' ;;
+      *) printf '1\n' ;;
+    esac
     ;;
   split-window)
     printf '%%45\n'
@@ -507,7 +968,65 @@ exit 0
     assert.doesNotMatch(tmuxLog, /new-session/);
   });
 
-  it('uses an explicit return pane to launch from a container-like shell without TMUX', async () => {
+  it('reports tmux access denial instead of misclassifying the session as detached', async () => {
+    const cwd = await makeRepo();
+    const fakeBinDir = join(cwd, 'fake-bin');
+    await mkdir(fakeBinDir, { recursive: true });
+    await writeFile(join(fakeBinDir, 'tmux'), `#!/bin/sh
+if [ "$1" = "display-message" ]; then
+  printf '%s\n' 'error connecting to /private/tmp/tmux-501/default (Operation not permitted)' >&2
+  exit 1
+fi
+exit 0
+`, { mode: 0o755 });
+
+    const input = JSON.stringify({
+      question: 'Pick one',
+      options: [{ label: 'A', value: 'a' }],
+      allow_other: true,
+      session_id: 'sess-q',
+    });
+
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [omxBin, 'question', '--input', input, '--json'], {
+        cwd,
+        env: makeQuestionCliEnv(cwd, {
+          PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+          TMUX: '/private/tmp/tmux-501/default,3190,44',
+          TMUX_PANE: '%162',
+          OMX_QUESTION_RETURN_PANE: '',
+          OMX_LEADER_PANE_ID: '',
+          OMX_AUTO_UPDATE: '0',
+          OMX_NOTIFY_FALLBACK: '0',
+          OMX_HOOK_DERIVED_SIGNALS: '0',
+        }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+    assert.equal(result.code, 1);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error.code, 'question_tmux_access_denied');
+    assert.match(payload.error.message, /tmux access was denied/i);
+    assert.match(payload.error.message, /Operation not permitted/i);
+    assert.doesNotMatch(payload.error.message, /no attached client/i);
+
+    const entries = await readdir(join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions'));
+    assert.equal(entries.length, 1);
+    const recordPath = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions', entries[0]!);
+    const record = JSON.parse(await readFile(recordPath, 'utf-8')) as { status: string; error?: { code?: string; message?: string } };
+    assert.equal(record.status, 'error');
+    assert.equal(record.error?.code, 'question_tmux_access_denied');
+    assert.doesNotMatch(record.error?.message || '', /no attached client/i);
+  });
+
+  it('does not send an answer to a shared Main/Side return pane', async () => {
     const cwd = await makeRepo();
     const fakeBinDir = join(cwd, 'fake-bin');
     const tmuxLogPath = join(cwd, 'tmux.log');
@@ -558,48 +1077,51 @@ esac
     const closePromise = new Promise<number | null>((resolve) => child.on('close', resolve));
 
     const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
-    let recordFile = '';
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      const entries = await readdir(questionsDir);
-      recordFile = entries.find((entry) => entry.endsWith('.json')) || '';
-      if (recordFile) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    assert.notEqual(recordFile, '', `expected question record file, stderr=${stderr}`);
+    const recordFile = await waitForQuestionRecordFile(questionsDir, () => `stderr=${stderr}; stdout=${stdout}`);
     const recordPath = join(questionsDir, recordFile);
 
-    let record = await readQuestionRecord(recordPath);
-    for (let attempt = 0; attempt < 100 && !record?.renderer; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      record = await readQuestionRecord(recordPath);
-    }
+    const record = await waitForQuestionRenderer(recordPath);
     assert.equal(record?.renderer?.renderer, 'tmux-pane');
     assert.equal(record?.renderer?.target, '%45');
     assert.equal(record?.renderer?.return_target, '%44');
 
-    const injectedAnswers: Array<{ paneId: string; answer: string | string[] | undefined }> = [];
-    await markQuestionAnswered(recordPath, {
-      kind: 'option',
-      value: 'a',
-      selected_labels: ['A'],
-      selected_values: ['a'],
-    }, {
-      injectAnswersToPane: (paneId, answers) => {
-        injectedAnswers.push({ paneId, answer: answers[0]?.answer.value ?? '' });
-        return true;
-      },
-    });
-    assert.deepEqual(injectedAnswers, [{ paneId: '%44', answer: 'a' }]);
+    // Main and Side composers share this pane ID, so it cannot identify which
+    // conversation would receive a send-keys submission.
+    const tmuxLogBeforeAnswer = await readFile(tmuxLogPath, 'utf-8');
+    const answer = spawnSync(process.execPath, [
+      omxBin,
+      'question',
+      '--answer-question-id',
+      record.question_id,
+      '--session-id',
+      'sess-q',
+      '--answer',
+      JSON.stringify({ answer: { kind: 'option', value: 'a', selected_labels: ['A'], selected_values: ['a'] } }),
+      '--json',
+    ], { cwd, env: childEnv, encoding: 'utf-8' });
+    assert.equal(answer.status, 0, answer.stderr || answer.stdout);
+    const answerPayload = JSON.parse(answer.stdout);
+    assert.equal(answerPayload.ok, true);
+    assert.equal(answerPayload.answers.length, 1);
+    assert.equal(answerPayload.answers[0].answer.value, 'a');
 
     const exitCode = await closePromise;
     assert.equal(exitCode, 0, stderr || stdout);
     const payload = JSON.parse(stdout);
     assert.equal(payload.ok, true);
     assert.equal(payload.answer.value, 'a');
+    assert.equal(payload.answers.length, 1);
+    assert.equal(payload.answers[0].answer.value, 'a');
+    const persisted = await readQuestionRecord(recordPath);
+    assert.deepEqual(persisted?.answers, payload.answers);
+    const events = await readQuestionEvents(cwd);
+    assert.equal(events.filter((event) => event.type === 'question-answered').length, 1);
 
     const tmuxLog = await readFile(tmuxLogPath, 'utf-8');
     assert.match(tmuxLog, /split-window -v -l 24 -t %44 -P -F #\{pane_id\}/);
     assert.doesNotMatch(tmuxLog, /new-session/);
+    const answerCommands = tmuxLog.slice(tmuxLogBeforeAnswer.length);
+    assert.doesNotMatch(answerCommands, /send-keys.*%44|Enter|\[omx question answered\]/);
   });
 
   it('runs inline in interactive Windows non-attached sessions instead of hard-failing on missing TMUX', async () => {
@@ -658,9 +1180,16 @@ esac
         '--json',
       ]);
 
-      setTimeout(() => {
-        process.stdin.emit('keypress', '', { name: 'enter' });
-      }, 25);
+      const waitForInlineFrame = async (pattern: RegExp, label: string) => {
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          if (pattern.test(stderrWrites.join(''))) return;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error(`Timed out waiting for ${label}; stderr=${stderrWrites.join('')}`);
+      };
+
+      await waitForInlineFrame(/↑↓ move · Enter select/, 'single-question answering frame');
+      process.stdin.emit('keypress', '', { name: 'enter' });
 
       await runPromise;
       const joined = writes.join('');
@@ -668,8 +1197,8 @@ esac
       const payload = JSON.parse(joined);
       assert.equal(payload.ok, true);
       assert.equal(payload.answer.value, 'a');
-      assert.doesNotMatch(joined, /Use ↑\/↓ to move, Enter to select\./);
-      assert.match(stderrJoined, /Use ↑\/↓ to move, Enter to select\./);
+      assert.doesNotMatch(joined, /↑↓ move · Enter select/);
+      assert.match(stderrJoined, /↑↓ move · Enter select/);
 
       const entries = await readdir(join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions'));
       assert.equal(entries.length, 1);
@@ -701,6 +1230,42 @@ esac
       if (typeof originalOmxTeamStateRoot === 'string') process.env.OMX_TEAM_STATE_ROOT = originalOmxTeamStateRoot;
       else delete process.env.OMX_TEAM_STATE_ROOT;
     }
+  });
+
+  it('exits with exit code 1 and clear error when stdin is closed in --ui mode', async () => {
+    const cwd = await makeRepo();
+    const questionsDir = join(cwd, '.omx', 'state', 'sessions', 'sess-q', 'questions');
+    const recordPath = join(questionsDir, 'question-test.json');
+    const record = {
+      kind: 'omx.question/v1',
+      question_id: 'test-q',
+      session_id: 'sess-q',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      status: 'prompting',
+      question: 'Pick one',
+      options: [{ label: 'A', value: 'a' }, { label: 'B', value: 'b' }],
+      allow_other: false,
+      multi_select: false,
+      type: 'single-answerable',
+    };
+    await writeFile(recordPath, JSON.stringify(record, null, 2));
+
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [omxBin, 'question', '--ui', '--state-path', recordPath], {
+        cwd,
+        env: makeQuestionCliEnv(cwd, { OMX_AUTO_UPDATE: '0', OMX_QUESTION_RETURN_PANE: '%999' }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+      child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+    assert.equal(result.code, 1, `Expected exit code 1, got ${result.code}. stderr=${result.stderr}; stdout=${result.stdout}`);
+    assert.match(result.stderr, /Standard input closed/, `Expected error message about closed stdin. stderr=${result.stderr}`);
   });
 
 });

@@ -1,13 +1,18 @@
-import type { TeamTask } from "./state.js";
+import { TASK_LEASE_INSTRUCTIONS } from './task-lease.js';
+import type { TeamTask, TeamTaskCoordinationMechanism } from "./state.js";
 import { existsSync } from "fs";
-import { mkdir, readFile, rm, stat, writeFile } from "fs/promises";
-import { dirname, join } from "path";
 import { execFileSync } from "child_process";
+import { mkdir, readFile, rm, stat, writeFile } from "fs/promises";
+import { dirname, join, resolve } from "path";
 import {
   getFixLoopInstructions,
   getVerificationInstructions,
 } from "../verification/verifier.js";
 import { codexHome, listInstalledSkillDirectories } from "../utils/paths.js";
+import {
+  OMX_MANAGED_AGENTS_START_MARKER as managedStart,
+  OMX_MANAGED_AGENTS_END_MARKER as managedEnd,
+} from "../utils/agents-md.js";
 import { sleep } from "../utils/sleep.js";
 import type { ApprovedRepositoryContextSummary } from "../planning/artifacts.js";
 import type { TeamReminderDirective } from "./reminder-intents.js";
@@ -16,10 +21,21 @@ import {
   renderTeamWorkerGoalInstruction,
   type TeamWorkerGoalInstruction,
 } from "./goal-workflow.js";
+import { normalizeTeamTaskCoordinationPlanForRender } from "./coordination-protocol.js";
+import { renderCodeGraphInstructions, type WorktreeToolContext } from "../utils/worktree-tool-context.js";
+import { getTeamChildModel } from "../config/models.js";
+import { resolveCanonicalTeamStateRoot } from "./state-root.js";
+import { INITIAL_MARKDOWN_VISIBILITY_STATE, inspectMarkdownLine } from "../planning/markdown-structure.js";
+import {
+  OMX_USER_POLICY_START_MARKER,
+  OMX_USER_POLICY_END_MARKER,
+} from "../utils/agents-md.js";
+
 
 const TEAM_OVERLAY_START = "<!-- OMX:TEAM:WORKER:START -->";
 const TEAM_OVERLAY_END = "<!-- OMX:TEAM:WORKER:END -->";
-const SKILL_REFERENCE_PATTERN = /\/skills\/([^/\s`]+)\/SKILL\.md\b/g;
+// Allow parentheses in paths, but never span separate annotations on a rule.
+const SKILL_LISTING_PATTERN = /^\s*[-*+]\s+([^\s:]+)(?=[:\s]).*\(file:(?:[^()]|\([^()]*\))*\/skills\/\1\/SKILL\.md\)\s*$/;
 const AGENTS_LOCK_PATH = [".omx", "state", "agents-md.lock"];
 const LOCK_OWNER_FILE = "owner.json";
 const LOCK_TIMEOUT_MS = 5000;
@@ -34,6 +50,7 @@ interface WorkerRootAgentsOptions {
   teamStateRoot: string;
   leaderCwd: string;
   worktreePath: string;
+  toolContext?: WorktreeToolContext;
 }
 
 interface WorkerRootAgentsBackup {
@@ -41,29 +58,6 @@ interface WorkerRootAgentsBackup {
   tracked: boolean;
   previousContent?: string;
   skipWorktreeApplied?: boolean;
-}
-
-function buildWorkerRootAgentsBackupPath(
-  teamStateRoot: string,
-  teamName: string,
-  workerName: string,
-  worktreePath: string,
-): string {
-  const gitPath = tryReadGitValue(worktreePath, [
-    "rev-parse",
-    "--git-path",
-    "omx/root-agents-backup.json",
-  ]);
-  return gitPath
-    ? gitPath
-    : join(
-        teamStateRoot,
-        "team",
-        teamName,
-        "workers",
-        workerName,
-        "root-agents-backup.json",
-      );
 }
 
 export function generateWorkerRootAgentsContent(
@@ -86,6 +80,9 @@ This file is generated for a live OMX team worker run and is disposable.
 - Task directory: ${options.teamStateRoot}/team/${options.teamName}/tasks
 - Worker status path: ${options.teamStateRoot}/team/${options.teamName}/workers/${options.workerName}/status.json
 - Worker identity path: ${options.teamStateRoot}/team/${options.teamName}/workers/${options.workerName}/identity.json
+${options.toolContext ? `
+${renderCodeGraphInstructions(options.toolContext)}
+` : ""}
 
 ## Protocol
 1. Read your inbox at \`${options.teamStateRoot}/team/${options.teamName}/workers/${options.workerName}/inbox.md\`.
@@ -101,6 +98,7 @@ This file is generated for a live OMX team worker run and is disposable.
 5. Read task files from \`${options.teamStateRoot}/team/${options.teamName}/tasks/task-<id>.json\` using bare \`task_id\` values in APIs.
 6. Use claim-safe lifecycle APIs only:
    - \`omx team api claim-task --json\`
+   ${TASK_LEASE_INSTRUCTIONS}
    - \`omx team api transition-task-status --json\`
    - \`omx team api release-task-claim --json\` only for rollback to pending
 7. Use mailbox delivery flow:
@@ -112,6 +110,10 @@ This file is generated for a live OMX team worker run and is disposable.
 ## Message Protocol
 - Always include \`from_worker: "${options.workerName}"\`
 - Send leader messages to \`to_worker: "leader-fixed"\`
+
+## Team Coordination Gate
+- Keep independent fan-out lightweight: normal ACK, claim-safe lifecycle, status, and verification are enough.
+- For dependencies, shared files/surfaces, handoffs, integration, blocked lanes, or changed assumptions, activate the Team Big Five / ATEM-inspired protocol: shared mental model/source of truth, ACK-readback handoffs, boundary monitoring, backup/reassignment requests, adaptability checkpoints, and team-outcome orientation.
 
 ## Scope Rules
 - Follow task-specific edit scope from inbox/task JSON only.
@@ -127,7 +129,79 @@ ${options.rolePromptContent.trim()}
 `;
 }
 
-function tryReadGitValue(cwd: string, args: string[]): string | null {
+async function buildWorkerRootAgentsContent(
+  options: WorkerRootAgentsOptions,
+  projectAgentsContent: string | undefined,
+): Promise<string> {
+  const baseParts: string[] = [];
+  const userAgentsPath = join(codexHome(), "AGENTS.md");
+  const installedSkills = await listInstalledSkillDirectories(options.leaderCwd);
+  const projectSkillNames = new Set(
+    installedSkills
+      .filter((skill) => skill.scope === "project")
+      .map((skill) => skill.name),
+  );
+
+  let userContent = "";
+  try {
+    userContent = await readFile(userAgentsPath, "utf-8");
+  } catch {
+    userContent = "";
+  }
+  userContent = dropShadowedSkillReferenceLines(
+    stripOverlayFromContent(userContent).trim(),
+    projectSkillNames,
+    "worktree",
+  ).trim();
+  if (userContent) baseParts.push(userContent);
+
+  const projectContent = stripOverlayFromContent(
+    projectAgentsContent ?? "",
+  ).trim();
+  if (projectContent) baseParts.push(projectContent);
+
+  const runtimeContent = generateWorkerRootAgentsContent(options).trim();
+  return baseParts.length > 0
+    ? `${baseParts.join("\n\n")}\n\n${runtimeContent}\n`
+    : `${runtimeContent}\n`;
+}
+
+
+export async function writeWorkerWorktreeRootAgentsFile(
+  options: WorkerRootAgentsOptions,
+): Promise<string> {
+  // Write worker runtime instructions to a team-scoped location in .omx state,
+  // not to the worker's tracked AGENTS.md. This ensures checkout/merge operations
+  // never commit OMX-injected runtime instructions to the leader's branch.
+  const agentsPath = join(options.worktreePath, "AGENTS.md");
+  const previousContent = existsSync(agentsPath)
+    ? await readFile(agentsPath, "utf-8")
+    : undefined;
+
+  const outPath = join(
+    options.teamStateRoot,
+    "team",
+    options.teamName,
+    "workers",
+    options.workerName,
+    "AGENTS.md",
+  );
+  await mkdir(dirname(outPath), { recursive: true });
+  await writeFile(
+    outPath,
+    await buildWorkerRootAgentsContent(options, previousContent),
+    "utf-8",
+  );
+  return outPath;
+}
+
+/**
+ * Try to read a git value from the worktree.
+ */
+function tryReadGitValue(
+  cwd: string,
+  args: string[],
+): string | null {
   try {
     const value = execFileSync("git", args, {
       cwd,
@@ -141,87 +215,37 @@ function tryReadGitValue(cwd: string, args: string[]): string | null {
   }
 }
 
-function isTracked(worktreePath: string, fileName: string): boolean {
-  try {
-    execFileSync("git", ["ls-files", "--error-unmatch", fileName], {
-      cwd: worktreePath,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function ensureGitInfoExcludePattern(
+/**
+ * Build the backup path for a worker's root AGENTS.md.
+ * Prefers the team-state backup; falls back to the legacy v0.21.6 Git-dir backup only when that file exists.
+ */
+function buildWorkerRootAgentsBackupPath(
+  teamStateRoot: string,
+  teamName: string,
+  workerName: string,
   worktreePath: string,
-  pattern: string,
-): Promise<void> {
-  const excludePath = tryReadGitValue(worktreePath, [
+): string {
+  const teamStatePath = join(
+    teamStateRoot,
+    "team",
+    teamName,
+    "workers",
+    workerName,
+    "root-agents-backup.json",
+  );
+  if (existsSync(teamStatePath)) return teamStatePath;
+  // v0.21.6 wrote the backup under the Git dir. `--git-path` is relative in a
+  // primary checkout but absolute in a linked worktree, so resolve, never join.
+  const gitPath = tryReadGitValue(worktreePath, [
     "rev-parse",
     "--git-path",
-    "info/exclude",
+    "omx/root-agents-backup.json",
   ]);
-  if (!excludePath) return;
-  const existing = existsSync(excludePath)
-    ? await readFile(excludePath, "utf-8")
-    : "";
-  const lines = new Set(existing.split(/\r?\n/).filter(Boolean));
-  if (lines.has(pattern)) return;
-  const next = `${existing}${existing.endsWith("\n") || existing.length === 0 ? "" : "\n"}${pattern}\n`;
-  await mkdir(dirname(excludePath), { recursive: true });
-  await writeFile(excludePath, next, "utf-8");
-}
-
-export async function writeWorkerWorktreeRootAgentsFile(
-  options: WorkerRootAgentsOptions,
-): Promise<string> {
-  const agentsPath = join(options.worktreePath, "AGENTS.md");
-  const tracked = isTracked(options.worktreePath, "AGENTS.md");
-  const existed = existsSync(agentsPath);
-  const previousContent = existed
-    ? await readFile(agentsPath, "utf-8")
-    : undefined;
-  let skipWorktreeApplied = false;
-
-  if (tracked) {
-    try {
-      execFileSync("git", ["update-index", "--skip-worktree", "AGENTS.md"], {
-        cwd: options.worktreePath,
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-      skipWorktreeApplied = true;
-    } catch {
-      skipWorktreeApplied = false;
-    }
-  } else {
-    await ensureGitInfoExcludePattern(options.worktreePath, "AGENTS.md");
+  if (gitPath) {
+    const legacyPath = resolve(worktreePath, gitPath);
+    if (existsSync(legacyPath)) return legacyPath;
   }
-
-  const backup: WorkerRootAgentsBackup = {
-    existed,
-    tracked,
-    previousContent,
-    skipWorktreeApplied,
-  };
-  const backupPath = buildWorkerRootAgentsBackupPath(
-    options.teamStateRoot,
-    options.teamName,
-    options.workerName,
-    options.worktreePath,
-  );
-  await mkdir(dirname(backupPath), { recursive: true });
-  await writeFile(backupPath, JSON.stringify(backup, null, 2), "utf-8");
-  await writeFile(
-    agentsPath,
-    generateWorkerRootAgentsContent(options),
-    "utf-8",
-  );
-  return agentsPath;
+  return teamStatePath;
 }
 
 export async function removeWorkerWorktreeRootAgentsFile(
@@ -230,6 +254,7 @@ export async function removeWorkerWorktreeRootAgentsFile(
   teamStateRoot: string,
   worktreePath: string,
 ): Promise<void> {
+  // Restore the worktree's original AGENTS.md from backup, if it exists.
   const agentsPath = join(worktreePath, "AGENTS.md");
   const backupPath = buildWorkerRootAgentsBackupPath(
     teamStateRoot,
@@ -248,29 +273,53 @@ export async function removeWorkerWorktreeRootAgentsFile(
   }
 
   if (!backup) {
+    // Clean up the generated worker instructions file from .omx state only
+    const outPath = join(
+      teamStateRoot,
+      "team",
+      teamName,
+      "workers",
+      workerName,
+      "AGENTS.md",
+    );
+    await rm(outPath, { force: true }).catch(() => {});
     return;
   }
 
+  // Clear skip-worktree flag if it was applied
   if (backup.tracked && backup.skipWorktreeApplied) {
     try {
       execFileSync("git", ["update-index", "--no-skip-worktree", "AGENTS.md"], {
         cwd: worktreePath,
         encoding: "utf-8",
         stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
+        windowsHide: true,
+      });
     } catch {
       // Best-effort cleanup only.
     }
   }
 
+  // Restore the original content or delete the file
   if (backup.existed) {
     await writeFile(agentsPath, backup.previousContent ?? "", "utf-8");
   } else {
     await rm(agentsPath, { force: true }).catch(() => {});
   }
 
+  // Clean up the backup file
   await rm(backupPath, { force: true }).catch(() => {});
+
+  // Clean up the generated worker instructions file from .omx state
+  const outPath = join(
+    teamStateRoot,
+    "team",
+    teamName,
+    "workers",
+    workerName,
+    "AGENTS.md",
+  );
+  await rm(outPath, { force: true }).catch(() => {});
 }
 
 function buildVerificationSection(taskDescription: string): string {
@@ -289,6 +338,9 @@ ${fixLoop}
 When marking completion, include structured verification evidence in your task result:
 - \`Verification:\`
 - One or more PASS/FAIL checks with command/output references
+- Tasks marked \`requires_code_change:true\` must include both the structured \`Verification:\` summary above and \`EVIDENCE_RECORDED: .omx/evidence/<file>.json\` on its own line before completing; a marker alone is rejected.
+- Commit the code, verify that exact commit, and leave the worktree clean before completion. Write that JSON in your assigned worktree (or working directory) with \`teamName\`, \`taskId\`, \`claimTokenSha256\` (SHA-256 of the current claim token), \`verifiedHead\` (full \`git rev-parse HEAD\` SHA that was verified), \`summary\`, \`verification:[{command,result:"passed",output}]\`, and \`unverified:[]\` (list any checks not run).
+- Create/update the file after claiming. Missing, stale, mismatched, placeholder or symlinked evidence is rejected; the reported SHA must match the clean current HEAD. Later edits or a different HEAD require a new verified code-task handoff; research-only completion cannot authorize integration. It checks the report, not whether the commands actually ran.
 `;
 }
 
@@ -318,6 +370,7 @@ You are a team worker in team "${teamName}". Your identity and assigned tasks ar
 6. Task id format:
    - State/MCP APIs use task_id: "<id>" (example: "1"), never "task-1"
 7. Request a claim via CLI interop (\`omx team api claim-task --json\`); do not directly set lifecycle fields in the task file
+   ${TASK_LEASE_INSTRUCTIONS}
 8. Do the work using your tools
 9. After completing work, commit your changes before reporting completion:
    \`git add -A && git commit -m "task: <task-subject>"\`
@@ -349,6 +402,10 @@ When your mailbox receives a message, process delivery explicitly:
 1. Read: \`omx team api mailbox-list --input "{\"team_name\":\"${teamName}\",\"worker\":\"<your-worker-name>\"}" --json\`
 2. Mark delivered: \`omx team api mailbox-mark-delivered --input "{\"team_name\":\"${teamName}\",\"worker\":\"<your-worker-name>\",\"message_id\":\"<MESSAGE_ID>\"}" --json\`
 3. If you reply, include concrete progress and keep executing your assigned work or the next feasible task after replying.
+
+## Team Coordination Gate
+- Keep independent fan-out lightweight: normal ACK, claim-safe lifecycle, status, and verification are enough.
+- For dependencies, shared files/surfaces, handoffs, integration, blocked lanes, or changed assumptions, activate the Team Big Five / ATEM-inspired protocol: shared mental model/source of truth, ACK-readback handoffs, boundary monitoring, backup/reassignment requests, adaptability checkpoints, and team-outcome orientation.
 
 ## Rules
 - Do NOT edit files outside the paths listed in your task description
@@ -405,34 +462,108 @@ export async function stripWorkerOverlay(agentsMdPath: string): Promise<void> {
   });
 }
 
+function stripSharedWorkerOverlays(content: string): string {
+  // Pair each standalone end with the nearest start so an orphaned start
+  // cannot swallow intervening policy. Inline and fenced examples are not
+  // delimiters.
+  const markers = new RegExp(`^(${TEAM_OVERLAY_START}|${TEAM_OVERLAY_END})[ \\t]*$`);
+  let start: number | undefined;
+  let cursor = 0;
+  let kept = "";
+  let markdown = INITIAL_MARKDOWN_VISIBILITY_STATE;
+  let offset = 0;
+  for (const rawLine of content.match(/[^\n]*(?:\n|$)/g) ?? []) {
+    if (!rawLine) break;
+    const lineStart = offset;
+    offset += rawLine.length;
+    const line = rawLine.replace(/\r?\n$/, "");
+    const inspection = inspectMarkdownLine(markdown, line);
+    markdown = inspection.nextState;
+    if (inspection.scanState === "fenced" || inspection.scanState === "indented-code") continue;
+    const marker = markers.exec(line);
+    if (!marker) continue;
+    if (marker[1] === TEAM_OVERLAY_START) {
+      start = lineStart;
+    } else if (start !== undefined) {
+      kept += content.slice(cursor, start);
+      cursor = lineStart + marker[0].length;
+      start = undefined;
+    }
+  }
+  const result = kept + content.slice(cursor);
+  // Remove blank lines left by a leading overlay, not code indentation.
+  return cursor ? result.replace(/^(?:[ \t]*\r?\n)+/, "") : result;
+}
+
 function stripOverlayFromContent(content: string): string {
   const startIdx = content.indexOf(TEAM_OVERLAY_START);
   const endIdx = content.indexOf(TEAM_OVERLAY_END);
   if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return content;
   const before = content.slice(0, startIdx).trimEnd();
-  const after = content.slice(endIdx + TEAM_OVERLAY_END.length).trimStart();
+  const suffix = content.slice(endIdx + TEAM_OVERLAY_END.length);
+  const after = suffix.trimStart();
   return before + (after ? "\n\n" + after : "") + "\n";
 }
 
 function dropShadowedSkillReferenceLines(
   content: string,
   shadowedSkillNames: ReadonlySet<string>,
+  scope: "shared" | "worktree",
 ): string {
   if (shadowedSkillNames.size === 0) return content;
 
   const lines = content.split("\n");
+  let policy: "block" | "inline" | undefined;
+  let markdown = INITIAL_MARKDOWN_VISIBILITY_STATE;
   const keptLines = lines.filter((line) => {
-    SKILL_REFERENCE_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = SKILL_REFERENCE_PATTERN.exec(line)) !== null) {
-      if (shadowedSkillNames.has(match[1] || "")) {
-        return false;
-      }
+    const inspection = inspectMarkdownLine(markdown, line.replace(/\r$/, ""));
+    markdown = inspection.nextState;
+    if (inspection.scanState === "fenced" || inspection.scanState === "indented-code") return true;
+    // Shadow catalog entries, not instructions that mention a skill path.
+    // A standalone policy can quote its closing delimiter in prose.
+    if (policy === "block") {
+      if (line.trim() === OMX_USER_POLICY_END_MARKER) policy = undefined;
+      return true;
     }
-    return true;
+    if (scope === "shared" && line.trim() === OMX_USER_POLICY_START_MARKER) {
+      policy = "block";
+      return true;
+    }
+    if (policy || line.includes(OMX_USER_POLICY_START_MARKER)) {
+      policy = line.lastIndexOf(OMX_USER_POLICY_END_MARKER) <=
+        line.lastIndexOf(OMX_USER_POLICY_START_MARKER) ? "inline" : undefined;
+      return true;
+    }
+    const listing = SKILL_LISTING_PATTERN.exec(inspection.visibleText);
+    return !listing || !shadowedSkillNames.has(listing[1]);
   });
 
   return keptLines.join("\n");
+}
+
+function singleManagedBlock(content: string): string | undefined {
+  const start = content.indexOf(managedStart);
+  const end = content.indexOf(managedEnd);
+  if (
+    start < 0 || end <= start ||
+    start !== content.lastIndexOf(managedStart) ||
+    end !== content.lastIndexOf(managedEnd)
+  ) return undefined;
+
+  const after = end + managedEnd.length;
+  if (
+    (start > 0 && content[start - 1] !== "\n") ||
+    !/^\r?\n/.test(content.slice(start + managedStart.length)) ||
+    content[end - 1] !== "\n" ||
+    (after < content.length && !/^\r?\n/.test(content.slice(after)))
+  ) return undefined;
+  // Standalone markers can also be literal lines in a Markdown example.
+  let markdown = INITIAL_MARKDOWN_VISIBILITY_STATE;
+  for (const line of content.slice(0, after).split(/\r?\n/)) {
+    if ((line === managedStart || line === managedEnd) && markdown.fence) return undefined;
+    markdown = inspectMarkdownLine(markdown, line).nextState;
+  }
+  return content.slice(start, after);
 }
 
 /**
@@ -469,13 +600,12 @@ export async function writeTeamWorkerInstructionsFile(
       continue;
     }
 
-    content = stripOverlayFromContent(content).trim();
+    content = stripSharedWorkerOverlays(content);
     if (sourcePath === userAgentsPath) {
-      content = dropShadowedSkillReferenceLines(
-        content,
-        projectSkillNames,
-      ).trim();
+      content = dropShadowedSkillReferenceLines(content, projectSkillNames, "shared");
     }
+    // Leading indentation can distinguish a Markdown code example from a rule.
+    content = content.trimEnd();
     if (!content) continue;
     baseParts.push(content);
   }
@@ -485,15 +615,23 @@ export async function writeTeamWorkerInstructionsFile(
     base.trim().length > 0 ? `${base}\n\n${overlay}\n` : `${overlay}\n`;
 
   const outPath = join(
-    cwd,
-    ".omx",
-    "state",
+    resolveCanonicalTeamStateRoot(cwd),
     "team",
     teamName,
     "worker-agents.md",
   );
   await mkdir(dirname(outPath), { recursive: true });
   await writeFile(outPath, composed);
+  // Even identical blocks can bracket local overrides. Keep both in place
+  // until user/project precedence is defined, and never log instruction text.
+  if (baseParts.length === 2) {
+    const block = singleManagedBlock(baseParts[0]);
+    if (block && block === singleManagedBlock(baseParts[1])) {
+      console.warn(
+        `[team] worker-agents.md: duplicate OMX-managed block in user and project AGENTS.md (${Buffer.byteLength(block)} bytes); kept both to preserve instruction order.`,
+      );
+    }
+  }
   return outPath;
 }
 
@@ -526,9 +664,7 @@ ${rolePromptContent.trim()}
 ${roleOverlay}`
       : roleOverlay.trimStart();
   const outPath = join(
-    cwd,
-    ".omx",
-    "state",
+    resolveCanonicalTeamStateRoot(cwd),
     "team",
     teamName,
     "workers",
@@ -548,9 +684,7 @@ export async function removeTeamWorkerInstructionsFile(
   cwd: string,
 ): Promise<void> {
   const outPath = join(
-    cwd,
-    ".omx",
-    "state",
+    resolveCanonicalTeamStateRoot(cwd),
     "team",
     teamName,
     "worker-agents.md",
@@ -639,13 +773,64 @@ async function withAgentsMdLock<T>(
 }
 
 
+
+function renderTeamCoordinationGate(): string {
+  return `
+## Team Coordination Gate
+
+Use the lightweight path for independent fan-out: work your assigned scope, keep normal ACK/status updates, and avoid extra ceremony. Activate the coordinated Team Big Five / ATEM-inspired protocol only when task state or wording shows dependencies, shared files/surfaces, handoffs, integration, cross-boundary work, blocked lanes, or changing assumptions.
+`;
+}
+
+function renderCoordinationProtocol(task: TeamTask): string {
+  const plan = normalizeTeamTaskCoordinationPlanForRender(task.coordination);
+  if (!plan || plan.mode !== "coordinated") return "";
+
+  const reasons = plan.activation_reasons.length > 0
+    ? plan.activation_reasons.map((reason) => `- ${reason}`).join("\n")
+    : "- cross_boundary_or_handoff_language";
+  const mechanismText: Record<TeamTaskCoordinationMechanism, string> = {
+    shared_mental_model: "- Shared mental model / single source of truth: treat task JSON, inbox, mailbox, approved handoff, and leader updates as canonical; restate changed assumptions before acting.",
+    closed_loop_communication: "- Closed-loop communication / ACK-readback handoffs: acknowledge handoffs with what you understood, the artifact/path affected, owner, and next action.",
+    mutual_performance_monitoring: "- Mutual performance monitoring at boundaries: check upstream/downstream contracts, shared files, and verification evidence before completion.",
+    backup_behavior: "- Backup behavior: if blocked, write blocked status with the smallest needed help/reassignment request and continue any safe unblocked slice.",
+    adaptability_checkpoint: "- Adaptability checkpoint: when assumptions, dependencies, or verification results change, pause for a brief leader-facing update before widening scope.",
+    team_orientation: "- Team orientation: optimize for the team outcome, not just your local task; call out integration risks, missing tests, and peer impacts.",
+  };
+  const mechanisms = (plan.required_mechanisms && plan.required_mechanisms.length > 0
+    ? plan.required_mechanisms
+    : Object.keys(mechanismText) as TeamTaskCoordinationMechanism[]
+  ).map((mechanism) => mechanismText[mechanism]).join("\n");
+
+  return `
+### Team Coordination Protocol — Task ${task.id}
+
+Activation reasons:
+${reasons}
+
+Use this concise coordination layer for interdependent or cross-boundary work:
+${mechanisms}
+
+Completion evidence must mention either \`Coordination protocol: coordinated - <handoffs/boundaries checked>\` or \`Coordination protocol: no boundary handoff - <why no boundary remained>\`.
+`;
+}
+
+function renderCoordinationProtocols(tasks: TeamTask[]): string {
+  const sections = tasks.map(renderCoordinationProtocol).filter((section) => section.trim().length > 0);
+  if (sections.length === 0) return "";
+  return `
+## Team Big Five / ATEM Coordination Protocol
+
+${sections.join("\n")}`;
+}
+
 function renderDelegationContract(task: TeamTask): string {
   const plan = task.delegation;
   if (!plan || plan.mode === "none") return "";
 
   const threshold = plan.spawn_before_serial_search_threshold ?? 3;
   const maxParallel = plan.max_parallel_subtasks ?? 2;
-  const childModel = plan.child_model ?? "gpt-5.4-mini";
+  const childModel = plan.child_model ?? getTeamChildModel();
   const candidates = (plan.subtask_candidates ?? [])
     .map((candidate) => `- ${candidate}`)
     .join("\n");
@@ -706,6 +891,7 @@ export function generateInitialInbox(
     taskHints?: Record<string, TaskHintSummary>;
     approvedContextSummary?: ApprovedRepositoryContextSummary;
     approvedContextSection?: string;
+    standingDirectives?: string;
     workerGoalInstruction?: TeamWorkerGoalInstruction;
   } = {},
 ): string {
@@ -746,6 +932,8 @@ export function generateInitialInbox(
   const leaderCwd = options.leaderCwd || "<leader_cwd>";
   const displayRole = options.workerRole ?? agentType;
   const delegationSection = renderDelegationContracts(tasks);
+  const coordinationGateSection = renderTeamCoordinationGate();
+  const coordinationSection = renderCoordinationProtocols(tasks);
   const workerGoalSection = renderTeamWorkerGoalInstruction(options.workerGoalInstruction);
 
   const approvedContextSection = options.approvedContextSection
@@ -779,7 +967,7 @@ ${options.approvedContextSummary.content}
 ## Your Assigned Tasks
 
 ${taskList}
-${approvedContextSection}${workerGoalSection}
+${options.standingDirectives ? `\n## Standing project directives (override the task description above)\n\n${options.standingDirectives}\n` : ""}${approvedContextSection}${workerGoalSection}
 ## Instructions
 
 1. Load and follow the worker skill from the first existing path:
@@ -796,6 +984,7 @@ ${approvedContextSection}${workerGoalSection}
 6. Task id format:
    - State/MCP APIs use \`task_id: "<id>"\` (example: \`"1"\`), not \`"task-1"\`.
 7. Request a claim via CLI interop (\`omx team api claim-task --json\`) to claim it
+   ${TASK_LEASE_INSTRUCTIONS}
 8. Complete the work described in the task
 9. After completing work, commit your changes before reporting completion:
    \`git add -A && git commit -m "task: <task-subject>"\`
@@ -824,6 +1013,8 @@ When using \`omx team api send-message\`, ALWAYS include from_worker with YOUR w
 
 Example: omx team api send-message --input "{\"team_name\":\"${teamName}\",\"from_worker\":\"${workerName}\",\"to_worker\":\"leader-fixed\",\"body\":\"ACK: initialized\"}" --json
 
+${coordinationGateSection}
+${coordinationSection}
 ${delegationSection}
 ${buildVerificationSection("each assigned task")}
 
@@ -845,6 +1036,7 @@ export function generateTaskAssignmentInbox(
   task: TeamTask,
   options?: {
     approvedContextSection?: string;
+    standingDirectives?: string;
   },
 ): string;
 export function generateTaskAssignmentInbox(
@@ -854,6 +1046,7 @@ export function generateTaskAssignmentInbox(
   taskDescription: string,
   options?: {
     approvedContextSection?: string;
+    standingDirectives?: string;
   },
 ): string;
 export function generateTaskAssignmentInbox(
@@ -862,9 +1055,11 @@ export function generateTaskAssignmentInbox(
   taskOrId: TeamTask | string,
   taskDescriptionArg?: string | {
     approvedContextSection?: string;
+    standingDirectives?: string;
   },
   optionsArg: {
     approvedContextSection?: string;
+    standingDirectives?: string;
   } = {},
 ): string {
   const options = typeof taskDescriptionArg === "string"
@@ -875,6 +1070,15 @@ export function generateTaskAssignmentInbox(
     : taskOrId;
   const taskId = task.id;
   const taskDescription = task.description;
+  const handedOffClaim = typeof taskOrId !== "string"
+    && taskOrId.status === "in_progress"
+    && taskOrId.claim?.owner === workerName
+    ? taskOrId.claim
+    : undefined;
+  const claimInstruction = handedOffClaim && typeof taskOrId !== "string"
+    ? `The leader already claimed this task for you. Do NOT re-claim it. Use the current handoff: \`claim_token: "${handedOffClaim.token}"\`, \`version: ${taskOrId.version}\`, \`leased_until: "${handedOffClaim.leased_until}"\`. Include this \`claim_token\` in lifecycle transitions and rollback. If the lease has expired or the task file no longer matches, stop and ask the leader for a current assignment.`
+    : "Request a claim via CLI interop (`omx team api claim-task --json`)";
+
   const workerGoalSection = typeof taskOrId === "string"
     ? ""
     : renderTeamWorkerGoalInstruction({
@@ -891,8 +1095,13 @@ export function generateTaskAssignmentInbox(
         }],
       });
   const delegationSection = renderDelegationContracts([task as TeamTask]);
+  const coordinationGateSection = renderTeamCoordinationGate();
+  const coordinationSection = renderCoordinationProtocols([task as TeamTask]);
   const approvedContextSection = options.approvedContextSection
     ? `\n## Approved Handoff Context\n\n${options.approvedContextSection}\n`
+    : "";
+  const standingDirectivesSection = options.standingDirectives
+    ? `\n## Standing project directives (override the task description above)\n\n${options.standingDirectives}\n`
     : "";
 
   return `# New Task Assignment
@@ -903,14 +1112,15 @@ export function generateTaskAssignmentInbox(
 ## Task Description
 
 ${taskDescription}
-${approvedContextSection}
+${standingDirectivesSection}${approvedContextSection}
 ${workerGoalSection}
 ## Instructions
 
 1. Resolve canonical team state root and read the task file at \`<team_state_root>/team/${teamName}/tasks/task-${taskId}.json\`
 2. Task id format:
    - State/MCP APIs use \`task_id: "${taskId}"\` (not \`"task-${taskId}"\`).
-3. Request a claim via CLI interop (\`omx team api claim-task --json\`)
+3. ${claimInstruction}
+   ${TASK_LEASE_INSTRUCTIONS}
 4. Complete the work
 5. After completing work, commit your changes before reporting completion:
    \`git add -A && git commit -m "task: <task-subject>"\`
@@ -919,6 +1129,8 @@ ${workerGoalSection}
 7. Use \`omx team api release-task-claim --json\` only for rollback to \`pending\`
 8. Write \`{"state": "idle", "updated_at": "<current ISO timestamp>"}\` to your status file
 
+${coordinationGateSection}
+${coordinationSection}
 ${delegationSection}
 ${buildVerificationSection(taskDescription)}
 `;
@@ -1049,14 +1261,10 @@ export function buildLeaderMailboxTriggerDirective(
     "mailbox",
     "leader-fixed.json",
   );
-  if (teamStateRoot !== ".omx/state") {
-    return {
-      intent: "pending-mailbox-review",
-      text: `Read ${mailboxPath}; new msg from ${fromWorker}. Review it; decide next step.`,
-    };
-  }
+  // A queued nudge may be read after shutdown removes the team's mailbox.
+  // Keep terminal handling in the notice itself, not in the deleted state.
   return {
     intent: "pending-mailbox-review",
-    text: `Read ${mailboxPath}; ${fromWorker} sent a new message. Review it and decide the next concrete step.`,
+    text: `Read ${mailboxPath}; msg from ${fromWorker}. Team gone: ignore stale notice; don't ask user or restart. Otherwise review; decide next step.`,
   };
 }

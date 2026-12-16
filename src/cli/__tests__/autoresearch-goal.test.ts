@@ -183,8 +183,44 @@ describe('cli/autoresearch-goal', () => {
     });
   });
 
-  it('requires matching complete Codex goal proof for completion', async () => {
+  it('prints explicit terminal cleanup after successful completion without claiming hidden clear', async () => {
     await withCwd(async () => {
+      await capture(() => autoresearchGoalCommand([
+          'create',
+          '--topic', 'Cleanup guidance',
+          '--rubric', 'Professor critic requires a pass.',
+        ]));
+        await capture(() => autoresearchGoalCommand([
+          'verdict',
+          '--slug', 'cleanup-guidance',
+          '--verdict', 'pass',
+          '--evidence', 'critic approved',
+        ]));
+
+        const objective = [
+          'Autoresearch goal: Cleanup guidance',
+          '',
+          'Research methodology / professor-critic rubric:',
+          'Professor critic requires a pass.',
+          '',
+          'Completion gate: record a passing professor-critic verdict with omx autoresearch-goal verdict --slug cleanup-guidance --verdict pass --evidence "<critic artifact/evidence>". After the objective audit passes, call update_goal({status: "complete"}), call get_goal again, then run omx autoresearch-goal complete --slug cleanup-guidance --codex-goal-json "<fresh get_goal JSON or path>".',
+        ].join('\n');
+        const completed = await capture(() => autoresearchGoalCommand([
+          'complete',
+          '--slug', 'cleanup-guidance',
+          '--codex-goal-json', JSON.stringify({ goal: { objective, status: 'complete' } }),
+        ]));
+
+        const output = completed.stdout.join('\n');
+        assert.equal(completed.exitCode, undefined);
+        assert.match(output, /Terminal next step for another goal in this same Codex thread\/session: run \/goal clear/);
+        assert.match(output, /OMX shell commands and hooks do not call \/goal clear or hidden thread\/goal\/clear routes/);
+        assert.doesNotMatch(output, /cleared Codex goal state/i);
+    });
+  });
+
+  it('requires matching complete Codex goal proof for completion', async () => {
+    await withCwd(async (cwd) => {
       await capture(() => autoresearchGoalCommand([
         'create',
         '--topic', 'Research goal snapshots',
@@ -209,6 +245,31 @@ describe('cli/autoresearch-goal', () => {
       assert.equal(incomplete.exitCode, 1);
       assert.match(incomplete.stderr.join('\n'), /objective mismatch/);
       assert.match(incomplete.stderr.join('\n'), /not complete/);
+
+      const mismatched = await capture(() => autoresearchGoalCommand([
+        'complete',
+        '--slug', 'research-goal-snapshots',
+        '--codex-goal-json', '{"goal":{"objective":"Autoresearch goal: Different completed mission","status":"complete"}}',
+      ]));
+
+      assert.equal(mismatched.exitCode, 1);
+      assert.match(mismatched.stderr.join('\n'), /objective mismatch/);
+
+      const completion = JSON.parse(
+        await readFile(join(cwd, '.omx/goals/autoresearch/research-goal-snapshots/completion.json'), 'utf-8'),
+      ) as {
+        verdict: string;
+        passed: boolean;
+        codex_goal_reconciliation?: unknown;
+      };
+      assert.equal(completion.verdict, 'pass');
+      assert.equal(completion.passed, true);
+      assert.equal(completion.codex_goal_reconciliation, undefined);
+
+      const mission = JSON.parse(
+        await readFile(join(cwd, '.omx/goals/autoresearch/research-goal-snapshots/mission.json'), 'utf-8'),
+      ) as { status: string };
+      assert.equal(mission.status, 'passed');
     });
   });
 });

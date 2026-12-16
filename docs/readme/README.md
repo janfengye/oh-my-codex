@@ -38,6 +38,7 @@ The repository root keeps only the canonical `README.md` so the top level stays 
 | 简体中文            | [README.zh.md](./README.zh.md)       |
 | Українська          | [README.uk.md](./README.uk.md)       |
 | 繁體中文            | [README.zh-TW.md](./README.zh-TW.md) |
+| Bahasa Indonesia    | [README.id.md](./README.id.md)       |
 
 ## Maintenance rules
 
@@ -46,6 +47,7 @@ The repository root keeps only the canonical `README.md` so the top level stays 
 * Keep the language list synchronized between the canonical README and each localized variant.
 * Keep relative links valid from `docs/readme/`.
 * Prefer updating existing translations instead of introducing duplicate files or alternate naming schemes.
+* Preserve the plugin-mode AGENTS contract from the canonical README: persistent scope `AGENTS.md` is durable orchestration guidance, and session-scoped AGENTS files only add runtime overlays.
 
 ## Related docs
 

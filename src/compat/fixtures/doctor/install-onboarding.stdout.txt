@@ -9,13 +9,19 @@ Resolved setup scope: user
   [OK] Codex home: <CODEX_HOME>
   [!!] Config: config.toml exists but no OMX entries yet (expected before first setup; run "omx setup --force" once)
   [OK] Native hooks: hooks.json not found yet (expected before first setup)
-  [OK] Explore routing: enabled by default
-  [OK] Lore commit guard: enabled by default
+  [OK] Native hook dist smoke: installed dist/scripts/codex-native-hook.js parsed and accepted a minimal UserPromptSubmit payload
+  [OK] Explore routing: deprecated by default
+  [OK] Lore commit guard: disabled by default
   [!!] Prompts: prompts directory not found
   [!!] Skills: skills directory not found
+  [SPARK_ROUTING_STATUS]
+  [NATIVE_AGENT_CONFIG_STATUS]
   [OK] Legacy skill roots: no ~/.agents/skills overlap detected
   [!!] AGENTS.md: not found in <CODEX_HOME>/AGENTS.md (run omx setup --scope user)
   [!!] State dir: <REPO_STATE_DIR> (not created yet)
+  [OK] State root/session binding: src=cwd-default ptr=absent fix=relaunch selected_session_json=session.json
+  [OK] Repo artifact ownership: repo-local .omx/.beads artifacts are writable by the current user
+  [OK] Credential provenance: user scope launches read credentials from the default Codex home
   [OK] MCP Servers: 1 user-managed MCP server(s) preserved; first-party OMX MCP omitted by default
   [OK] Prompt triage: config: enabled (default)
 

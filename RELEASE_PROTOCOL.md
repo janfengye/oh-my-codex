@@ -76,12 +76,24 @@ Before merging to `main` or tagging:
 1. Merge the verified candidate to `main`.
 2. Wait for `main` CI green.
 3. Create/push the annotated tag only after release collateral is complete.
-4. Wait for the tag-triggered release workflow to pass.
+4. Wait for the tag-triggered release workflow to pass. It verifies the native
+   asset bundle and packed install before publishing the GitHub Release, then
+   checks runtime hydration from the public release URL.
 5. Verify:
    - GitHub release exists and is non-draft/non-prerelease.
    - Native assets and manifest are attached.
    - `npm view oh-my-codex version` returns the release version.
-6. Fast-forward `dev` to the shipped `main` commit and wait for final `dev` CI green.
+6. Fast-forward `dev` to the shipped `main` commit and wait for final shipped-commit `dev` CI green.
+7. Immediately bump `dev` package/plugin/Cargo metadata to the next development base version (for example, after publishing `v0.18.17`, commit `0.18.18` on `dev`) so dev installs display as `v<next>-dev-<revision>` instead of sharing the just-published stable base.
+
+For npm trusted publishing, dispatch the `CI` workflow on `main` with the
+immutable `release_tag` and its full peeled `release_sha`. The publish job waits
+for candidate CI evidence: when the dispatch SHA is the candidate, its own
+`CI Status` must pass and its CI jobs must not have failed or been cancelled;
+for a historical tag, a completed successful `CI` main push run and its
+`CI Status` must both belong to that exact SHA. If the evidence is absent or
+unavailable, publishing stops. The tag, checked-out commit, and provided SHA
+must still match, and the tag must remain an ancestor of `main`.
 
 ## 6. Post-publish corrections
 
@@ -97,7 +109,7 @@ If release notes are found incomplete after npm publish:
 
 A release is complete only when all are true:
 
-- `main`, `dev`, and the release tag point to the intended shipped commit, or any deliberate post-publish docs-only divergence is documented.
+- `main` and the release tag point to the intended shipped commit, and `dev` either still points to that shipped commit or contains only documented post-publish corrections plus the next development base-version bump.
 - GitHub release workflow is green.
 - npm shows the expected version.
 - GitHub release body accurately summarizes the full compare range.

@@ -2,7 +2,2477 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.23.0] - 2026-12-16
+
+### Added
+
+- Shared AGENTS.md ownership classifier and versioned per-section guidance records (`schemaVersion`, `generatorVersion`, `scope`, `managedSections`) replace the legacy v1 single-digest baseline; setup refresh, uninstall verification/removal, and read-only `omx guidance inspect` all use the shared classifier and change plan, and inspect reports source `ownership`/`ownershipRecord` status and diagnostics without writing (#4611).
+
+### Fixed
+
+- AGENTS.md boundary classification, user policy extraction, digest boundary lookup, and managed-block upsert ignore marker examples inside fenced Markdown code blocks, so documented `<!-- OMX:AGENTS:START -->` examples no longer trigger malformed/duplicate delimiter reports or cause setup/uninstall to target fenced examples (#4615).
+- The shared AGENTS.md classifier also masks marker examples in Markdown indented code blocks (4+ spaces or a tab), so documented examples are no longer classified as live OMX boundaries by inspect, setup, or managed-block upsert (#4619).
+- HUD prompt-submit reconciliation resolves `hud-reconcile.lock` under the selected state root (`OMX_ROOT` / `OMX_STATE_ROOT` / `OMX_TEAM_STATE_ROOT`) instead of always `<cwd>/.omx/state`, preventing contention between isolated state roots and avoiding materializing an unselected state directory (#4614).
+- HUD launch and reconcile forward every configured root override (`OMX_ROOT`, `OMX_STATE_ROOT`, `OMX_TEAM_STATE_ROOT`) verbatim instead of selecting only one, so downstream consumers such as the notify-fallback watcher keep their configured runtime root (#4620).
+- Legacy single-digest `{version: 1, sha256}` AGENTS.md guidance records from `<= 0.22.73` remain accepted at read/parse time (scoped to the owning path scope), so untouched generated files do not conflict on setup refresh, get skipped by uninstall, or report `ownership-record-invalid`; the next setup refresh rewrites them into the versioned per-section schema (#4618).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.73...v0.23.0
+
+## [0.22.73] - 2026-12-16
+
+### Changed
+
+- HUD authority state uses the selected state root for its fingerprint, cooldown/lock, and watcher idle checks, preventing isolated state roots sharing a checkout from contending and avoiding materializing authority files under the unselected cwd root (#4612).
+- AGENTS.md ownership checks recognize versioned generated files from stable machine markers and matching versioned guidance baselines while retaining the legacy English heading contract for older files; doctor and setup pass the versioned baseline record when available (#4613).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.72...v0.22.73
+
+## [0.22.72] - 2026-12-16
+
+### Changed
+
+- Uninstall clears the stored AGENTS.md guidance baseline whenever it removes or rewrites managed AGENTS.md content, so a later setup does not treat preserved user guidance as a local managed edit (#4606).
+- Uninstall skips rewriting edited OMX-managed AGENTS.md content when its digest no longer matches the recorded baseline (#4608).
+- AGENTS.md discovery wording and inline Team clauses render from template inputs and plugin-scope option fragments (#4607).
+
+### Fixed
+
+- Question composer avoids injecting answers into the shared composer, preventing shared composer answer collisions (#4605).
+- HUD reads canonical team phase from the selected state root instead of the default cwd/env root, so descendant shadow phase files cannot override roster/status state (#4609).
+
+### Contributors
+
+Thanks to @iqdoctor and @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.71...v0.22.72
+
+## [0.22.71] - 2026-12-16
+
+### Changed
+
+- Setup records the AGENTS.md guidance baseline even when refresh finds the file unchanged, so later edits are tracked against the current content (#4599).
+- Setup re-checks the planned AGENTS.md snapshot before moving, backing up, or writing managed and default guidance, preserving edits made during refresh, overwrite prompts, or backups (#4600).
+- The AGENTS.md template renderer supports inline `OMX:OPTION:<id>:ELSE` alternate bodies so Team clauses render from template fragments (#4602).
+- HUD resolves runtime state scope from one canonical session binding snapshot shared with session metadata and layout projection (#4603).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.70...v0.22.71
+
+## [0.22.70] - 2026-12-15
+
+### Changed
+
+- Setup and agents-init preserve locally edited managed AGENTS.md regions and inline user policy blocks across refreshes, validate AGENTS.md references before rendering, and derive root guidance from persisted setup capabilities (#4582, #4587, #4592, #4597).
+- Forced guidance refresh backs up edited managed regions first, and managed-region conflicts now have a backup recovery path documented in troubleshooting (#4589, #4590).
+- Guidance refresh preserves AGENTS.md when user policy boundaries are malformed, resolves the session overlay under the configured state root, and refreshes the explicit model block when Team mode is disabled (#4584, #4586, #4588).
+- Guidance rejects Team workflow references when Team is disabled and resolves team worker artifacts under the configured state root (#4596, #4598).
+- Doctor shares malformed managed AGENTS.md boundary diagnostics with setup and uninstall, and plugin-mode AGENTS.md defaults skip byte-for-byte instead of overwriting malformed managed boundaries (#4594).
+- HUD reuses the leader-owner probe while pane layout is stable and reuses pane snapshots for session attachment and owner liveness (#4585, #4591, #4593).
+
+### Fixed
+
+- Owned HUD watchers now require a canonical leader pane id and never run without one; detached launches capture the leader pane id before creating the HUD pane (#4323; fixes #4320).
+
+### Documentation
+
+- Documented AGENTS.md managed-region conflict backup recovery and updated README guidance for user policy boundaries (#4589).
+- Added a reproduction and tmux caller map for hook SDK composer submission failures (#4479).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.69...v0.22.70
+
+## [0.22.69] - 2026-12-15
+
+### Added
+
+- Read-only `omx guidance inspect` for AGENTS.md guidance sources, managed duplicates, channel totals, and marker/policy/model-boundary diagnostics (#4529, #4530, #4536, #4541, #4547, #4548, #4553, #4556, #4559, #4560, #4568, #4569, #4571, #4573, #4580, #4581).
+
+### Changed
+
+- AGENTS.md guidance lifecycle preserves user and manual content across setup, uninstall, doctor, and agents-init, validates shared fragments and targets, and reports duplicate, misplaced, malformed, fenced, or quoted markers without changing ownership precedence (#4526, #4527, #4528, #4531, #4534, #4535, #4540, #4544, #4546, #4549, #4554, #4555, #4561, #4562, #4572, #4577).
+- Code-review follow-through is bounded to four active-session PR review slots and reviewer lanes are reused for authorized repairs (#4503, #4550); ralplan revisions reuse the Planner lane (#4494).
+- HUD frame rendering and session/mode/Git discovery share cached observations, skip noncanonical detail reads, and back off failed resize repairs (#4477, #4478, #4480-#4483, #4490, #4492-#4493, #4495-#4499, #4502, #4504-#4505, #4508-#4513, #4515-#4516, #4518, #4532, #4539, #4542, #4545, #4552); HUD authority ticks fingerprint the resolved Team state root (#4579).
+- Supervision targets one exact active OMX session and clarifies sampling, publishing, and polling flags (#4488, #4489); Darwin helper startup is separated from request deadlines (#4474).
+- Updated serde_json to 1.0.157, serde to 1.0.230, and @types/node to 26.6.12 (#4557, #4558, #4563).
+
+### Fixed
+
+- Session resume recognizes symlinked session directories (#4470); scoped Chinese and Japanese goal routing follows the CJK counting fix (#4471); CLI cleans retained dead detached leaders when tmux clears `pane_pid` (#4566).
+- Doctor explains when setup preserves agent files without model fields (#4500); uninstall retains explicit user policy (#4526, #4577); Team opt-out refresh preserves local AGENTS guidance and native delegation wording stays independent of Team wording (#4531, #4534).
+- Shared worker guidance preserves user rules referencing shadowed skills, Markdown example indentation, inline overlay examples, and fenced examples, reports duplicate managed guidance, and preserves policy quoting its closing marker (#4527, #4535, #4546, #4549, #4554, #4562, #4576); model-table refresh preserves CRLF line endings (#4581).
+- Template leader and worker escalation rules are stated once (#4476); HUD watcher polling state is documented separately from authority files (#4485).
+
+### Documentation / CI
+
+- Replaced `pull_request_target` metadata workflows with isolated permissionless PR checks and size labeling (#4570).
+- Expanded real-tmux composer, question, notification, and hook tests; isolated CLI and HUD fixtures; exercised Darwin mode-lease stress; synchronized HUD watchdog reconciliation (#4472, #4473, #4475, #4484, #4491, #4501, #4507, #4514, #4517, #4533, #4538, #4543, #4564, #4575).
+
+### Contributors
+
+Thanks to @dependabot, @ev78394, @iqdoctor, @wangxingzhen, and @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.68...v0.22.69
+
+## [0.22.68] - Original target date: 2026-12-13
+
+### Fixed
+
+- `omx mission` skips leading HTML comment blocks, including multiline and adjacent blocks (#4463, #4465; fixes #4462).
+- Run-state no longer leaks a stale `lifecycle_outcome` into an active run (#4466).
+- URL reader preserves the logical `final_url` and resolves each redirect hop once (#4467).
+
+### Documentation
+
+- The code-review skill binds PR reviews to the reviewed head SHA and tracks follow-up during the active session (#4402).
+
+### Contributors
+
+Thanks to @nurlanmnn, @Yeachan-Heo, @xqnode, @xiaobai-Lethe, and @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.67...v0.22.68
+
+## [0.22.67] - 2026-12-12
+
+### Changed
+
+- GPT-6.3 Astra is the built-in frontier model for Planner, Architect, and Critic. GPT-6.2 Astra remains available as an explicit model choice. See [frontier model compatibility](./docs/reference/omx-config-schema-routing.md#frontier-model-compatibility) for older Codex clients.
+
+### Added
+
+- Per-turn session execution profiling, including tool-call counts and tool time (#4289).
+
+### Fixed
+
+- Session search honors `--context 0` without substituting the default context length (#4457).
+- Session search and friction match the current directory exactly instead of including sibling path prefixes; explicit project fragments retain substring matching (#4460).
+- The concurrent MDM test fixture uses four exclusive capture slots without changing the exact-four invariant (#4458).
+
+### Contributors
+
+Thanks to @hiSandog, @Oscar-Williams, @ev78394, and @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.66...v0.22.67
+
+## [0.22.66] - 2026-12-12
+
+### Fixed
+
+- Task sizing and team decomposition now count Han, Hiragana, and Katakana characters individually, preserving embedded Latin words ([#4456](https://github.com/Yeachan-Heo/oh-my-codex/pull/4456)). Korean and other non-CJK tokens retain whitespace-based counting. Triage routing is unchanged.
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.65...v0.22.66
+
+## [0.22.65] - 2026-12-12
+
+Patch release includes Desktop OMX hook dispatch, native child reopen preservation, and HTML entity decoding fixes.
+
+### Fixed
+
+- **FIX(HOOKS): DISPATCH DESKTOP OMX HOOKS AND PRESERVE NATIVE CHILD REOPEN (#4445):** Native OMX plugin dispatches hooks from Desktop standalone Codex chats with workspace pointer validation; saved child subagent records are restored and resumed correctly across Codex mode transitions. Contributor: @ev78394.
+- **FIX(URL-READER): DECODE HTML ENTITIES ONLY ONCE (#4452):** HTML entity decoding no longer applies multiple passes, fixing duplicated entity sequences like `&amp;lt;` shown as `<` instead of `&lt;`. First contribution: @cleoanka.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.64...v0.22.65
+
+## [0.22.64] - 2026-12-12
+
+Patch release includes question-prompt return targeting, a single plugin-mode AGENTS.md confirmation, an npm publish CI gate, and smoke-test docs.
+
+### Fixed
+
+- **FIX(QUESTION): PREFER HUD LEADER RETURN PANE (#4447):** Question prompts return to and size against the HUD leader pane when no explicit return pane is set; explicit `OMX_QUESTION_RETURN_PANE` overrides still win. Contributor: @iqdoctor.
+- **FIX(CLI): DEDUPLICATE PLUGIN AGENTS.MD CONFIRMATION (#4448):** Plugin-mode `omx setup`/`omx update` asks once before replacing changed AGENTS.md defaults instead of asking twice; fixes #4446. Contributor: @iqdoctor.
+
+### Changed
+
+- **CI(NPM): VERIFY EXACT RELEASE CANDIDATE BEFORE TRUSTED PUBLISH (#4436):** npm trusted publishing now requires passing CI evidence for the exact release tag and commit, and is skipped if that verification fails. Contributor: @wufei-png.
+- **DOCS: CLARIFY STATE ISOLATION FOR OMX EXEC SMOKE TESTS (#4440):** Troubleshooting documents an isolated `omx exec` smoke test with a fresh `OMX_ROOT`, avoiding `session_pointer_owner_conflict` when another session owns the state root. Contributor: @ev78394.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.63...v0.22.64
+
+## [0.22.63] - 2026-12-10
+
+Patch release includes runtime performance improvements, CLI cleanup, and test portability fixes.
+
+### Changed
+
+- **PERF(RUNTIME): AVOID REDUNDANT PERSISTENCE FOR DISPATCH RECORD READS (#4430):** `omx team monitor` avoids redundant persistence store accesses when reading dispatch records for the same session. Contributor: @wufei-png.
+- **REFACTOR(CLI): REMOVE UNUSED PROJECT RUNTIME AUTH WRITEBACK (#4432):** Project launch cleanup no longer creates the project `.codex` directory or scans the runtime home for an empty auth allowlist; credentials still never reach the project. Contributor: @wufei-png.
+
+### Fixed
+
+- **TEST(CLI): MAKE THE STOP HOOK EXIT FIXTURE PORTABLE (#4433):** Stop hook exit fixtures now work correctly on systems with non-standard shell configurations. Contributor: @wufei-png.
+- **TEST(TEAM): AWAIT CONCURRENT MAILBOX SENDS BEFORE CLEANUP (#4434):** Team tests now await all concurrent mailbox sends before cleanup to prevent test flakiness. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.62...v0.22.63
+
+## [0.22.62] - 2026-12-10
+
+Patch release includes multiline value handling in top-level TOML string helpers.
+
+### Fixed
+
+- **FIX(UTILS): HANDLE MULTILINE VALUES IN TOP-LEVEL TOML STRING HELPERS (#4428):** Replacing an existing triple-quoted top-level value (for example developer_instructions or model) in config.toml no longer leaves orphaned body lines that corrupt the file; reading such values matches TOML.parse, including U+2028/U+2029 characters. First contribution: @xiaobai-Lethe.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.61...v0.22.62
+
+## [0.22.61] - 2026-12-10
+
+Patch release includes terminal reconciliation in monitor timings, packed install verification before GitHub release publication, and Node bridge regressions on Rust runtime changes.
+
+### Fixed
+
+- **FIX(TEAM): INCLUDE TERMINAL RECONCILIATION IN MONITOR TIMINGS (#4423):** `omx team monitor` total_ms and list_tasks_ms now include the final task/membership barrier, terminal event reconciliation and receipt read. Contributor: @wufei-png.
+
+### Changed
+
+- **CI(RELEASE): VERIFY PACKED INSTALL BEFORE PUBLISHING GITHUB RELEASES (#4426):** The release workflow now runs the packed global install smoke against the verified asset bundle before the GitHub Release becomes public; publish is the only job with contents: write. Contributor: @wufei-png.
+- **CI: RUN NODE BRIDGE REGRESSIONS ON RUST RUNTIME CHANGES (#4424):** CI now includes Node bridge regression tests when runtime components change. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.60...v0.22.61
+
+## [0.22.60] - 2026-12-10
+
+Patch release includes preserve newer delivery receipts across monitor polls.
+
+### Fixed
+
+- **FIX(TEAM): PRESERVE NEWER DELIVERY RECEIPTS ACROSS MONITOR POLLS (#4417):** `omx team monitor` no longer loses a worker's delivery receipt when overlapping monitor polls integrate the same worker, so delivered commits are not retried and the team does not stall in `team-fix`. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.59...v0.22.60
+
+## [0.22.59] - 2026-12-10
+
+Patch release includes plugin state locking simplification.
+
+### Fixed
+
+- **REFACTOR(HOOKS): SIMPLIFY PLUGIN STATE LOCKING (#4389):** `omx setup` plugin state mutations use the existing sync cross-process lock, dropping the async lock variant while restoring the subagent tracker ownership check and full write before publish. Follow-up to #4359; addresses #3491. Contributor: @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.58...v0.22.59
+
+## [0.22.58] - 2026-12-09
+
+Patch release includes team awaiter cursor preservation and Node test force-exit fixes.
+
+### Fixed
+
+- **FIX(TEAM): PRESERVE THE EMPTY CURSOR WHEN AWAITING THE FIRST EVENT (#4415):** `omx team await` on an empty event log no longer skips the first wakeable event and times out with that event's id as the cursor. Contributor: @wufei-png.
+- **FIX(TEST): WAIT FOR COMPLETED NODE TEST RESULTS BEFORE REPORTING SUCCESS (#4416):** The force-exit test runner now uses Node's --test-force-exit and the real exit status instead of TAP heuristics, so a later failing assertion can no longer be reported as success. OMX_NODE_TEST_FORCE_EXIT_GRACE_MS is removed. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.57...v0.22.58
+
+## [0.22.57] - 2026-12-09
+
+Patch release includes ultragoal steer target goal ID support.
+
+### Fixed
+
+- **FIX(ULTRAGOAL): ACCEPT --TARGET-GOAL-IDS IN STEER (#4411):** `omx ultragoal steer --target-goal-ids a,b` now works as advertised in its usage, behaving like directive JSON targetGoalIds; every id is kept and an unknown id rejects the whole mutation by id. Contributor: @imssurya (first contribution).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.56...v0.22.57
+
+## [0.22.56] - 2026-12-09
+
+Patch release includes IPv4-in-IPv6 loopback screening and TOML surrogate escape preservation.
+
+### Fixed
+
+- **FIX(URL-READER): SCREEN EVERY IPV4-EMBEDDING IPV6 FORM BY ITS IPV4 ADDRESS (#4408):** `omx url read` now blocks loopback/private/metadata targets wrapped as IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::a.b.c.d) and RFC 6145 IPv4-translatable (::ffff:0:a.b.c.d) IPv6 addresses. Contributor: @doufuchuan.
+- **FIX(UTILS): KEEP SURROGATE ESCAPES VERBATIM WHEN READING TOP-LEVEL TOML STRINGS (#4407):** \\uD800-\\uDFFF escapes are no longer decoded into lone surrogates that would silently become U+FFFD on write. Contributor: @doufuchuan.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.55...v0.22.56
+
+## [0.22.55] - 2026-12-09
+
+Patch release includes separate host-wide and per-session supervision report sections.
+
+### Fixed
+
+- **FIX(SUPERVISION): SEPARATE HOST-WIDE AND PER-SESSION REPORT SECTIONS (#4404):** `omx supervision` report.md now gives each active session its own section, runs host-wide process/tmux checks once in a labelled host-wide section instead of repeating them per session, keeps finding fingerprint/dedupe/past-issue details, and keeps session-scoped checks under the selected session in the no-active-session fallback. Fixes #4403, reported by @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.54...v0.22.55
+
+## [0.22.54] - 2026-12-09
+
+Patch release includes project trust preservation across session exits and OMX root ancestors coverage.
+
+### Fixed
+
+- **FIX(CONFIG): PRESERVE PROJECT TRUST ACROSS SESSION EXITS (#4384):** Concurrent sessions no longer lose each other's project/hook trust decisions on exit; the launch trust baseline is kept in the existing seeded-runtime-auth.json manifest and a pre-upgrade runtime without a baseline warns and skips writeback. Contributor: @wufei-png.
+
+### Testing
+
+- **TEST(CLI): COVER MISSING OMX ROOT ANCESTORS FOR RUNTIME SHIM (#4396):** Added tests for coverage of missing OMX root ancestors for runtime shim. Contributor: @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.53...v0.22.54
+
+## [0.22.53] - 2026-12-09
+
+Patch release includes OMX_ROOT directory creation for nested missing parent directories.
+
+### Fixed
+
+- **FIX(RUNTIME): LAUNCH WITH CUSTOM OMX_ROOT NESTED UNDER MISSING DIRECTORIES (#4395):** Launching with a custom OMX_ROOT nested under missing directories no longer fails with ENOENT; the runtime command shim now creates missing ancestors while managed .omx/runtime/bin directories still reject symlinks and non-directories. Fixes #4393, reported by @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.52...v0.22.53
+
+## [0.22.52] - 2026-12-09
+
+Patch release includes terminal task event reconciliation after partial failures and plugin runner cleanup on hook timeouts.
+
+### Fixed
+
+- **FIX(TEAM): TERMINAL TASK EVENTS RECONCILED AFTER PARTIAL FAILURES (#4379):** Team terminal task events are reconciled after partial failures (failed event appends, unreadable event logs, failed snapshot reads/writes, reopen after a failed first append, legacy UUID events), so each terminal task publishes exactly one event and waiters are not stranded. Contributor: @wufei-png.
+- **FIX(HOOK): PLUGIN RUNNER CLEANUP ON TIMEOUT (#4382):** Hook plugin timeouts reap the plugin runner before killing its process group, cleaning up the plugin's owned descendants. Contributor: @wufei-png.
+
+### Maintenance
+
+- **CI: COMPILED NODE TESTS REQUIRE GROUPED MATRIX JOB (#4381):** CI now requires every compiled Node test to belong to a grouped matrix job.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.51...v0.22.52
+
+## [0.22.51] - 2026-12-08
+
+Patch release includes top-level TOML string read escape handling, MCP diagnostics reporting, runtime scoped mailbox indexing, and launch config repair atomicity.
+
+### Fixed
+
+- **FIX(TOML): TOP-LEVEL TOML STRING READS DECODE BASIC-STRING ESCAPES (#4375):** Top-level TOML string reads now decode basic-string escapes (\\, \", \n, \t, \uXXXX etc.) and writes escape control characters, so read/upsert round-trips no longer double-escape values like Windows paths shown by `omx reasoning`/`omx auth`. Contributor: @doufuchuan (first contribution).
+- **FIX(CODE-INTEL): MCP DIAGNOSTICS REPORT BACKEND FAILURES (#4377):** Code-intel MCP diagnostics now report backend failures (tsc/LSP errors) instead of silently returning empty diagnostics. Contributor: @wufei-png.
+- **FIX(RUNTIME): SCOPED MAILBOX HISTORY INDEXING (#4378):** omx-runtime indexes scoped mailbox history lookups (perf, no behavior change). Contributor: @wufei-png.
+- **FIX(LAUNCH-CONFIG): ATOMIC REPAIR SERIALIZATION AND VALIDATION (#4367):** Launch config repair serializes writes to each Codex config.toml under a lock, recomputes from the current file, validates the baseline and publishes by atomic rename only when a fix remains, so concurrent model/MCP/trust edits are no longer erased; setup and uninstall use the same lock. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.50...v0.22.51
+
+## [0.22.50] - 2026-12-08
+
+Patch release includes runProcessTreeWithTimeout refinement, agent role resolution in ask, and task dependency validation.
+
+### Fixed
+
+- **RUNPROCESSTREEWITHTIMEOUT WAITS FOR RESIDUAL PROCESS GROUP CLEANUP (#4369):** The `runProcessTreeWithTimeout` function now waits for the residual process group to be cleaned up (TERM-resistant descendants are swept with the configured signal at exit) before resolving, so callers no longer exit leaving live descendants. Contributor: @wufei-png.
+- **FIX(ASK): RESOLVE AGENT ROLES IN PLUGIN INSTALLATIONS (#4370):** `omx ask --agent-prompt` resolves agent roles from plugin installations and scoped Markdown/native overrides, and reports unknown roles or empty/invalid overrides before launching a provider. Contributor: @wufei-png.
+- **FIX(TEAM): VALIDATE TASK DEPENDENCIES BEFORE CREATION (#4371):** Team task creation validates task dependencies (unknown or invalid dependency IDs are rejected) before the task is created. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.49...v0.22.50
+
+## [0.22.49] - 2026-12-08
+
+Patch release includes post-launch cleanup isolation and atomic lifecycle hook dispatch.
+
+### Fixed
+
+- **POST-LAUNCH CLEANUP TEARS DOWN ONLY ITS OWN WATCHERS (#4363):** A finishing launch now tears down only the watchers its own launch started (each launch records its session, launch lineage and process birth identity), so a finishing launch no longer kills the notify-fallback and derived-event watchers of a newer launch that bound the same state directory. Contributor: @wufei-png.
+- **ATOMIC LIFECYCLE HOOK DISPATCH CLAIMS (#4365):** Native lifecycle hook dispatches (session-start, stop, session-end, keyword-detector) are claimed atomically in the cross-process receipt ledger before plugins run, so concurrent deliveries of the same event run plugins once, while different sessions/turns/contexts get independent claims and failed dispatches stay retryable. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.48...v0.22.49
+
+## [0.22.48] - 2026-12-08
+
+Patch release includes atomic temp file + fsync + rename for event log durability.
+
+### Fixed
+
+- **PRESERVE EVENT LOG DURABILITY WITH ATOMIC RENAME (#4362):** omx-runtime now publishes snapshot, dispatch ID ledger, events, mailbox and dispatch JSON via a unique same-directory temp file + fsync + atomic rename, preserving Unix modes, so a failed write can no longer truncate the event log and block Team retry/event replay. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.47...v0.22.48
+
+## [0.22.47] - 2026-12-08
+
+Patch release includes mission resume/rerun validation, team monitor terminal phase atomicity, and Hook Plugin SDK serialization.
+
+### Fixed
+
+- **VALIDATE INPUT PATH ON MISSION RESUME/RERUN (#4357):** The `omx mission resume` and `omx mission rerun` commands now verify the saved absolute input_path and refuse a mismatched input (previously a same-basename file could execute another mission's saved tasks and report success). Summaries without a recorded absolute input_path need a fresh plan. Contributor: @wufei-png.
+- **PUBLISH TERMINAL PHASE AFTER MEMBERSHIP UPDATE (#4358):** Team monitor re-reads tasks and worker membership under the membership barrier before publishing a terminal phase, so a follow-up task added during the worker scan no longer lets runtime-cli exit as complete with pending work. Contributor: @wufei-png.
+- **SERIALIZE HOOK PLUGIN SDK STATE OPERATIONS (#4359):** Hook Plugin SDK state.write/delete/clear are serialized across processes under the per-file lock and published by atomic rename (no lost keys; malformed data.json is rejected instead of overwritten; symlinks rejected; permissions preserved). Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.46...v0.22.47
+
 ## [Unreleased]
+
+
+## [0.22.46] - 2026-12-08
+
+Patch release includes answer settle delay increase and dependency updates.
+
+### Fixed
+
+- **INCREASE ANSWER SETTLE DELAY TO 250MS (#4352):** Question answers now wait 250 ms (was 200 ms) before the named Enter submit, giving more margin over Codex's 120 ms paste-burst window. Contributor: @iqdoctor.
+
+### Changed
+
+- **UPGRADE WINDOWS-SYS TO 0.101.0 (#4353):** Updated windows-sys from 0.61.2 to 0.101.0 in omx-runtime. Contributor: @iqdoctor.
+- **UPGRADE BIOMEJS TO 2.6.10 (#4354):** Updated @biomejs/biome from 2.6.9 to 2.6.10 (dev). Contributor: @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.45...v0.22.46
+
+## [0.22.45] - 2026-12-08
+
+Patch release includes discovery of active OMX supervision sessions.
+
+### Fixed
+
+- **DISCOVER ACTIVE OMX SUPERVISION SESSIONS (#4349):** The `omx supervision` command now discovers live OMX sessions from the centralized project state roots (~/.omx/projects/**/.omx/state/session.json) with recorded-owner liveness, so it works on macOS without /proc and for sessions without a HUD; tmux, process and Session Scout data are only corroboration; conflicting live pointers are excluded instead of falling back to a stale session; host-wide findings are no longer attributed to a stale fallback session. Contributor: @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.44...v0.22.45
+
+## [0.22.44] - 2026-12-07
+
+Patch release includes complete expired notepad entry pruning.
+
+### Fixed
+
+- **PRUNE COMPLETE EXPIRED NOTEPAD ENTRIES (#4346):** The `notepad_prune` function now removes the whole entry (from its timestamp line to the next timestamp), counts each entry once, and keeps free text before the first timestamp plus the Priority and Manual sections untouched. Contributor: @wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.43...v0.22.44
+
+## [0.22.43] - 2026-12-07
+
+Patch release includes ralplan Architect feedback loop refinement.
+
+### Fixed
+
+- **LOOP BACK TO PLANNER ON ARCHITECT ITERATE/REJECT (FIXES #4342) (#4343):** The $ralplan skill now sends the plan back to the Planner when the Architect returns ITERATE or REJECT and then returns it for Architect review, within the same 5-iteration cap; a resumed Ralplan/Autopilot run in that state now revises the plan instead of stalling. Contributor: @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.42...v0.22.43
+
+## [0.22.42] - 2026-12-07
+
+Patch release includes npm prefix preservation and documentation updates.
+
+### Fixed
+
+- **PRESERVE NPM PREFIX IN INSTALL TRANSACTIONS (#4303):** OMX install and update transactions now forward `NPM_CONFIG_PREFIX` and lowercase `npm_config_prefix` environment variables when set, ensuring ownership checks and npm operations target the selected global prefix. Contributor: @iqdoctor.
+
+### Changed
+
+- **ROUTE BULK READ-ONLY GITHUB MCP LOOKUPS THROUGH ONE EXPLORE SUBAGENT PASS IN THE AGENTS TEMPLATES (#4337):** Documentation updated to route bulk read-only GitHub MCP lookups through the explore subagent pass in the AGENTS templates. Contributor: @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.41...v0.22.42
+
+## [0.22.41] - 2026-12-07
+
+Patch release includes performance optimization for stalled HUD turns and auto-nudge behavior.
+
+### Changed
+
+- **EVALUATE EACH STALLED HUD TURN ONCE (#4333):** The notify-fallback watcher no longer re-runs the auto-nudge tmux probes every tick for an idle stalled HUD turn; an unchanged declined turn is re-checked at most once every 60 s, and never again after a nudge was sent. Measured on Linux: ~760 tmux child spawns per minute down to 0 steady, watcher CPU 3.57% -> 0.83%.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.40...v0.22.41
+
+## [0.22.40] - 2026-12-07
+
+Patch release includes question answer submission timing improvements and documentation updates.
+
+### Fixed
+
+- **WAIT BEFORE SUBMITTING RETURNED ANSWERS (#4328):** Question answers are now inserted, then submitted with one named Enter after a 200 ms settle delay so they no longer stay as unsent drafts. Contributor: @iqdoctor.
+
+### Changed
+
+- **KEEP $OH-MY-CODEX LITERAL IN TMUX PROMPTS (#4305):** Documentation updated to keep `$oh-my-codex` literal in tmux prompt examples. Contributor: @iqdoctor.
+- **LIST CARGO AS A PREREQUISITE FOR NPM TEST (#4325):** Documentation updated to list Cargo as a prerequisite for npm test. Contributor: @wufei-png (first contribution).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.39...v0.22.40
+
+## [0.22.39] - 2026-12-06
+
+Patch release includes HUD performance optimization for macOS and Windows ARM64 build support.
+
+### Added
+
+- **ADD WINDOWS ARM64 (AARCH64-PC-WINDOWS-MSVC) BUILD AND PUBLISH OF NATIVE BINARIES (#4297):** Release assets now include Windows ARM64 binaries, expanding platform coverage from 57 to 65 release assets. Contributor: @MugundanMCW.
+
+### Changed
+
+- **SKIP SPAWNING OMX-RUNTIME PROCESS-IDENTITY PROBE ON EVERY HUD TICK ON MACOS (REFS #4215) (#4316):** HUD now caches the per-pid+recorded-identity observation for 30 seconds in the `omx hud --watch` process. All other callers continue to observe fresh identity states, eliminating redundant runtime spawns during active watch mode while keeping the runtime boundary fully visible outside HUD watch.
+- **DROP THE CACHED PROCESS OBSERVATION WHEN THE PID PROBE REPORTS DEAD (REFS #4215) (#4322):** A pid seen dead or unknown is re-observed on its next HUD read, so a reused pid within the 30-second cache window is never classified as the original owner.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.38...v0.22.39
+
+## [0.22.38] - 2026-12-06
+
+Patch release includes runtime binary lookup performance improvement.
+
+### Changed
+
+- **STOP RE-HASHING OMX-RUNTIME ON EVERY RUNTIME BINARY LOOKUP (REFS #4215) (#4315):** OMX runtime now memoizes the verified-binary SHA256 per binary stat identity and expected digest, eliminating redundant full-binary hashes on macOS HUD performance-sensitive paths. The sidecar is still re-read on every call; only the cryptographic hash is cached.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.37...v0.22.38
+
+## [0.22.37] - 2026-12-06
+
+Patch release includes HUD performance optimization for watch mode.
+
+### Changed
+
+- **SKIP REDUNDANT PER-TICK TMUX PROBES IN HUD WATCH MODE (REFS #4215) (#4311):** HUD now caches the hook-health probe for 5 seconds while the pane layout is healthy and unchanged, reducing unnecessary tmux queries in watch mode.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.36...v0.22.37
+
+## [0.22.36] - 2026-12-05
+
+Patch release includes OMX doctor hook conflict detection and HUD authority state improvements.
+
+### Fixed
+
+- **OMX DOCTOR WARNS WHEN OMX-MANAGED HOOKS ARE REGISTERED IN MULTIPLE LOCATIONS (FIXES #4301) (#4302):** `omx doctor` now warns when OMX-managed hooks are registered in both plugin-scoped hooks and the global hooks.json for the same events, recommending `omx setup --plugin`. Foreign hooks and global-only fallback are not flagged.
+
+- **HUD AUTHORITY READS WATCHER IDLE STATE FROM OMX_ROOT STATE DIR (REFS #4215) (#4304):** The HUD authority now reads watcher idle state from the watcher's own state root (OMX_ROOT / OMX_STATE_ROOT, resolved against the session cwd). With a per-run OMX_ROOT, the idle backoff now engages, which cuts HUD CPU from repeated authority spawns.
+- **HUD IDLE BACKOFF ALSO WATCHES THE OMX_ROOT STATE DIR (REFS #4215) (#4307):** When OMX_ROOT / OMX_STATE_ROOT points outside the session cwd, new mode state or team dispatch under that root now lifts the idle backoff immediately instead of waiting up to 60 seconds.
+
+### Changed
+
+- **SUPERVISION PRIVACY AND CODE-REVIEW GUIDANCE (#4296):** Documentation updates for supervision privacy and code-review guidance.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.35...v0.22.36
+## [0.22.35] - 2026-12-02
+
+Patch release includes supervision privacy refinements for redacting sensitive credentials in public issue drafts.
+
+### Fixed
+
+- **BOUND ROLLOUT HEADER READ AND REDACT CREDENTIALS IN ISSUE DRAFTS (FIXES #4234) (#4240):** Supervision issue drafts now redact GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_ prefixes and github_pat_ prefix) and AWS AKIA keys to prevent leaking credentials in public environments. Rollout header reads are also bounded to prevent unbounded memory consumption during payload parsing.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.34...v0.22.35
+
+## [0.22.34] - 2026-12-01
+
+Patch release includes supervision privacy refinements, documentation enhancements, release workflow improvements, and Team demo error handling.
+
+### Fixed
+
+- **REPLACE THE HOME DIRECTORY WITH ~ IN PUBLIC ISSUE DRAFTS (FIXES #4284) (#4286):** Supervision issue drafts now replace the user's home directory path with `~` to prevent leaking full filesystem paths in public environments.
+
+- **RESTRICT PUBLISH ARTIFACT DOWNLOAD AND LET RERUNS RE-UPLOAD THE BUNDLE (FIXES #4278) (#4280):** Release workflow now restricts artifact downloads during publish and supports reruns to re-upload the bundle, preventing stale assets in release artifacts.
+
+- **SURFACE TEAM DEMO CLEANUP ERRORS (#4276):** Team demo cleanup now surfaces errors instead of silently failing, improving visibility into demo lifecycle issues.
+
+### Changed
+
+- **EXPLAIN PERSISTENT STATE-LOCK NAMESPACE RETIREMENT (FIXES #3983) (#4285):** Documentation updated to explain the retirement of persistent state-lock namespaces and migration paths for affected users.
+
+- **REFRESH OMX OPERATOR GUIDES (#4271):** Operator guides refreshed with updated best practices and current tooling recommendations.
+
+- **FIX DEMO 6 MIXED-WORKER QUICK START (#4275):** Demo 6 quick start documentation corrected for mixed-worker deployments.
+
+- **REFRESH PLUGIN SETUP DOCUMENTATION ASSERTIONS (#4277):** Plugin setup documentation updated to reflect current assertion coverage and testing patterns.
+
+### Maintenance
+
+- **RESTORE @TYBYS/WASM-UTIL 0.10.4 IN PACKAGE-LOCK (#4283):** Package lock restored to correct version for `@tybys/wasm-util` without introducing dependency changes.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.33...v0.22.34
+
+## [0.22.33] - 2026-11-30
+
+Patch release includes project-memory directive management, team launch context enhancements, Codex review workflow improvements, and supervision refinements.
+
+### Added
+
+- **PROJECT-MEMORY DIRECTIVE IDS, LIST/REMOVE, EXPIRY, ONE SHARED INJECTOR (FIXES #4231) (#4233):** Project memory now supports directive IDs, list and remove operations, expiry tracking, and a single shared injector for consistent directive management across the project.
+
+- **SHOW CWD/DECOMPOSITION IN LAUNCH SUMMARY AND WARN ON TICKET IDS OUTSIDE A REPO (FIXES #4225) (#4228):** Launch summaries now display the current working directory and decomposition level, with new warnings for ticket IDs found outside the repository boundary.
+
+### Fixed
+
+- **ALLOW BEADS BD COMMANDS MIXED WITH NON-BD SHELL SEGMENTS (#4262):** Beads commands (`bd`) can now be freely mixed with regular shell commands without parser interference or false positives.
+
+- **REPORT HOST-WIDE FINDINGS ONCE ACROSS SESSIONS (FIXES #4263) (#4265):** Supervision findings that apply to the entire host are now reported once globally instead of per-session, reducing noise and improving clarity.
+
+- **INVOKE CODEX AFTER STANDALONE APPROVAL (#4269):** Code review workflow now triggers Codex review invocation after standalone approval for better integration with the review process.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.32...v0.22.33
+
+## [0.22.32] - 2026-11-30
+
+Patch release includes simplified batch code-review skill workflow and narrowed Silver Rule for subagent re-review supervision.
+
+### Fixed
+
+- **SIMPLIFY BATCH CODE-REVIEW WORKFLOW PER #3491 (#4246):** Local scoped review remains the single approval authority; `@codex review` is now an optional trigger. Removed pinning, ledger and trigger machinery; simplified handoff safety by referencing templates/AGENTS.md directly.
+
+- **NARROW THE SILVER RULE TO CLEAN-START REVIEWERS WITH SAME-REVIEWER RE-REVIEW (#4251):** The Silver Rule supervision for automatic re-review on same-reviewer approval now triggers only when the previous reviewer is re-reviewing a clean-start candidate. Removed label-based silver-rule-lane-reuse supervision check and consolidated code-review skill continuation table for cleaner subagent tracking (refs #4250).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.31...v0.22.32
+
+## [0.22.31] - 2026-11-30
+
+Patch release fixes native runtime fallback for `omx update --dev` to prevent upgrade failures when the dev runtime is not cached.
+
+### Fixed
+
+- **BUILD OR FALL BACK TO STABLE NATIVE RUNTIME ON OMX UPDATE --DEV (FIXES #4255) (#4258):** When running `omx update --dev`, the update now builds the native TypeScript and Rust runtime if not cached, or falls back to the stable upstream runtime. Previously, `omx update --dev` on a fresh clone could fail silently without establishing a runtime. The fix runs `buildDevRuntime` after the clone and publishes the binary to the verified native cache, with one log line when cached and no new config, state, or retry machinery.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.30...v0.22.31
+
+## [0.22.30] - 2026-11-29
+
+Patch release includes OMX state isolation per worktree, enhanced supervision tooling, Beads command stabilization, and skill/setup hardening.
+
+### Added
+
+- **OMX SUPERVISION — LIVE-SESSION HEALTH CHECKS AND TRIAGE (REFS #4217) (#4218):** New `omx supervision` command for live-session health checks and triage of active sessions.
+
+- **CODEX-REVIEW-LOOP TO TRIGGER CODEX REVIEWS ON UNREVIEWED PR HEADS (#4235):** New supervision feature to automatically trigger Codex reviews on unreviewed PR heads.
+
+- **ADD --LOW AND --MEDIUM LAUNCHER REASONING FLAGS (#4226):** New launcher flags `--low` and `--medium` for configurable reasoning levels.
+
+### Fixed
+
+- **ISOLATE OMX STATE ROOT PER WORKTREE (#4245):** `omx --worktree=<name>` now resolves `OMX_ROOT` to the worktree path instead of the source checkout, so any number of worktree lanes can run from one repo without colliding on a single session pointer (`session_pointer_owner_conflict`). The worktree's git `info/exclude` gets `.omx/` so OMX state never dirties it. Explicit `OMX_ROOT` / `OMX_STATE_ROOT` still wins. Fixes #4245.
+
+- **HONOR OMX_ROOT/OMX_STATE_ROOT FOR USER-SCOPE SETUP BACKUPS (FIXES #4236) (#4237):** User-scope setup backups now properly honor `OMX_ROOT` and `OMX_STATE_ROOT` environment variables for consistent state management.
+
+- **KEEP BEADS TRACKING SEPARATE FROM PROJECT-FILE PROTECTION (#4253):** Beads tracking is now kept separate from project-file protection to prevent false positives and improve reliability.
+
+- **ALLOW ANY BD INVOCATION IN EVERY PHASE; DROP THE BD PARSER (FIXES #4239) (#4247):** Beads commands are now allowed in all workflow phases with improved tokenization to avoid false positives from punctuation in quoted arguments.
+
+- **WARN WHEN BD OUTPUT IS PIPED INTO A NON-FILTER COMMAND (#4239 FOLLOW-UP) (#4248):** Added warning when Beads output is piped into a non-filter command for better user guidance.
+
+- **DO NOT AUTO-APPROVE BD COMMANDS CONTAINING SHELL SUBSTITUTION (#4249):** Fixed auto-approval logic to reject Beads commands containing shell substitution for safety.
+
+- **BACK OFF AUTHORITY CHILD SPAWNS WHILE CONTROL PLANE IS IDLE (#4219):** HUD authority child spawns now back off during idle periods, reducing resource usage.
+
+- **CHECK ALL ACTIVE SESSIONS WITH CORRECT STATE AUTHORITY (#4223):** Supervision now checks all active sessions with correct state authority to prevent stale session detection.
+
+- **PIN STABLE HOMEBREW NODE IN PLUGIN HOOK LAUNCHER (#4230):** Plugin hook launcher now uses stable Homebrew node version for consistency.
+
+- **REQUIRE FULL LANE REPORTS FOR CUSTOM QUALITY GATES (#4243):** Custom quality gates now require full lane reports for more accurate validation.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.29...v0.22.30
+
+## [0.22.29] - 2026-11-26
+
+Minor release extends Beads command support to every workflow phase and fixes command detection regressions introduced during the stabilization.
+
+### Added
+
+- **ALLOW BEADS COMMANDS IN EVERY WORKFLOW PHASE (#4205):** Closes #4200. Read-only Beads operations (list, ready, show) are now allowed in every phase, not just specific phases. The fix ensures that Beads commands are properly tokenized to avoid false positives from punctuation in quoted arguments (e.g., 'Issue & note').
+
+### Fixed
+
+- **ADDRESS UNRESOLVED CODEX P2S FOR BEADS COMMANDS (#4211):** Fixes integration with Beads metadata by properly detecting Beads commands in all workflow phases while preserving other PreToolUse advisories like destructive-command detection.
+
+- **NORMALIZE EXISTING OUTPUT BEFORE MERGING BEADS ADVISORY (#4212):** Fixes regression where destructive commands in chained shell commands (e.g., 'bd && rm -rf dist') were not being detected. Updated regex matching to work after shell operators (&, ;, |).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.28...v0.22.29
+
+
+- **NATIVE AGENT TOML SAFETY (#4189):** Addresses review findings from #4186. TOML parsing is now more robust, and doctor setup scope is properly limited to prevent unintended side effects.
+
+- **ROUTE IMPLEMENTATION STORIES TO EXECUTOR (#4188):** Fixes autopilot mode by routing implementation stories correctly to the executor.
+
+- **KEEP USER-MODIFIED NATIVE AGENTS UNTOUCHED (#4190):** Fixes #2820 regression. Native agents that have been manually modified by users are now preserved during setup, preventing unexpected overwrites.
+
+- **MODEL REFRESH OWNERSHIP RULE AND TEST ASSERTION (#2820 follow-up):** Restores test assertions and clarifies ownership rules for model refresh operations.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.25...v0.22.26
+
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [Unreleased]
+
+## [0.22.25] - 2026-11-25
+
+Patch release fixes a regression in Autopilot Deep Interview mode that prevented valid questions from being asked when running in exact-session autopilot mode.
+
+### Fixed
+
+- **ALLOW AUTOPILOT DEEP INTERVIEW QUESTIONS (#4182):** Fixes #4183. When running in Autopilot mode with an exact-session `autopilot-state.json` file that lacks the autopilot marker, the mode is now correctly inferred as autopilot, allowing Deep Interview questions to proceed. The fix ensures that Deep Interview questions are not incorrectly blocked when autopilot state is present but the marker is missing, and normalizeSessionId is now properly exported for session identifier handling.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.24...v0.22.25
+
+## [0.22.24] - 2026-11-25
+
+Patch release improves native manifest handling for dev versions by respecting explicit environment overrides, and enhances documentation clarity for workflow runtime prerequisites and template validation checks.
+
+### Fixed
+
+- **NATIVE MANIFEST HYDRATION RESPECTS ENV OVERRIDES FOR DEV VERSIONS (#4179):** Fixes #4166 regression. When OMX runs a dev version, the manifest request is now correctly skipped only when neither `OMX_NATIVE_MANIFEST_URL` nor `OMX_NATIVE_RELEASE_BASE_URL` environment variables are set. If either override is explicitly set, the manifest is loaded as requested, allowing dev builds to work with custom manifest endpoints. Error messages in sparkshell and api were also improved to suggest local builds or binary path overrides for dev versions instead of network reconnection.
+
+### Changed
+
+- **DOCS: CLARIFY WORKFLOW RUNTIME PREREQUISITES (#4176):** Template documentation now clarifies the runtime requirements and expectations for workflow execution, helping users understand setup and execution environment requirements.
+
+- **DOCS: SCOPE TEMPLATE VALIDATION TO APPLICABLE CHECKS (#4178):** Template validation guidance is now scoped to checks that apply in the current context, reducing noise and improving clarity for template maintainers and validators.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.23...v0.22.24
+
+## [0.22.23] - 2026-11-25
+
+Patch release improves the update flow to automatically refresh native agents after package updates, switches the notify fallback watcher to file-system events, removes redundant agent refresh suppression logic, restores rollout replay during reconciliation, and clarifies Team and native model routing in the AGENTS.md templates.
+
+### Fixed
+
+- **OMX UPDATE REFRESHES NATIVE AGENTS AFTER PACKAGE UPDATES (#4167):** Fixes #4166. When OMX packages are updated via npm, the setup command now automatically refreshes native agent TOMLs without requiring manual re-setup. The update hook detects package changes and triggers native agent refresh.
+
+- **NOTIFY FALLBACK WATCHER USES FS.WATCH INSTEAD OF POLLING (#4170):** Improves notify watcher performance by switching from polling to file-system events. The fallback notify watcher now uses `fs.watch()` for more efficient real-time file monitoring when native fsevents are unavailable.
+
+- **REMOVE AGENT REFRESH SUPPRESSION FLAG (#4172):** Removes the `OMX_SKIP_NATIVE_AGENT_REFRESH` environment variable and associated suppression logic, simplifying the native agent refresh flow during updates.
+
+- **REPLAY ROLLOUTS FOUND DURING RECONCILIATION (#4173):** Restores rollout replay functionality during reconciliation. Rollouts that were paused or incomplete are now replayed when their parent task is reconciled.
+
+### Changed
+
+- **DOCS: CLARIFY TEAM AND NATIVE MODEL ROUTING IN AGENTS.MD TEMPLATES (#4174):** Template documentation in AGENTS.md now clarifies how Team executor, native model routing, and agent discovery interact. This helps users understand model tier selection and agent resolution behavior.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.22...v0.22.23
+
+## [0.22.22] - 2026-11-25
+
+Patch release enhances the setup command to refresh stale model, provider, and reasoning pins when configurations change.
+
+### Fixed
+
+- **REFRESH AGENTS WHEN ONLY MODEL CHANGES (#4165):** The setup command now detects and refreshes stale model/provider/reasoning pins while preserving other user edits. Users can keep custom workflows and other configuration intact while updating agent definitions based on the latest model capabilities. Fixes #3919 (partial, option A).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.21...v0.22.22
+
+## [0.22.21] - 2026-11-24
+
+Patch release fixes repeated Stop hook invocations for blocked team workers, ensuring deterministic worker lifecycle management.
+
+### Fixed
+
+- **SUPPRESS REPEATED STOP HOOK FOR BLOCKED TEAM WORKERS (#4162):** Fixes #4156. Team workers in blocked state were triggering repeated Stop hooks due to improper state management. The fix restores correct stateDir handling throughout resolveTeamWorkerStopDecision and adds dedupeStateDir field to TeamWorkerStopDecision.blocked variant.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.20...v0.22.21
+
+## [0.22.20] - 2026-11-24
+
+Patch release maps Homebrew Cellar node paths to stable symlinks to ensure managed codex hooks survive node upgrades.
+
+### Fixed
+
+- **MAP HOMEBREW CELLAR NODE PATHS TO STABLE SYMLINKS (#4155):** Fixes #4153. Homebrew stores node in a version-pinned Cellar path. When persisted in `~/.codex/hooks.json`, hooks break after node upgrades. The `resolveStableNodePath()` helper now detects Homebrew Cellar paths and maps them to stable symlinks, allowing hooks to survive upgrades.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.19...v0.22.20
+
+## [0.22.19] - 2026-11-24
+
+Patch release makes the env tier variables the single source of truth for agent models and prints the exit resume block for resume launches.
+
+### Changed
+
+- **ENV TIER VARS AS SINGLE SOURCE OF TRUTH (#4146):** Fixes #4133, #4149. Behavior change, see migration note below.
+
+### Fixed
+
+- **PRINT EXIT RESUME BLOCK FOR RESUME LAUNCHES (#4144):** Fixes #4060.
+
+### Migration (#4146)
+
+- The `exactModel` pins are removed.
+- `OMX_DEFAULT_FRONTIER_MODEL`, `OMX_DEFAULT_STANDARD_MODEL` and `OMX_DEFAULT_SPARK_MODEL` drive all agents.
+- Defaults: frontier `gpt-6.2-astra` (planner/architect/critic), standard `gpt-6.2-sol`, spark `gpt-6-luna` (explore/style-reviewer/vision).
+- The `config.toml` root `model` no longer affects agent tiers.
+- Re-run `omx setup --force` to regenerate the agent TOML.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.18...v0.22.19
+
+## [0.22.18] - 2026-11-24
+
+Patch release ships the runtime spark/explore resolution fix that was intended for v0.22.17 but was not included in the published v0.22.17 package.
+
+### Fixed
+
+- **MAKE SPARK/EXPLORE RUNTIME RESOLUTION FOLLOW CONFIGURED MODEL (#4138):** Fixes #4133: runtime spark/explore resolution follows the configured main model; planner/architect/researcher astra pins unchanged pending owner decision.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.17...v0.22.18
+
+## [0.22.17] - 2026-11-24
+
+Patch release enhances the ralplan workflow with improved Architect/Critic quality gates, lane reuse strategy, and fixes spark model inversion. See [release notes](docs/release-notes-0.22.17.md) for exact scope and evidence. Note: v0.22.16 was published without code changes; this release ships them.
+
+### Improved
+
+- **RALPLAN RE-REVIEW ARCHITECT/CRITIC/QUALITY-GATE LANE REUSE (#4130, #4131):** Improved ralplan workflow with better Architect/Critic quality gates and enhanced lane reuse strategy, fixing plan review cycle issues (#4129).
+
+### Fixed
+
+- **PREVENT SPARK MODEL INVERSION WHEN CHEAPER FRONTIER MODEL CONFIGURED (#4135):** Fixed setup model table selection logic to only update generated AGENTS.md; runtime spark resolution remains unchanged and is fixed in this release (#4138).
+- **MAKE SPARK/EXPLORE RUNTIME RESOLUTION FOLLOW CONFIGURED MODEL (#4138):** Fixed spark and explore model runtime resolution to respect configured model settings, completing the fix for #4133.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.15...v0.22.17
+
+## [0.22.16] - 2026-11-24
+
+Version bump release containing only package metadata updates. The planned code changes (#4130, #4131, #4129, #4135, #4138) were not included in this release; they ship in v0.22.17 instead.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.15...v0.22.16
+
+## [0.22.15] - 2026-11-22
+
+Patch release improves vision model guidance for CSS advice. See [release notes](docs/release-notes-0.22.15.md) for exact scope and evidence.
+
+### Improved
+
+- **REQUIRE RELIABLE VIEWPORT EVIDENCE FOR CSS ADVICE (#4123):** Vision model styling recommendations now require reliable viewport evidence, preventing CSS advice on components when viewport context cannot be verified. This ensures recommendations reflect the actual rendering environment and reduces false-positive style suggestions.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.14...v0.22.15
+
+## [0.22.14] - 2026-11-22
+
+Patch release ships part A of exit-block improvements and a regression fix. See [release notes](docs/release-notes-0.22.14.md) for exact scope and evidence.
+
+### Fixed
+
+- **EXIT-BLOCK REATTACH SUGGESTION FOR ACTIVE SESSION OWNERS (#4117 Part A):** Exit-block now suggests `tmux attach` or `psmux attach` when a detached session owner is still alive, reducing the need for manual session recovery. Part B (alternative attach paths) remains open. Fixes #4117 (partial).
+- **PRESERVE RESUME HINT FOR COMPLETED FOREGROUND LAUNCHES (#4120):** Fixed a regression from #4118 where the omx resume hint was being dropped for completed foreground launches. Resume hints are now correctly preserved throughout the launch lifecycle. Fixes #4119.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.13...v0.22.14
+
+## [0.22.13] - 2026-11-22
+
+Patch release ships a fix for safely resuming verified OMX session owners. See [release notes](docs/release-notes-0.22.13.md) for exact scope and evidence.
+
+### Fixed
+
+- **SAFELY RESUME VERIFIED OMX SESSION OWNERS (#3965):** Fixed session resumption logic to safely handle verified session owners, preventing dead-pointer issues during session reactivation. Also updated notification fixtures to use the canonical session pointer contract. Fixes #3964.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.12...v0.22.13
+
+## [0.22.12] - 2026-11-21
+
+Patch release ships a fix for recovering quarantined live-pin lock links from JSONL record streams. See [release notes](docs/release-notes-0.22.12.md) for exact scope and evidence.
+
+### Fixed
+
+- **RECOVER QUARANTINED LIVE-PIN LOCK LINKS (#4112):** Fixed deserialization of live-pin tracking data from JSONL streams. Quarantined lock links in team state were not being properly recovered due to incomplete deserialization logic. Lock recovery now correctly processes all stored JSONL records. Fixes #4111.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.11...v0.22.12
+
+## [0.22.11] - 2026-11-18
+
+Patch release ships fixes for preserving custom developer instructions during setup and canonicalizing CODEX_HOME for symlink consistency. See [release notes](docs/release-notes-0.22.11.md) for exact scope and evidence.
+
+### Fixed
+
+- **PRESERVE CUSTOM DEVELOPER_INSTRUCTIONS DURING LEGACY SETUP (#4107):** Legacy setup mode now correctly preserves user-customized `developer_instructions` from existing configurations instead of overwriting them with defaults. Fixes #4105.
+- **CANONICALIZE CODEX_HOME FOR SYMLINK CONSISTENCY (#4108):** Doctor hook and setup logic now canonicalize `CODEX_HOME` paths to handle symlink aliases consistently, ensuring symlinked home directories are treated with uniform trust and identity. Fixes #4106.
+
+### Dependencies
+
+- @biomejs/biome updated from 2.6.6 to 2.6.7 (#4103)
+- @napi-rs/lzma updated from 1.4.1 to 1.4.5 (#4104)
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.10...v0.22.11
+
+## [0.22.10] - 2026-11-17
+
+Patch release ships updated ralplan skill guidance aligned with warn-and-skip runtime policy for unavailable custom gates. See [release notes](docs/release-notes-0.22.10.md) for exact scope and evidence.
+
+### Changed
+
+- **ALIGN RALPLAN CUSTOM-GATE GUIDANCE WITH WARN-AND-SKIP POLICY (#4097):** Ralplan skill guidance now documents that unavailable custom gates are warned about and skipped at runtime, not an error condition. The skill no longer references or requires missing custom gates in its examples or expected workflow paths. Fixes #4096.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.9...v0.22.10
+
+## [0.22.9] - 2026-11-17
+
+Minor release ships updated code-review skill with source-bound continuation and repair receipts. See [release notes](docs/release-notes-0.22.9.md) for exact scope and evidence.
+
+### Added
+
+- **CODE-REVIEW SKILL: SOURCE-BOUND CONTINUATION AND REPAIR RECEIPTS (#4098):** The code-review skill now captures source identity (commit, uncommitted changes, file hashes) in review receipts, tracks scope, requirements, gates, and validation results independently for each review lane, and prevents unverifiable approval of changed source or invalidated evidence. Receipt structure distinguishes fresh review, missing-lane resumption, missing-validation collection, repair re-review, and complete evidence termination cases. Fixes #4095.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.8...v0.22.9
+
+## [0.22.8] - 2026-11-16
+
+Patch release ships critical fixes for team lock recovery and Stop hook stability. The native Stop hook no longer loops on stale team membership locks, preventing Codex API quota exhaustion. See [release notes](docs/release-notes-0.22.8.md) for exact scope and evidence.
+
+### Fixed
+
+- **STOP HOOK STABILITY WITH TEAM LOCK RECOVERY (#4087, #4090):** Stop hook now properly detects `team_lock_recovery_required` errors and terminates cleanly with `continue:false` instead of looping. Stale team membership locks are correctly identified as terminal stops, preventing indefinite continuation attempts that could exhaust the Codex API quota. Fixes #4086.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.7...v0.22.8
+
+## [0.22.7] - 2026-11-15
+
+Patch release ships updated agent guidance: prioritizing complete, maintainable repairs over minimal-diff patches. See [release notes](docs/release-notes-0.22.7.md) for exact scope and evidence.
+
+### Changed
+
+- **PRIORITIZE COMPLETE, MAINTAINABLE REPAIRS IN AGENT GUIDANCE (#4083):** Agent repair guidelines now emphasize choosing complete, correct solutions at natural ownership boundaries instead of minimizing diff size. This aligns agent behavior with maintainability practices: deletion over addition, boundary repair over new layers, and documented mitigations where appropriate. Updated guidance appears in system prompts, agent templates, and skill documentation. Fixes #4082.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.6...v0.22.7
+
+## [0.22.6] - 2026-11-10
+
+Patch release ships three fixes: team lock recovery preservation, cleanup logic that protects active temporary directories, and question terminal state preservation for reliable answer handling. See [release notes](docs/release-notes-0.22.6.md) for exact scope and evidence.
+
+### Fixed
+
+- **PRESERVE SHARED LOCKS DURING RECOVERY (#4075):** Team membership, scaling, task-claim, mailbox, and shared dispatch locks now preserve stale locks and report `team_lock_recovery_required` instead of deleting another operation's replacement lock. After a crash, confirm all users of the lock have stopped before manually removing the reported directory; automatic crash recovery is intentionally disabled.
+- **PRESERVE ACTIVE TEMPORARY DIRECTORIES DURING CLEANUP (#4076):** `omx cleanup` now preserves temporary directories and only reaps orphaned OMX MCP processes. A directory name and modification time do not establish ownership, and matching temporary directories may contain active projects or uncommitted work.
+- **PRESERVE THE FIRST TERMINAL QUESTION STATE (#4077):** A stale question UI, renderer replacement, or timeout handler could overwrite an accepted answer or report it as a failure. Question state transitions are now serialized and the first terminal state is preserved across API, UI, error, and supersede paths. Only the winning answer runs answer side effects; terminal records survive late submissions and cancellation.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.5...v0.22.6
+
+## [0.22.5] - 2026-11-09
+
+Patch release ships two critical team runtime safety improvements: fail-closed task-read error handling and memory/secrets/API preservation across state mutations. See [release notes](docs/release-notes-0.22.5.md) for exact scope and evidence.
+
+### Fixed
+
+- **FAIL CLOSED ON TASK READS AND STALE REPLY TARGETS (#4067):** Team runtime now fails closed on task read failures, handling corrupted task files and unresolvable reply targets instead of silently ignoring them. This prevents task loss and state inconsistency during malformed or id-mismatched operations.
+- **PRESERVE MEMORY WRITES, SECRETS, AND API AVAILABILITY (#4068):** Integration and worker operations now preserve memory writes, API availability state, and secret values across state mutations. Previous mutations could lose in-flight writes, reset API state during recovery, or drop configured secrets, causing workflows to restart or fail. This fix ensures state consistency across all operations.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.4...v0.22.5
+
+## [0.22.4] - 2026-11-09
+
+Patch release ships three improvements to the resume command: exit-time resume hints for better workflow continuation, fixes for directory overrides in resume commands, and corrections to quote escaping. See [release notes](docs/release-notes-0.22.4.md) for exact scope and evidence.
+
+### Added
+
+- **PRINT RESUME BLOCK ON EXIT FOR WORKFLOW CONTINUATION (#4061, #4060):** The CLI now prints a resume-hint block when exiting after a work session, enabling users to resume their previous workflow context. The `omx resume --last` command errors appropriately when no previous session exists, providing clear guidance instead of silently succeeding with empty context.
+
+### Fixed
+
+- **HONOR DIRECTORY OVERRIDES IN RESUME COMMANDS (#4062):** The resume hint now respects the `-C`/`--cd` directory override flags and worktree-specific Codex home paths, ensuring session resolution uses the correct context when launched with directory overrides.
+- **RESTORE APOSTROPHE ESCAPING IN SHELLQUOTE (#4063):** Fixed quote-escaping regression where apostrophes in shell-quoted values were incorrectly escaped, causing shell syntax errors in paths and identifiers containing apostrophes.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.3...v0.22.4
+
+## [0.22.3] - 2026-11-08
+
+Patch release ships Plan and Ralplan skill guidance that matches the tools the host actually exposes. See [release notes](docs/release-notes-0.22.3.md) for exact scope and evidence.
+
+### Fixed
+
+- **ALIGN PLAN AND RALPLAN WITH AVAILABLE HOST TOOLS (#3998):** The Plan and Ralplan skills no longer reference unavailable `ask_codex` syntax or a nonexistent `$plan` consensus mode. Plan asks questions through `omx question` in attached tmux (with the return pane preserved) and through native structured input elsewhere, uses only the host's exposed reviewer subagents, and reports a missing independent review instead of claiming approval. A "skip planning" request now continues through direct execution while keeping active workflow gates, instead of always handing off to `$ultragoal`. Ralplan owns the consensus sequence and its quality gates.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.2...v0.22.3
+
+## [0.22.2] - 2026-11-08
+
+Patch release ships a team-runtime safety fix: integration and cleanup now preserve manual Git operations, corrupted task state, and completion evidence instead of aborting, dropping, or deleting them. See [release notes](docs/release-notes-0.22.2.md) for exact scope and evidence.
+
+### Fixed
+
+- **PRESERVE WORK AND STATE ACROSS TEAM INTEGRATION AND CLEANUP (#4053):** Team integration and shutdown no longer abort a manual Git operation (rebase, merge, cherry-pick, revert, bisect) in the leader or a worker worktree; they stop and report it, and only abort a merge or cherry-pick they started themselves. A malformed, id-mismatched or unreadable task file now fails with `team_task_read_failed` instead of silently vanishing from completion and cleanup gates. Valid ignored completion-evidence reports are archived under the git common dir (`omx-completion-evidence/`) before worktree removal, so cleanup no longer refuses or deletes them; unknown files still block removal.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.1...v0.22.2
+
+## [0.22.1] - 2026-11-08
+
+Patch release ships critical fixes for the omx question command when stdin is closed, adds readline close event handling for EOF detection, reapplies verified handoffs and safe drains after v0.22.0, accepts aliased Codex homes for external live pins, and addresses three Codex findings from the v0.22.0 release review. See [release notes](docs/release-notes-0.22.1.md) for exact scope and evidence.
+
+### Fixed
+
+- **ACCEPT ALIASED CODEX HOMES FOR EXTERNAL LIVE PINS (#3939):** Accept either spelling of the configured Codex home when validating live pin cache paths, enabling external Codex home links and symlinks to resolve correctly while maintaining no-follow traversal security. This fixes live pin resolution when Codex homes are aliased or redirected.
+- **FIX EOF DETECTION FOR CLOSED STDIN IN OMX QUESTION --UI (#4048, #4046):** Replaced input stream listeners with readline close event for more reliable EOF detection when stdin is closed. Handle closed stdin in `omx question --ui` with proper error handling to prevent crashes when the command is invoked without stdin.
+- **PRESERVE NON-FORCE DRAINS AND REQUIRE VERIFIED CODE HANDOFF (#4034):** Non-force team drains no longer interrupt in-flight worker Git operations, and worker code handoff to the leader requires verified evidence before integration. This change was held out of v0.22.0.
+- **ADDRESS CODEX FINDINGS FROM v0.22.0 RELEASE REVIEW (#4047):** Fixes for issues identified in Codex review of release PR #4042. Herdr team shutdown now fails closed when workspace teardown fails, so team state and worktrees are preserved instead of removed while workers may still run. Scale-up honors a team's persisted Herdr launch mode, and startup readiness evidence is tracked per worker instead of leaking across concurrent startups.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.0...v0.22.1
+
+## [0.22.0] - 2026-11-08
+
+Minor release ships the Herdr team runtime backend Phase 2 with worker capacity management and task claim renewal, improves conflict handling in team operations, and adds session execution comparisons and regression gates for reliable task tracking. See [release notes](docs/release-notes-0.22.0.md) for exact scope and evidence.
+
+### Added
+
+- **SESSION EXECUTION COMPARISONS AND REGRESSION GATES (#3915):** Capture execution snapshots during session transitions, compare sessions against baselines, and gate further work when regressions are detected. This enables robust regression detection during multi-agent workflows and task execution validation.
+
+### Fixed
+
+- **HERDR TEAM RUNTIME BACKEND PHASE 2 (#4006):** Implement the Herdr team runtime backend continuation, including native session pane coordination, detached-launch design notes, and improved tmux integration patterns. This solidifies the team runtime foundation with enhanced reliability and design clarity.
+- **RESERVE WORKER CAPACITY, RENEW TASK CLAIMS, AND GATE DELIVERY COMPLETION (#4036):** Fix followup bounds, implement claim renewal, gate delivery success, close lease gaps, recover pending receipts, bound lease shutdown, surface renewal errors, and recognize terminal handoffs. Support system Bash and renewal on tool activity; fix scope root reactivation to delivery debt and renew leases despite heartbeat persistence failures. Reserve worker capacity before assignment and compare persisted assignment snapshots for validation.
+- **FAIL CLOSED ON GIT CONFLICTS AND HAND OFF PERSISTED TASK CLAIMS (#4035):** Remove automatic conflict resolution strategies (-X theirs/-X ours), make conflicts visible and require manual resolution, preserve conflict state during integration retries, align task assignment protocol with leader's atomic preclaim, and expand conflict-scenario test coverage.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.48...v0.22.0
+
+## [0.21.48] - 2026-11-07
+
+Patch release stores live Codex pins outside the plugin fingerprint root so live-pin writes no longer change the fingerprint Codex approved, and drops role-based reasoning-effort defaults from seven role prompts, ensuring Vision stays extraction-only unless reassessment is justified. See [release notes](docs/release-notes-0.21.48.md) for exact scope and evidence.
+
+### Fixed
+
+- **LIVE PINS OUTSIDE CODEX PLUGIN FINGERPRINT ROOT (#4010, fixes #3898):** OMX wrote mutable live-pin files inside Codex's fingerprinted plugin-version directory, so every pin write changed the plugin fingerprint and Codex repeatedly invalidated hook approval. Live pins now live in `<cacheBase>/.omx-pins/<version>`, outside the fingerprint root, so pin writes no longer change the approved plugin fingerprint (#4010; reporter: @AkiraLan; reviewer: @iqdoctor).
+- **ROLE-BASED REASONING-EFFORT DEFAULTS (#4020, #4021):** #4021 replaced fixed 'Default effort: low/medium' role defaults with task-based effort recommendations that preserve the leader's selected effort. Vision prompt is updated to make effort recommendations conditional: 'If reassessment is justified from task demands, remaining uncertainty, available proof, and resource limits, recommend a supported reasoning effort and briefly compare plausible alternatives without a role-based default; otherwise preserve extraction-only output.' The modification ensures all role prompts correctly preserve extraction-only output and deference to leader effort selection.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.47...v0.21.48
+
+## [0.21.47] - 2026-11-07
+
+Patch release keeps psmux worker panes alive on native Windows by embedding the split receipt safely in tmux commands for all platforms. See [release notes](docs/release-notes-0.21.47.md) for exact scope and evidence.
+
+### Fixed
+
+- **PSMUX WINDOWS WORKER LAUNCH (#4008, fixes #4007):** On native Windows with psmux, `omx team` workers exited at launch because OMX appended a `# omx_source_...` receipt to the worker command. The receipt is now appended as a final '; # <receipt>' statement inside the PowerShell script before -EncodedCommand encoding; POSIX keeps ' # <receipt>' inside the sh -c string; and paneHasReceipt decodes encoded commands for ambiguous-split reconciliation.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.46...v0.21.47
+
+## [0.21.46] - 2026-11-02
+
+Patch release preserves assignment scope in generated native-agent overlays and bounds Git Master's history and write authority. See [release notes](docs/release-notes-0.21.46.md) for exact scope and evidence.
+
+### Fixed
+
+- **ASSIGNMENT-SCOPED NATIVE AGENT OVERLAYS (#3989):** Keep posture and exact-model guidance aligned with the assigned scope, so read-only and advisory roles are not told to implement or always run builds.
+- **GIT MASTER AUTHORITY BOUNDARIES (#3997):** Require task authority for history rewrites and remote writes, preserve unrelated dirty work, and split commits by independent concern.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.45...v0.21.46
+
+## [0.21.45] - 2026-11-01
+
+Patch release fixes `omx doctor` incorrectly rejecting trust for unchanged foreign Codex hook groups whose matcher is the empty string. The hash input now preserves an explicitly empty matcher, matching Codex's identity representation. See [release notes](docs/release-notes-0.21.45.md) for exact scope and evidence.
+
+### Fixed
+
+- **EMPTY FOREIGN HOOK MATCHER TRUST (#3985, fixes #3984):** Include an explicitly empty-string matcher in the foreign hook trust hash input so unchanged trusted hook groups no longer appear to have an unsafe trust migration. The separate reported SessionEnd outlier is not addressed.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.44...v0.21.45
+
+## [0.21.44] - 2026-10-31
+
+Patch release fixes native runtime hydration timeout/abort failures reported in #3968. Postinstall hydration now allows a 120-second window, diagnostics preserve actionable errors, and `omx native-runtime hydrate` provides a foreground retry; `omx doctor` points to that command for the affected readiness state. The release-coupled package, lock, Cargo, and plugin versions were already synchronized to `0.21.44` by #3976. See [release notes](docs/release-notes-0.21.44.md) for exact scope and evidence.
+
+### Fixed
+
+- **NATIVE RUNTIME HYDRATION TIMEOUT (#3977, fixes #3968):** Increase the postinstall hydration timeout from 15 to 120 seconds, report timeout and nested failure context with redacted URLs, add `omx native-runtime hydrate` for foreground retries, and update the affected `omx doctor` hint. This addresses the hydration-timeout/abort path without claiming to eliminate unrelated causes of provider unavailability.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.43...v0.21.44
+
+## [0.21.43] - 2026-10-30
+
+Patch release corrects `omx doctor` guidance for unavailable native process identity: `omx update` repairs the native runtime cache; `omx setup` is no longer suggested as a cache repair. The session-pointer recovery note remains (7 commits, 12 files, +173/−37; PRs #3967, #3969–#3972). See [release notes](docs/release-notes-0.21.43.md) for the compare-range inventory, validation, and known gaps.
+
+### Fixed
+
+- **PROCESS IDENTITY DOCTOR GUIDANCE:** Remove `omx setup` from the native process identity recovery hint; `omx update` hydrates the release-asset runtime cache, while session pointer recovery remains available without the native runtime (#3971). This corrects the remedy text and does not establish a root cause for the separate provider-unavailable report in #3968.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.42...v0.21.43
+
+## [0.21.42] - 2026-10-30
+
+Patch release makes Team and tmux status inspection read-only and improves native Codex goal reconciliation (8 commits, 30 files, +867/−116; PRs #3959–#3964).
+
+### Fixed
+
+- **READ-ONLY TEAM AND TMUX STATUS:** `omx team status` no longer runs monitor maintenance, writes state, or recovers claims; it remains usable with a read-only OMX root. When the team name is omitted, status resolves only a unique current-leader match. `omx tmux-hook status` reports missing configuration without initializing it (#3963).
+- **NATIVE CODEX GOAL RESPONSES:** Normalize structured and serialized `get_goal` response envelopes, distinguish an unavailable native tool from database/schema/context errors, and permit truthful non-terminal blocked checkpoints when goal verification is unavailable without fabricating completion (#3964).
+- **HISTORY MUTATION DETECTION:** Detect same-inode history content changes even when size and modification time are restored; do not publish the altered artifact (#3959).
+
+### Test reliability
+
+- Stabilize detached-launch and Windows platform fixtures, including per-fixture sidecar isolation (#3963).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.42.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.41...v0.21.42
+
+## [0.21.41] - 2026-10-29
+
+Patch release adds per-stage custom quality gates for deep-interview, Ralplan, and code review, plus same-mtime history-mutation detection (8 commits, 35 files, +1998/−84; PRs #3951–#3954, #3956, and #3958 plus release preparation).
+
+### Added
+
+- **CONFIGURABLE CUSTOM QUALITY GATES:** Configure additional skill-based reviewers in `.omx-config.json` under `qualityGates.deep-interview`, `qualityGates.ralplan`, and `qualityGates.code-review`. Plain skill names default to blocking; objects can select blocking/advisory mode and a model override. Configured reviewers supplement the built-in review flow; advisory results are recorded without blocking, and blocking Ralplan `reject`/`iterate` verdicts feed its revise loop (#3956; requested in #3955 by @iqdoctor).
+
+### Fixed
+
+- Include file change time when validating history artifacts during project-launch publication, so same-inode, same-size content mutations with a restored modification time are discarded (#3958).
+
+### Documentation
+
+- Align model-selection documentation with the implemented precedence rules (#3951).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.41.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.40...v0.21.41
+
+## [0.21.40] - 2026-10-29
+
+Patch release fixes managed Codex daemon ownership of the OMX session pointer and preserves interleaved tmux shim records (8 commits, 19 files, +777/−91; PRs #3941, #3943–#3945, and #3949 plus release preparation).
+
+### Fixed
+
+- **MANAGED CODEX SESSION POINTER OWNERSHIP:** Do not let a long-lived `codex app-server --managed-daemon` block OMX session resume or fresh launches; add fail-closed pointer recovery and doctor guidance while preserving protection for live interactive OMX owners (#3949; fixes #3946, reported by @nascyimento).
+
+### Test reliability
+
+- Preserve completed non-tail tmux shim records when command writes interleave, while still discarding an incomplete final segment (#3941).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.40.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.39...v0.21.40
+
+## [0.21.39] - 2026-10-28
+
+Patch release for GPT-6.1 Terra model catalog recognition and canonical detached-session state roots (7 commits, 25 files, +628/−99; PR #3931, #3933, and #3935–#3938 plus release preparation).
+
+### Added
+
+- **GPT-6.1 TERRA MODEL RECOGNITION:** recognize `gpt-6.1-terra` in the known Codex model catalog (#3933).
+
+### Fixed
+
+- **DETACHED SESSION STATE ROOTS:** publish the canonical state root in detached leader records so strict session reuse accepts aliased roots (#3935).
+
+### Test reliability
+
+- Isolate each test file's home directory, wait for VSCode log stream completion, and synchronize tmux/team fixture event boundaries (#3936–#3938).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.39.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.38...v0.21.39
+
+## [0.21.38] - 2026-10-27
+
+Patch release for setup refresh self-healing stale OMX-owned plugin hook trust keys (8 commits, 9 files, +279/−23; PR #3924 plus release-train PRs #3926–#3929).
+
+### Fixed
+
+- **PLUGIN HOOK TRUST REFRESH:** After a plugin cache rebuild, setup refresh retires stale trusted hashes from canonical OMX plugin-scoped Codex hook trust records instead of failing with `managed_trust_key_conflict`. Third-party and malformed trust state remains fail-closed (#3924; fixes #3918).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.38.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.37...v0.21.38
+
+## [0.21.37] - 2026-10-27
+
+Patch release for npm global-install ownership detection and clearer plugin-cache completion-marker diagnostics (source range: 10 commits, 11 files, +423/−58; PRs #3922 and #3923).
+
+### Fixed
+
+- **NPM GLOBAL OWNERSHIP:** Recognize npm-managed global installs when npm's configured global prefix differs from the active Node runtime path, while retaining fail-closed ownership validation (#3922; fixes #3920).
+- **PLUGIN-CACHE DIAGNOSTICS:** Distinguish malformed completion markers, marker-version mismatches, and claim-digest mismatches in setup/doctor output. This changes diagnostics only; provenance semantics are unchanged (#3923; fixes #3921).
+
+### Dependencies
+
+- Update the MCP SDK runtime dependency to 1.32.2 (#3917).
+- Update Biome to 2.6.2 as a development dependency (#3916).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.37.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.36...v0.21.37
+
+## [0.21.36] - 2026-10-25
+
+Patch release for native-hook CLI diagnostic log routing (5 commits, 12 files, +373/−32; PR #3909).
+
+### Fixed
+
+- **NATIVE HOOK LOGGING:** Route native-hook CLI error diagnostics through `omxLogsDir`, honoring `OMX_ROOT` (which takes precedence) or `OMX_STATE_ROOT` while preserving the project `.omx/logs` default when neither is set (#3909, @Yeachan-Heo; fixes #3908).
+
+Full inventory, compatibility notes, and verification: [release notes](docs/release-notes-0.21.36.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.35...v0.21.36
+
+## [0.21.34] - 2026-10-24
+
+Patch release for worker worktree shutdown preservation (1 commit, 7 files, +1413/−57; PR #3896).
+
+### Fixed
+
+- **SHUTDOWN RESILIENCE:** Preserve worker worktrees when shutdown cannot save work due to checkpointing failure, merge failure, or ignored files in the working directory. Shutdown failures no longer erase worker worktrees; recovery state is retained for retries. Submodule handling, report provenance, and partial pane/prompt cleanup proceed independently (#3896, @shenyankm; resolves #3897).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.34.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.33...v0.21.34
+
+## [0.21.33] - 2026-10-23
+
+Patch release for team dispatch finalization recovery (1 commit, 4 files, +251/−8; PR #3893).
+
+### Fixed
+
+- **CRASH RECOVERY:** Recover team dispatch finalizations from torn journal lines in `runtime-finalizations.jsonl`. After a crash mid-append, the journal could contain truncated JSON lines that blocked reconciliation and caused subsequent receipts to be lost. The fix adds tolerant parsing via `parseRuntimeFinalizationJournal()` to skip malformed lines and recover all valid commands, and uses newline-isolated appends to protect new entries from torn tails (#3893, @shenyankm).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.33.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.32...v0.21.33
+
+## [0.21.32] - 2026-10-23
+
+Patch release for setup scope validation regression fix (13 commits, 4 files, +664/−112; PR #3890).
+
+### Fixed
+
+- **REGRESSION FIX:** Canonicalize scope roots and fix symlink path comparison in `omx setup`, resolving a v0.21.31 regression that rejected valid destinations as "outside managed scope" when HOME/CODEX_HOME crosses a symlink (e.g., macOS /var -> /private/var; #3890, @gajae-gajae).
+- Validate project .codex and OMX_ROOT dirs against their own roots, preventing rejection of valid nested configurations (#3890).
+- Migrate legacy user-scope skill receipt during setup upgrade (#3890).
+- Sanitize Windows cross-drive backup paths through unified helper (#3890).
+- Detect dangling symlinks before canonicalization and refuse them with clear error messages (#3890).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.32.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.31...v0.21.32
+
+## [0.21.31] - 2026-10-22
+
+Patch release for setup symlink safety and dispatch read reliability (PRs #3881, #3883).
+
+### Fixed
+
+- Refuse symlinked managed destinations in `omx setup`, preventing unintended writes outside the repository when a committed `.gitignore` or prompt path is a symlink (#3881, @shenyankm).
+- Unified setup symlink guard: single authoritative helper validates all managed scope writes before reading/comparing and before mkdir operations (#3887).
+- Fix dispatch read failures by improving state machine transitions in delivery-recovery (#3883, @shenyankm).
+- Correct test hook timing to run after mailbox discovery instead of before, ensuring comprehensive test coverage of dispatch race conditions (#3883, @shenyankm).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.31.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.30...v0.21.31
+
+## [0.21.30] - 2026-10-22
+
+Patch release for Team monitor-path dispatch serialization (4 commits, 10 files, +324/−78; PRs #3879, #3880, #3882).
+
+### Fixed
+
+- Extend monitor-path dispatch serialization to serialize wake acknowledgments, preventing premature wake closure in the monitor delivery path (#3879, @shenyankm).
+- Fix race condition in monitor mailbox delivery where acknowledgements can race with dispatch requests, leaving messages undelivered (#3880, @shenyankm).
+- Detect and skip stale monitor notifications after acknowledgement, proving the race condition is resolved across both primary and monitor paths (#3882, @shenyankm).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.30.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.29...v0.21.30
+
+## [0.21.29] - 2026-10-22
+
+Patch release for Team dispatch state recovery and Codex startup UI protection (1 commit, 16 files, +616/−68; PR #3876).
+
+### Fixed
+
+- Recover dispatch retry consistency by using durable JSON projections instead of in-memory state, preventing request duplication, coalescing, or loss during worker retirement (#3876, @shenyankm).
+- Ensure mailbox wake acknowledgment only after all messages from that wake are complete, preventing premature wake closure that leaves messages undelivered (#3876, @shenyankm).
+- Treat damaged or unreadable per-worker mailboxes as undeliverable instead of empty, preventing silent message loss and worker proliferation (#3876, @shenyankm).
+- Prevent inbox/notification text from being injected into Codex startup or folder-trust screens, improving UI safety and startup flow clarity (#3876, @shenyankm).
+- Improve readiness record accuracy by correctly identifying Codex startup and folder-trust screens instead of misidentifying them as ready prompts (#3876, @shenyankm).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.29.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.28...v0.21.29
+
+## [0.21.28] - 2026-10-21
+
+Patch release for JetBrains terminal trackpad scrolling diagnostic (1 commit, 3 files, +167/−0; PR #3873).
+
+### Fixed
+
+- Emit startup diagnostic naming the `omx --no-alt-screen` workaround for JetBrains terminals, where trackpad scrolling causes the input field to be populated with previous prompts instead of scrolling output. The diagnostic now covers both direct (non-tmux) launches and hotswap launches (#3873, fixes #3872; credit @BohdanLavrinenko for the report).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.28.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.27...v0.21.28
+
+## [0.21.27] - 2026-10-21
+
+Patch release for subagents tri-state resume_agent availability (3 commits, 10 files, +317/−30; PRs #3867, #3868).
+
+### Fixed
+
+- Cover hosts without `resume_agent` in SessionStart reopen guidance, providing accurate fallback instructions when the tool is absent instead of treating absence as unknown tool state (#3867).
+- Implement tri-state `resume_agent` availability (available / absent / unknown) and wire it through the native hook contract, enabling recovery guidance to distinguish between unsupported hosts and transient unavailability (#3868, follows #3866).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.27.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.26...v0.21.27
+
+## [0.21.26] - 2026-10-20
+
+Patch release for team dispatch state isolation and dependency updates (7 commits, 19 files, +722/−269; PRs #3859, #3862, #3863).
+
+### Fixed
+
+- Isolate degraded dispatch state from runtime projections in team delivery, preventing stale state from contaminating recovery paths and ensuring fresh ledger reads across retries (#3862, @shenyankm).
+
+### Performance
+
+- Load the dispatch identity ledger once per merge instead of per recovery attempt, reducing redundant reads and improving team mailbox efficiency (#3863, @Yeachan-Heo).
+
+### Maintenance
+
+- Bump zod from 4.6.5 to 4.6.7 for dependency currency (#3859, @dependabot).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.26.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.25...v0.21.26
+
+## [0.21.25] - 2026-10-20
+
+Patch release for team mailbox isolation hardening (2 commits, 3 files, +205/−4; PR #3857).
+
+### Fixed
+
+- Fail closed on unconfirmed mailbox creation in team delivery, rejecting runtime state, persistence, timeout, and invalid acknowledgement failures instead of publishing a successful JSON-only mailbox creation. Reconciles partially persisted creation events before assigning another ID and deduplicates against the same verified projection across refresh races (#3857, @shenyankm, @gajae-gajae).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.25.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.24...v0.21.25
+
+## [0.21.24] - 2026-10-20
+
+Patch release for setup plugin-cache repair hardening (9 commits, 5 files, +365/−28; PRs #3851, #3852, #3853, #3854).
+
+### Fixed
+
+- Require `removalSafe` field validation in dry-run repair and fail closed when safety cannot be verified. The repair command no longer recommends removal when eligibility cannot be determined (#3851, @Yeachan-Heo).
+- Derive `removalSafe` only from verified managed+unpinned repair eligibility, preventing false-safe recommendations for live-pinned or unverified caches (#3853, @Yeachan-Heo).
+- Keep identical caches unchanged in repair dry-runs, returning `unchanged` status to mirror actual repair behavior and improve test predictability (#3854, @Yeachan-Heo).
+
+### Tests
+
+- Add comprehensive removalSafe field tests for late-pin scenarios, validating hardening logic against edge cases in pinned-cache handling (#3849, @Yeachan-Heo).
+
+### Maintenance
+
+- Ignore gjc runtime session state in .gitignore to reduce noise in untracked-file listings (#3852, @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.24.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.23...v0.21.24
+
+## [0.21.23] - 2026-10-19
+
+Patch release for evidence requirements in generated team tasks and non-directory plugin cache recovery guidance (5 commits, 14 files, +914/−58; PRs #3840, #3846).
+
+### Fixed
+
+- Require evidence for generated coding tasks in team decomposition, respecting explicit role DAG flags and treating unknown roles conservatively. Task decomposition now preserves analysis context while enforcing completion gates for implementation requests (#3840, @shenyankm).
+- Extend `omx setup --plugin --repair-plugin-cache` guidance to cover non-directory entries (symlinks and other non-directory types) alongside pinned snapshots, emitting fail-closed recommendations when safe recovery cannot be determined (#3846, @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.23.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.22...v0.21.23
+
+## [0.21.22] - 2026-10-19
+
+Patch release for fail-closed cache recovery guidance in setup repair (3 commits, 13 files, +178/−28; PR #3842). Also includes doc corrections for v0.21.21 release stats.
+
+### Fixed
+
+- Fix `omx setup --repair-plugin-cache` to avoid recommending users delete plugin snapshots pinned by live Codex sessions or non-directory symlink entries. The repair now emits fail-closed guidance instead of suggesting blind removal (#3842, @gajae-gajae).
+
+### Documentation
+
+- Correct v0.21.21 release range stats from (10 files, +190/−128) to accurate (7 files, +174/−104).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.22.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.21...v0.21.22
+
+## [0.21.21] - 2026-10-19
+
+Patch release for Windows shim path generation on POSIX systems, stale-launcher warning diagnostics, team worker readiness enforcement, and dynamic version handling in tests (5 commits, 7 files, +174/−104; PRs #3833, #3835, #3837).
+
+### Fixed
+
+- Fix path generation for Windows shims on POSIX systems to use host paths instead of stray backslash-prefixed paths, preventing unintended `\tmp\…` entries from filesystem writes in setup/uninstall/codex-hooks (#3833, @Yeachan-Heo).
+- Enforce the configured readiness deadline (`OMX_TEAM_READY_TIMEOUT_MS`) on the final readiness poll, preventing team worker readiness from reporting ready after the timeout expires. Incompatibility markers remain fail-closed (#3835, @Yeachan-Heo).
+- Restore test coverage and split stale-launcher diagnostic messaging by provenance reason (missing-launcher vs. incompatible provenance), improving diagnostic specificity (#3837, @Yeachan-Heo).
+- Replace hardcoded version literals in tests with dynamic version reading from package.json to prevent test failures on future version bumps (test fix for #3839, @gajae-gajae).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.21.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.20...v0.21.21
+
+## [0.21.20] - 2026-10-19
+
+Patch release for team worker readiness deadline enforcement during final poll (2 commits, 8 files, +110/−18; PR #3835).
+
+### Fixed
+
+- Enforce the configured readiness deadline (`OMX_TEAM_READY_TIMEOUT_MS`) on the final readiness poll, preventing team worker readiness from reporting ready after the timeout expires. Incompatibility markers remain fail-closed (#3835, follow-up to #3829/#3832; @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.20.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.19...v0.21.20
+
+## [0.21.19] - 2026-10-19
+
+Patch release for agent model configuration and third-party provider fixes with correctness improvements for profile-scoped model resolution and provider classification (19 commits, 16 files, +925/−41; PRs #3824, #3825, #3827, #3828, #3829, #3831, #3832).
+
+### Fixed
+
+- Don't bake `exactModel` pins for third-party provider agents, so providers can rotate models and agents remain resolvable (#3824, fixes #3823, reported by @hetingyi; implemented by @Yeachan-Heo).
+- Align `omx doctor` spark-lane model check with runtime-inherited agent models, eliminating false "stale install" positives on valid configurations (#3825, fixes #3822, reported by @hetingyi; implemented by @Yeachan-Heo).
+- Honor profile-scoped model overrides and guidance in agent runtime config (#3827, @Yeachan-Heo).
+- Resolve the active profile model before root fallbacks, keep exact pins when built-in providers omit models, and avoid claiming fallback models for provider-only configs (#3831, @Yeachan-Heo).
+- Normalize provider IDs consistently to preserve case sensitivity in generated configs while applying the same classification for exact pins and metadata (#3832, @Yeachan-Heo).
+- Bound the final readiness poll to the configured timeout to prevent startup blocking when the remaining budget is exhausted (#3832, @Yeachan-Heo).
+
+### Maintenance
+
+- Make MDM-marker readiness termination deterministic by removing timing-sensitive sleeps for adaptive backoff (#3828, @Yeachan-Heo).
+- Always take a final readiness poll before the readiness deadline (#3829, @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.19.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.18...v0.21.19
+
+## [0.21.18] - 2026-10-17
+
+Patch release for the frozen range `v0.21.17..8edbeb8686a9f7288b45f03d8f553a72216832f1` (2 commits, 4 files, +358/−27; PR #3819).
+
+### Fixed
+
+- Bound managed hook-trust marker ranges and deduplicate repeated fences so foreign approved hook trust remains intact while tampered managed hashes remain fail-closed (#3819, reported in #3818 by @hetingyi; implemented by @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.18.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.17...v0.21.18
+
+## [0.21.17] - 2026-10-17
+
+## [0.21.16] - 2026-10-16
+
+Patch release for the frozen range `v0.21.15..00d06af4cac8663f409e66576f1719da28199ff0` (43 commits, 15 files, +6,158/−267; PRs #3792 and #3813).
+
+### Fixed
+
+- Pin live Codex sessions to the plugin-cache snapshots they use and preserve live-pinned snapshots during cache recovery; provide scoped repair for verified, managed, unpinned snapshots (#3792, fixing #3790; implemented by @Yeachan-Heo and reported by @spicysharkco).
+
+### Integration
+
+- Back-merge v0.21.15 from main into dev to preserve main ancestry (#3813, authored by @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.16.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.15...v0.21.16
+
+## [0.21.15] - 2026-10-16
+
+Patch release for the frozen range `v0.21.14..38bbaab4c818cadcfe2b69de22c52cf56e670ca0` (6 commits, 39 files, +2,199/−152; PRs #3798, #3806, #3807, #3808, #3809, and #3811).
+
+### Fixed
+
+- Record native `SubagentStop` completion events and route nested native subagent lifecycles through tracked parents, preventing completed children from being left without completion records (#3798, #3809; authored by @shenyankm and @Yeachan-Heo).
+- Bound startup Wiki context and suppress memory already present in session instructions, avoiding duplicate or oversized startup context (#3808, authored by @shenyankm).
+
+### Maintenance
+
+- Make collector latency assertions deterministic by injecting a clock and removing timing-sensitive sleeps (#3811, authored by @Yeachan-Heo).
+
+### Integration
+
+- Back-merge v0.21.14 into dev and restore the normal main-to-dev ancestry after the squash merge (#3806, #3807; authored by @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.15.md) and [release readiness](docs/qa/release-readiness-0.21.15.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.14...v0.21.15
+
+## [0.21.14] - 2026-10-15
+
+Patch release for the frozen range `v0.21.13..7fd6e95a839c0c0c14de67a7bc976c4d9134b923` (3 commits, 9 files, +1,480/−71; PRs #3793 and #3803).
+
+### Added
+
+- Add `omx session timeline <session-id>` to reconstruct tool execution, turn boundaries, and context compactions from active or archived transcripts, with tool diagnostics including observed durations, exit codes, failures, and incomplete calls (#3793, authored by @hiSandog).
+
+### Integration
+
+- Back-merge the v0.21.13 release into dev (#3803, authored by @Yeachan-Heo).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.14.md) and [release readiness](docs/qa/release-readiness-0.21.14.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.13...v0.21.14
+
+## [0.21.13] - 2026-10-15
+
+Patch release for the frozen range `v0.21.12..51fa7eed6877b91706629174a2deeff83d1ce08f` (6 commits, 10 files, +576/−52; PRs #3787, #3795, #3796).
+
+### Fixed
+
+- Bound HUD reconciliation processes spawned by hooks with a timeout, so hung children cannot block later reconciliation (#3787, fixes #3785; authored by @Yeachan-Heo).
+
+### Maintenance
+
+- Update `serde_json` from 1.0.151 to 1.0.154 (#3795, @dependabot).
+- Update `@types/node` from 26.6.4 to 26.6.5 (#3796, @dependabot).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.13.md) and [release readiness](docs/qa/release-readiness-0.21.13.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.12...v0.21.13
+
+## [0.21.12] - 2026-10-15
+
+Patch release for the frozen range `v0.21.11..6937884f4d09a485d5b4f16498517bcd05384e06` (6 commits, 15 files, +998/−19; PRs #3786, #3788, #3789, #3791, #3794, #3797).
+
+### Highlights
+
+- Require claim-bound completion evidence before implementation tasks marked `requires_code_change: true` can complete (#3797, authored by @shenyankm). Existing clients completing these tasks must provide a report and structured verification summary.
+- Keep HUD branch labels cached until HEAD, refs, or git config changes, and bound watcher repair children so a hung reconcile cannot block later repairs (#3791, #3786; authored by @spicysharkco).
+
+### Maintenance
+
+- Update `@modelcontextprotocol/sdk` from 1.32.0 to 1.32.1 (#3794, @dependabot).
+- Make the HUD watcher resize and real-tmux test fixtures hermetic (#3788, #3789; authored by @spicysharkco).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.12.md) and [release readiness](docs/qa/release-readiness-0.21.12.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.11...v0.21.12
+
+## [0.21.11] - 2026-10-13
+
+Patch release for `v0.21.10..7e0b5f2330b9d85c5fdb9709ec0104e099836f4c` (3 commits, 2 files, +68/−5, PR #3781, fixes #3779).
+
+### Fixed
+
+- Stop writing inherited `model_provider` defaults into native agent TOMLs. Provider changes in `config.toml` now take effect without `omx setup --force`, while explicit per-agent model overrides remain supported (#3781, fixes #3779; authored by @Yeachan-Heo, co-authored by @gaebal-gajae).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.11.md) and [release readiness](docs/qa/release-readiness-0.21.11.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.10...v0.21.11
+
+## [0.21.10] - 2026-10-12
+
+Patch release for `v0.21.9..72fee0236cf8a4b45e6dd9b3d826871f402b84ae` (16 commits, 15 files, +1067/−82, PRs #3765/#3768/#3771/#3772/#3774/#3775/#3777, linked issues #3655/#3766/#3776).
+
+### Highlights
+
+- TOML configuration merge robustness: multi-line arrays in the `[tui]` configuration section are now correctly preserved during config merge operations, preventing loss of array elements and enabling complex TUI customization without manual repair (#3777, fixes #3776).
+- Astra-defaults evaluation infrastructure: the astra-defaults RunRecord collector gains base URL support for flexible test fixture hosting and implements repository cloning with fixture context, enabling live cost and quality evaluation across model configurations. Collector is now hermetic with bounded Codex v0.162+ JSON-line parsing and includes CI integration (#3655, #3765, #3768, #3772).
+- npm registry-visibility diagnostics: registry-visibility checks now include extended timeout windows and improved diagnostics to surface transient publication issues earlier and support troubleshooting of npm registry visibility failures in CI pipelines (#3771).
+
+### Added
+
+- Astra-defaults collector base URL support and repository cloning with fixture context (#3765, #3772).
+- npm registry-visibility check extended timeout and improved diagnostics (#3771).
+
+### Fixed
+
+- Preserve multi-line arrays in TOML `[tui]` configuration sections during merge operations (#3777, fixes #3776).
+- Harden astra-defaults collector for hermetic operation with correct handling of Codex v0.162+ JSON-line output format (#3772, #3774).
+- astra-defaults eval test failures and add to CI (#3768, fixes #3766).
+
+### Maintenance
+
+- astra-defaults evaluation results recorded for live-suite baseline (#3775).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.10.md) and [release readiness](docs/qa/release-readiness-0.21.10.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.9...v0.21.10
+
+## [0.21.9] - 2026-10-12
+
+Patch release for `v0.21.8..e4653cd8e115f923014be72cf0f7fb6645384246` (10 commits, 24 files, +1693/−96, PRs #3751/#3753/#3754/#3755/#3757/#3760/#3761/#3762/#3763/#3764, linked issues #3655/#3729).
+
+### Highlights
+
+- Session token usage: `omx session usage` summarizes cumulative per-session token counters from local Codex rollout logs, with filtering, sorting, and JSON output (#3760, authored by @hiSandog).
+- Native subagent lifecycle evidence: a native subagent's Stop event now records bounded completion evidence (`completed_at`, `completion_source: native_stop_event`) in subagent tracking for doctor diagnostics (#3761, fixes #3729).
+- Astra-defaults evaluation: a RunRecord collector and `collect-astra-defaults` script gather live evaluation-suite records, with GPT-6 Sol control, GPT-6.1 Sol candidate, and Luna-uniform comparison configs (#3764, part of #3655; no evaluation results are published in this release).
+
+### Added
+
+- `omx session usage` command and `docs/session-usage.md` (#3760, authored by @hiSandog).
+- Live evaluation RunRecord collector for the astra-defaults suite (#3764).
+
+### Fixed
+
+- Record typed completion evidence for native subagent Stop events in subagent tracking (#3761, fixes #3729).
+
+### Maintenance
+
+- Dependencies: `libc` 0.2.190 (#3751), `@biomejs/biome` 2.5.15 (#3753), `@types/node` 26.6.4 (#3754), `@modelcontextprotocol/sdk` 1.32.0 (#3755), `tar-stream` 3.2.2 / `@types/tar-stream` 3.1.5 (#3757).
+- #3762 (synthetic evaluation records presented as #3655 results) was reverted by #3763; net zero change.
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.9.md) and [release readiness](docs/qa/release-readiness-0.21.9.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.8...v0.21.9
+
+## [0.21.8] - 2026-10-06
+
+### Highlights
+
+- Windows binary path compatibility: platform-specific `.exe` suffix is now correctly applied to omx-runtime binary paths on Windows, resolving resolution failures (#3736, #3737).
+- Session management robustness: thread identity resolution for native `$ralplan --advisory` is improved with dedicated `readPayloadSessionId` helper (#3740, #3741); `writeAtomic` Windows EPERM errors are handled correctly (#3744, #3746).
+- Legacy configuration support: support for legacy v0.21.6 AGENTS.md backup paths is restored via git rev-parse (#3739, #3742).
+- Session export capability: local sessions can now be exported as Markdown or JSON format (#3745, authored by @hiSandog).
+- Diagnostic improvements: warning messages for non-OMX Codex sessions are clarified (#3747, #3749).
+
+### Fixed
+
+- Windows path handling: apply platform-specific `.exe` suffix to omx-runtime binary paths (#3736, #3737); handle `writeAtomic` Windows EPERM errors correctly by using `syncRegularFile` (#3744, #3746).
+- Session management: resolve native `$ralplan --advisory` thread identity from `session_id` when hook payload carries no thread field (#3740, #3741).
+- Legacy backup support: support legacy v0.21.6 AGENTS.md backup path via git rev-parse (#3739, #3742); resolve absolute `--git-path` in linked worktrees; prefer team-state backup over legacy git-dir backup when both exist.
+- Diagnostic output: clarify warning message for non-OMX Codex sessions to avoid confusion about session authority and management state (#3747, #3749).
+
+### Added
+
+- Session export: export local sessions as Markdown or JSON format for integration with external systems and documentation (#3745, authored by @hiSandog).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.8.md) and [release readiness](docs/qa/release-readiness-0.21.8.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.7...v0.21.8
+
+## [0.21.7] - 2026-10-01
+
+### Highlights
+
+- Expand GPT-6 model recognition: support GPT-6 Sol and Luna, and add gpt-6.1-sol to model catalogs (#3701, #3716).
+- Resolve plugin skill contract resolution, template provenance, and hook trust preservation: fix plugin-skill links in snapshot context, validate templates/AGENTS.md in cache provenance, and preserve foreign hook trust during legacy migration (#3707, #3708, #3704).
+- Fix HUD idle CPU storm and correctness: reconcile hook metadata atomicity, stop noisy reconcile failures, and align native fixtures with authority frames (#3706, #3711).
+
+### Fixed
+
+- Plugin integrity and template validation: validate templates directory structure and AGENTS.md in plugin cache provenance checks (#3707); fix plugin skill contract links to resolve inside the plugin snapshot (#3708); preserve foreign hook trust during legacy hook migration (#3704).
+- Team runtime robustness: make queued leader notices safe after shutdown (#3692); keep non-Team guidance available when Team is disabled (#3699, #3700); Team worker instructions are written to a per-worker file passed via `OMX_MODEL_INSTRUCTIONS_FILE`, so they are no longer committed into the leader's `AGENTS.md` (#3717, #3718); `omx setup` no longer writes Codex's removed `features.child_agents_md` flag and strips existing copies (#3719, #3720).
+- HUD and tmux correctness: keep hook metadata atomic and verify idle CPU (#3706); stop idle reconciliation CPU storm (#3706); fix tmux question probe error handling (#3711); align native hook fixtures with authority frames (#3706); distinguish matching-but-unverified selectors in identity-indeterminate bindings (#3725, #3726); include stderr summary and exit status in detached leader failure reports (#3723, #3727).
+- Doctor and notifications: show resolved config path when missing (#3693); strip OSC terminal escapes in notifications (#3694); clarify fresh config doctor evidence (#3691).
+- Session management: native `$ralplan --advisory` resolves thread identity from `session_id` when the hook payload carries no thread field (#3721, #3722); deliver exec follow-ups in session-scoped Stop path (#3724, #3728); omx exec --help no longer attempts session establishment with an active owner (#3731, #3732); add 'ultragoal' to supported state read modes (#3733, #3734).
+- Configuration: preserve hashes in quoted TOML values (#3712).
+
+### Maintenance
+
+- Refresh dependency locks: `zod` 4.6.5, `@biomejs/biome` 2.5.14, `@types/node` 26.6.3, `@modelcontextprotocol/sdk` 1.30.1 (#3696, #3697, #3698, #3713, #3714).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.7.md) and [release readiness](docs/qa/release-readiness-0.21.7.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.6...v0.21.7
+
+## [0.21.6] - 2026-09-21
+
+### Highlights
+
+- Ship a reusable default-model cost/quality evaluation suite with deterministic stage-transition records, supplied-record reporting, and documented declaration/validation limits (#3663, #3665, #3666, #3667).
+- Make the tmux HUD lifecycle self-terminating and leak-free: skip stale Team leader panes during reconciliation, stop orphan watchers and noisy reconcile failures, and close the HUD when its tmux leader pane exits (#3660, #3683, #3685).
+- Correct AGENTS scope handling: stop duplicating durable AGENTS into session instructions and preserve global AGENTS in project-scoped launches (#3678, #3684).
+
+### Fixed
+
+- Harden auth storage, TOML boundaries, PATH resolution, and stderr redaction (#3662); stop oversized stderr suppression from eating the next record (#3676).
+- Survive Windows `EPERM` fsync during Team startup (#3661) and skip non-directory entries when draining Team dispatch (#3680).
+- Strip complete ANSI CSI sequences in notifications (#3668).
+
+### Maintenance
+
+- Keep ordinary requests out of optional workflow machinery (#3648) and remove confirmed unused internal exports without new machinery (#3649).
+- Close remaining 0.21 capability-parity documentation gaps (#3634).
+- Refresh dependency locks: `zod` 4.6.2, `@biomejs/biome` 2.5.13, `@types/node` 26.5.1 (#3673, #3674, #3675).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.6.md) and [release readiness](docs/qa/release-readiness-0.21.6.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.5...v0.21.6
+
+## [0.21.5] - 2026-09-10
+
+### Highlights
+
+- Show active Team identity and per-worker progress in the tmux HUD, preserving narrow layouts, selected runtime roots, leader space, and exact resize ownership (#3644).
+- Align plugin-hook diagnostics/setup/uninstall with current Codex capabilities; preserve explicit reasoning effort and verify the real packed hook lifecycle against Codex 0.153.4 (#3627, #3631, #3632, #3650).
+- Allow ordinary native implementation/reporting under inherited permissions and remove active guidance handoffs to retired workflows (#3637, #3647).
+
+### Fixed
+
+- Keep project runtime-home credentials ephemeral and export child-safe CODEX_HOME for Team workers (#3633).
+- Make Team startup preflight side-effect free and actionable (#3643); restore portable session recovery and hydrated native runtime lookup (#3638, #3639).
+- Respect TOML array-of-tables boundaries (#3645) and POSIX PATH edge cases in command discovery (#3644).
+- Fix a real bootstrap-sentinel ABA race in canonical mode-binding lease acquisition, found via post-merge concurrency stress testing; serialize the full lease lifecycle with a new descriptor-bound native OS advisory mutex (#3650, #3652).
+- Correct cross-platform dogfood fixtures without skipping adversarial identity, trust, or no-follow checks; preserve literal tmux receipt hashes and close retained fixture handles (#3650).
+
+### Maintenance
+
+- Refresh dependency locks (#3640, #3641, #3642), add MIT LICENSE, and measure maintenance growth without additional runtime machinery (#3646).
+- Reconcile published main documentation/history before freezing the new release range (#3651).
+
+Full inventory, contributors, compatibility notes, and verification: [release notes](docs/release-notes-0.21.5.md) and [release readiness](docs/qa/release-readiness-0.21.5.md).
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.21.4...v0.21.5
+
+## [0.21.4] - 2026-09-06
+
+Patch release for the frozen range `v0.21.3..b08eceeecc7a7379f041ceca51260f073d8a95bb` (3 commits, 35 changed files, +364/−195; PRs #3615/#3618/#3622).
+
+### Changed
+
+- **Astra defaults across OMX agent tiers** — leaders, specialists, standard and fast agents, low-complexity workers, Team children, exact planning/research roles, new-agent configuration, subscription defaults, and SparkShell summaries now default to `gpt-6-astra`. Explicit model configuration, profiles, per-agent overrides, CLI/environment selections, provider-specific names, and established reasoning-effort defaults remain authoritative (#3622).
+
+### Documentation
+
+- **Agent catalog and workflow alignment** — the generated catalog now exposes only active/internal roles as directly invocable, documents merged and deprecated role replacements, and aligns the primary workflow wording with `$deep-interview` → `$ralplan` → `$ultragoal`; `$team` remains conditional parallel execution (#3618).
+
+### Compatibility
+
+- Patch release with no intentional breaking CLI or package-layout changes. The Astra defaults apply only when no explicit model choice already exists.
+- **Known gap:** #3623 remains open, separately owned, unmerged, and outside this release. On Codex CLI 0.153.4, doctor/setup still use the removed `plugin_hooks` feature flag for plugin-hook inference and generated configuration, causing misleading diagnostics and obsolete config. Native `hooks/list` recognized the installed plugin hooks in the report, so a runtime hook outage has not been demonstrated.
+
+### Release train
+
+- #3615 advanced synchronized package/plugin/Cargo development metadata to 0.21.4 after v0.21.3. It is included in the compare inventory but is not a separate user-facing headline.
+
+## [0.21.3] - 2026-09-03
+
+Patch release for `v0.21.2..3902573ef309e54534d7388579f2a7243ca7f465` (15 commits, 20 changed files, +1,285/−101, PRs #3604/#3605/#3606/#3608/#3610/#3612, linked issues #3609/#3611).
+
+### Fixed
+
+- **Duplicate Team wakes** — Team no longer re-wakes on already-terminal projections; terminal projections are retired instead of lingering (#3608).
+- **Long responses lost from tmux scrollback** — the detached leader scrollback clamp was 500 lines, so long sessions discarded multi-line assistant responses from the pane while the session still held them (`/copy` returned the full text). The clamp is now 5000 lines with an `OMX_TMUX_HISTORY_LIMIT` override, range 500–200000, unparseable values falling back to the default (#3612, fixes #3611).
+
+### Documentation
+
+- **Composer drift triage and scrollback semantics** — `docs/troubleshooting.md` gains the prompt-drift symptom entry with the measured repro matrix and `tmux resize-pane` recovery, plus the note that `history-limit` is fixed at pane creation (#3610, documents #3609).
+
+### Dependencies
+
+- `@types/node` 26.2.0 → 26.4.0 (#3606), `zod` 4.4.3 → 4.5.2 (#3605), `@biomejs/biome` 2.5.10 → 2.5.11 (#3604).
+
+## [0.21.2] - 2026-09-01
+
+Patch release for `v0.21.1..04533ebfc887643586e37180ec3270473948115a` (11 commits, 29 files, +1,245/−10).
+
+### Added
+
+- **Optional GitGuardex HUD finish progress** — live review/autofix progress with project-root configuration, bounded stream discovery, and animation that advances at the one-second HUD watch cadence (#3601).
+- **Bahasa Indonesia README** — Indonesian translation with synchronized localized language navigation (#3599).
+
+### Fixed
+
+- **macOS arm64 `omx-runtime` hydration** — global install/reinstall and immediate/deferred script-suppressed updates hydrate the verified versioned native cache, with bounded non-fatal network waits (#3602).
+
+## [0.21.1] - 2026-08-31
+
+Patch release for `v0.21.0..abf2393af1e1f9355adfe43166432462a86d2e54` (125 commits, 116 changed files, +23,996/−1,141, 28 commit-subject references plus linked issues #3587/#3589).
+
+### Added
+
+- **Ralplan Advisory / Contract A** — cooperative Planner → Architect → Critic planning evidence without granting execution authority, installing a global tool fence, suppressing unrelated workflows, or automatically handing off to implementation (#3594).
+
+### Changed
+
+- **Trusted release publication** — tag publication is bound to `main` ancestry and exact SHA, native release assets are verified, npm uses trusted publishing, and the retired manual token path is unavailable (#3552, #3566, #3570, #3571, #3572).
+- **Canonical state and process ownership** — state leases, locks, session pointers, and recovery distinguish exact process incarnations and preserve Windows/macOS durability and path semantics.
+
+### Fixed
+
+- **Detached HUD and session lifecycle** — exact owner-pane cleanup, refresh rendering, split and non-split tmux layout reconciliation, stable hook cleanup identity, and contention re-arming (#3577, #3578, #3584, #3587, #3588, #3595).
+- **Team legacy HUD startup** — recognizes and safely removes both same-session-only and leader-only legacy HUD panes before topology freeze (#3597).
+- **Plugin/cache/launcher provenance** — symlink, namespace, and stale launcher confusion fail closed (#3558, #3561).
+- **Runtime and configuration reliability** — Ralph native-app deadlock recovery, SparkShell tail-line validation, empty hooks-state recovery, and generated configuration trust checks (#3589, #3590, #3592).
+
+## [0.21.0] - 2026-08-22
+
+Minor release for the exact 99-commit range `v0.20.5..0f2bbb704b83f94a69622b1915f555498e0dd283` (310 files, +31,779/−69,216). This is the post-epic consolidation train: deprecated skills are removed with migration stubs, hard workflow gates are replaced by advisory guidance, state becomes a single-source-of-truth with a read-only MCP surface, and `omx autopilot` returns as the canonical staged orchestrator. Consumers invoking removed skills or MCP writer tools receive explicit migration errors — this is an intentional breaking change with migration paths.
+
+### Removed
+
+- **Deprecated skills and prompts** — 25 removed skills now fail fast through a uniform sunset-stub resolver with direct replacements: `$ralph` → `$ultragoal` (`omx ralph` CLI and persistence runtime unaffected), `$ultrawork`/`$ecomode`/`$swarm` → `$team`, `$prometheus-strict` → `$plan`, `$review`/`$security-review` → `$code-review`, `$ask-claude`/`$ask-gemini` → `$ask`, `$deepsearch` → `$analyze`, `$frontend-ui-ux` → `$design`, `$visual-verdict`/`$web-clone` → `$visual-ralph`, `$help` → `$omx-setup`; `$tdd`, `$note`, `$trace`, and `$build-fix` removed without a direct replacement. Prompts `prometheus-strict-metis`, `momus`, `oracle`, `scholastic`, and `sisyphus-lite` and their agents are deregistered (#3506, #3502, #3508).
+- **MCP state writer tools** — `state_write` and `state_clear` are removed from the MCP surface and now return explicit deprecation errors; durable writes route exclusively through the CLI/programmatic state operations (#3507, #3498).
+- **Hard workflow gates** — the Autopilot/Ralplan consensus-receipt gate and the planning-gate requirement are removed; workflow transitions no longer require a host-issued consensus receipt (#3492).
+- **Merged-away execution loops** — the standalone autopilot/pipeline loops are merged into the unified planning/execution surfaces (#3502, #3508).
+
+### Added
+
+- **`omx autopilot` canonical orchestrator** — first-class CLI command restoring the staged `$deep-interview` → `$ralplan` → `$ultragoal` orchestration as the canonical chain (#3518, #3517).
+- **Ultragoal ordinary/strict modes** — the completion cohort gate is advisory in ordinary mode and strict in strict mode (#3500, #3505).
+- **Upgrade fixture and drift tests** — a 0.20.x → 0.21 upgrade fixture plus generator `--check` surfaces are promoted into `npm test` (#3509).
+- **Setup flags** — `--disable-hooks` (disable only OMX-owned hook registrations, preserving foreign hooks) and `omx doctor --repair-state` (archive stale state projections under `.omx/archive/`) (#3497, #3507).
+
+### Changed
+
+- **State single source of truth** — a sole-writer state model with read-only MCP projection, shared handoff-carrier invariants for every writer, explicit stale-projection retirement, and fail-closed handling of corrupt or laundered carriers (#3507, #3498 follow-ups).
+- **Hooks simplified; PreToolUse advisory-only** — conductor PreToolUse write guards are replaced by advisory guidance with Codex App capability warnings (#3497, #3492).
+- **Prompt architecture slimmed** — invariants are centralized and the prompt surface reduced (#3513).
+- **Bounded plugin lifecycle** — plugin snapshots are bounded with a hook escape hatch, unpinned historical snapshots retired, and deprecated-skill retirement keyed to install badges (#3499, #3512).
+- **Team worker provenance** — team workers on external OMX state roots are authorized through evidence-returning provenance verification shared by the native hook and `omx doctor --team` (#3537).
+- **Session pointer authority split** — read semantics and write authority are separated on platforms without process-birth evidence; identity-indeterminate live pointers count as occupied evidence but never grant write authority, with bounded unproven-pointer adoption and verified-dead pointer quarantine (#3527, #3541, #3528).
+- **Dependencies** — `@biomejs/biome` 2.5.6→2.5.8 (#3532) and `@types/node` 26.1.2→26.2.0 (#3485).
+
+### Fixed
+
+- **Detached `--madmax` root identity on macOS** — path-alias canonicalization, post-create root re-resolution, and path-alias-insensitive launch-context keys; regression-locked by #3550/#3551.
+- **Detached tmux owner race** — post-tag owner mutation is retried under an unchanged authority fence (#3540, #3541).
+- **macOS arm64 runtime hydration** — `omx-runtime` hydrates and is discovered on arm64 npm installs (#3519, #3520).
+- **URL reader false truncation** — content at an exact size limit is no longer reported truncated (#3546).
+- **Notification durations** — zero and invalid durations are handled (#3544).
+- **Worker triggers** — submitted with tmux named `Enter` instead of raw `C-m`, with Claude 2.1.x prompt detection (#3531).
+- **Team scale-down claim boundary** — synchronization coverage made load-tolerant (#3548, #3549).
+- **Guarded tmux split receipts** — format-string injection is rejected (#3489).
+- **Ralplan → Ultragoal handoff** — reachable via user-authorized execution handoff (#3463, #3483).
+- **Conductor delegation lanes** — unblocked under typed, positively-supported native spawn surfaces (#3482).
+- **HUD Fish parsing** — tmux parsing no longer breaks on Fish `export` (#3480).
+- **Version display** — `OMX_VERSION_REVISION` takes precedence over `OMX_GIT_REVISION` (#3417).
+- **Canonical contracts** — workflow and hook recovery contracts aligned (#3514, #3486).
+## [0.20.5] - 2026-08-10
+
+Patch release for the exact 68-commit range `v0.20.4..13c08f84cb6c27750b8f5c4a4d5105faad074196`. No intentional breaking CLI or package-layout changes.
+
+### Fixed
+
+- **Darwin detached finalization** — bind readiness and metadata to live launch authority, tear down exact HUD/leader panes, and return control only after finalization (#3472).
+- **Session and hook authority** — finalize exact indeterminate bindings, revalidate directory capabilities, expose trusted lock diagnostics, silence indeterminate Stop handling, and prevent authorization-failure reinjection (#3416, #3421, #3471, #3472).
+- **Ralplan lifecycle and diagnostics** — preserve preflight state, report detected versions structurally, clear stale owner state, permit typed consensus delegation, and recognize Codex 0.148 alpha versions (#3450, #3455, #3456, #3473).
+- **Windows/setup durability** — tolerate directory `fsync` and mode-synthesis platform differences while preserving user launch preferences and project scope (#3448, #3449, #3467, #3468).
+- **Team/tmux boundaries** — explain foreign pane topology and preserve source-authority separator argv boundaries (#3434, #3460).
+- **Plugin/runtime packaging** — make packed runtime/cwd checks deterministic, bind detached state to launch context, and validate native process identity readiness (#3395, #3436, #3454, #3461, #3470).
+
+### Changed
+
+- Updated `windows-sys` from 0.59 to 0.61.2, `tar-stream` from 2.2.0 to 3.2.0, `@types/tar-stream` from 2.2.3 to 3.1.4, `@biomejs/biome` from 2.5.4 to 2.5.6, and `@types/node` from 26.1.1 to 26.1.2 (#3429–#3432).
+
+## [0.20.4] - 2026-07-28
+
+Patch release for the reliability, workflow-safety, and native-hook trust work in `v0.20.3..73cb50c125c11aca0654b8841e690f011eb5f43f`, plus one additive, backward-compatible feature. No intentional breaking CLI or package-layout changes.
+
+### Added
+
+- **Herdr lifecycle/status bridge** — opt-in Herdr lifecycle and status bridge (Phase 1) provides an external adaptation surface (#3241, #3242).
+
+### Fixed
+
+- **Autopilot host-receipt preflight** — fresh default Autopilot now fails before deep-interview and Architect/Critic review work when the official host consensus receipt verifier is deterministically unavailable, while preserving the exact fail-closed blocker, direct/manual Ralplan diagnostics, active-session resumability, and ADR 3194/3212 authority boundaries (#3270).
+- **Native cache integrity boundary** — managed cache binaries without their `.sha256` sidecar are rejected; checksum verification establishes integrity, not a signature. On a retained hydration lock, confirm that no OMX hydration process is active for that cache key, remove only that named lock manually, then retry. SparkShell warns and falls back to raw command execution without summary support when its native sidecar is unavailable or GLIBC-incompatible. Binary and checksum sidecars are published as two files and are not an atomic pair; the lock protocol provides process-crash-safe, fail-closed publication, with manual retained-lock remediation, rather than recovery from a process crash (#3285).
+- **Dead session-pointer lock recovery** — canonical session-pointer locks are recovered when positively dead, with identity-revalidated, no-clobber reversible claims; recovery checkpoints are resumable, swapped claims preserved, failed claims rolled back, and recovery directories atomically quarantined (#3261, #3262; issue #3256).
+- **Team startup rollback and pane authority** — startup cleanup is bound to exact owned panes and split-proof reconciliation, pinned against ambiguous worker/HUD cleanup and PID reuse (#3265; #3231, #3228, #3229, #3230; issue #3224).
+- **Team fail-closed on managed Codex bypass** — managed bypass rejection is enforced fail-closed when Codex bypass is rejected under managed mode (#3232).
+- **Resumed session cancel ownership** — cancel ownership is reconciled for resumed sessions, preserving proven-session scoping (#3280, #3290, #3214).
+- **Root session self-reopen prevention** — root sessions are prevented from self-reopening (#3284, #3289).
+- **Native hook trust and path canonicalization** — exact absolute package CLI status is trusted (#3333; issues #3320, #3322, #3323, #3325, #3321, #3327), conductor mutation roots are canonicalized, macOS policy paths and temporary fixture roots are canonicalized, and planning state transport guards are repaired (#3343, #3344, #3348, #3349, #3350, #3351, #3352, #3353).
+- **Identity-indeterminate pointer recovery** — bounded exact-match recovery resolves identity-indeterminate session pointers (#3324, #3332).
+- **Ultragoal goal-status and state binding** — native Codex goal blocked status is preserved (#3301, #3305), aggregate goals are bound to canonical state paths (#3294, #3297), aggregate completion is persisted on ordinary final checkpoint (#3295), and finite Codex goal tools are authorized under Main-root Conductor (#3300, #3304).
+- **State authoritative root and alias resolution** — verified native session aliases are resolved (#3308, #3160), and durable state commits are revalidated against exact stale session bindings (#3272, #3298).
+- **Deep-interview cancel and self-lock** — the deep-interview omx cancel hook is made hook-owned (#3293, #3299), and the PreToolUse self-lock is fixed (#3240).
+- **HUD teardown and resize guards** — detached HUD is torn down on child exit (#3267), and deferred HUD resize sinks are guarded in command-list context (#3292, #3296).
+- **Native Stop hook bounds** — sloppy fallback Stop audit is bounded and session-scoped (#3347), native Stop hook pointer loops are bounded (#3238), paused Stop guidance is bounded (#3237), and unmatched native Stop is silenced (#3254).
+- **Native sidecar and collaboration authority** — native sidecar session authority is scoped during pointer conflicts (#3244), live session pointers are prevented from native-start replacement (#3235), collaboration tool names are canonicalized (#3264), and collaboration.send_message is scoped out of native-child orchestration deny (#3317).
+- **Standalone Conductor activation guard** — standalone Ultragoal Conductor activation with no reachable owner is refused (#3311, #3312).
+- **Unauthoritative plan bootstrap rejection** — unauthoritative Ultragoal bootstrap publication is rejected (#3326).
+- **Read-only discovery misclassification** — omx/gjc read-only discovery is no longer misclassified as writes (#3313, #3314, #3318).
+- **Auth metadata validation and credential switch** — metadata is validated before credential switch (#3276).
+- **Oversized native hook stdin** — oversized native hook stdin is drained (#3273).
+- **Nonexistent native assignment guidance** — nonexistent native assignment guidance is removed (#3346).
+- **Windows session owner PID** — Windows native hook session owner PID is resolved (#3260).
+- **Bun install ownership** — Bun install ownership is preserved during update (#3259).
+- **tmux separator argv boundaries** — tmux separator argv boundaries are preserved (#3258).
+- **Ralplan preflight guidance** — Ralplan preflight guidance is scoped (#3255).
+
+## [0.20.3] - 2026-07-19
+
+Patch release for the reliability and workflow-safety work in `v0.20.2..f967cfed64ec57614af136f75d7cb81509808f7e`, plus one additive, backward-compatible feature. No intentional breaking CLI or package-layout changes.
+
+### Added
+
+- **Max per-agent reasoning effort** — per-agent reasoning effort can be capped through the team model contract (#3143).
+
+### Fixed
+
+- **Team exact live-pane authority** — Team validates exact live tmux panes before applying explicit lifecycle effects, binds pane ownership through startup, scaling, rollback, recovery, and teardown, makes membership and scaling transactions durable and failure-atomic, and binds notify dispatch to the owning worker pane pid (#3153; issue #3121).
+- **Ralplan review integrity** — Ralplan requires strict direct review order (#3186), fails closed without documented leader proof (#3196; issue #3194), attests the reconciled leader in `PreToolUse` to close the live-exec regression (#3187; issue #3181), and resolves the App leader-proof regression by parsing collaboration results structurally (#3218; issue #3204).
+
+> **Current status / supersession (ADR 3212):** Local leader attestation and adapted role intent no longer authorize. Typed routing/tracker evidence are lifecycle/diagnostic only. On `role_routing_unavailable` adapted Ralplan authority attempts, installed role-intent/preflight fails closed with `unsupported_documented_leader_proof`. Consensus is unavailable with `documented_host_consensus_receipt_unavailable` absent an official host receipt.
+
+- **Team mailbox and session recovery** — mailbox wakeups are coalesced and every wake is acknowledged (#3217; issue #3195), and exact session pointer lock recovery is added (#3215; issue #3203).
+- **Native hook write identity** — native child write identity is hardened across the native hook, code-intel, and wiki MCP surfaces (#3135; issue #3127).
+- **Configuration trust tables** — the config generator reconciles duplicate project trust tables idempotently (#3201; issue #3199).
+- **Plugin hook responses** — the plugin native hook returns structured responses for oversized tool-hook payloads (#3211).
+- **Windows durability** — regular-file `fsync` `EPERM` is tolerated on Windows across hooks, uninstall, and the native hook (#3191).
+- **CLI documentation** — isolated standard launches are documented in the CLI and README (#3192).
+
+### Release collateral
+
+- `1c007fff`, `122b0cba`, `fb13a6db`, and `0a7baa81` are v0.20.2 post-publish evidence corrections carried forward; they are release-collateral inventory only.
+- `4b557d13` began 0.20.3 development and synchronized version metadata; it is release preparation, not a product headline.
+
+### PRs
+
+- #3135, #3143, #3153, #3186, #3187, #3191, #3192, #3196, #3201, #3211, #3215, #3217, #3218. Associated issues #3121, #3127, #3181, #3194, #3195, #3199, #3203, and #3204 are not additional PRs.
+
+### Verification
+
+- Pre-tag gate requirements and receipt locations are declared in `docs/qa/release-readiness-0.20.3.md`. This changelog asserts no CI run, tag, GitHub release, or npm publication result beyond what that record documents.
+
+## [0.20.2] - 2026-07-16
+
+Patch release for the reliability and workflow-safety work in `v0.20.1..f5e4753135ebc86342e7353300ac3ec5d9ae3d8d`. No intentional breaking CLI or package-layout changes.
+
+### Fixed
+
+- **Authenticated Ralplan bootstrap** — a fresh authenticated App leader can create a Ralplan role intent in-turn, with durable leader attestation, atomic single-flight intent recording, recovery, and fail-closed subagent/provenance checks (#3184; issue #3181).
+- **Native subagents and hooks** — App `spawn_agent` uses a surface-aware role contract; adapted role routing is transactionally bound to tracker evidence and markers, including crash recovery and cross-process lock-artifact cleanup (#3152, #3166; issue #3118). Recognized native subagents can stop without an unwanted automatic nudge (#3180).
+
+> **Current status / supersession (ADR 3212; applies to the authority claims above):** Local leader attestation and adapted role intent no longer authorize. Typed routing/tracker evidence are lifecycle/diagnostic only. On `role_routing_unavailable` adapted Ralplan authority attempts, installed role-intent/preflight fails closed with `unsupported_documented_leader_proof`. Consensus is unavailable with `documented_host_consensus_receipt_unavailable` absent an official host receipt.
+- **Workflow activation and terminal state** — workflow activation requires an explicit prompt-leading invocation, avoiding quoted, negated, documented, or malformed mentions (#3140; issue #3133); authenticated deep-interview terminal writes are accepted (#3179; issue #3177).
+- **Session, state, and notification isolation** — prompt session provenance is isolated across concurrent chats (#3168), fallback notification delivery is deduplicated across processes (#3165; issue #3162), canonical Ralplan session ownership rejects ambiguous aliases (#3158), and foreign stale workflow-transition mirrors are ignored (#3172).
+- **Setup and runtime environment** — setup persists an explicit root-local `AGENTS.md` merge policy across refreshes while retaining absence semantics and transient `--force` behavior (#3164; issue #3163); explicit Team worker policy is validated before tmux startup (#3136); detached panes retain their tmux-owned terminal environment (#3183; issue #3175); BOM-prefixed state input files are accepted (#3169).
+- **Hook-coordinate ownership** — setup, refresh, doctor, and uninstall preserve foreign Codex hook coordinates rather than claiming or removing them (#3151).
+
+### Changed
+
+- Updated `actions/setup-node` from 6 to 7 (#3154), TypeScript from 6.0.3 to 7.0.2 (#3155), `@types/node` from 26.1.0 to 26.1.1 (#3156), and `@biomejs/biome` from 2.5.2 to 2.5.3 (#3157).
+
+### Release collateral
+
+- #3129 reconciled 0.20.1 post-publish evidence. Its direct branch commit (`c628486896ffa8b9188335b91a76192571e32c9d`) and merge commit (`fce27bfd6c17c7665a6f1505b6b8384cc2c8edd5`) are release-collateral inventory only.
+- `29bdeb5c5670c133d9f2feda7512ee01e80a63d5` began 0.20.2 development and synchronized version metadata; it is release preparation, not a product headline.
+
+### PRs
+
+- #3129, #3136, #3140, #3151, #3152, #3154, #3155, #3156, #3157, #3158, #3164, #3165, #3166, #3168, #3169, #3172, #3179, #3180, #3183, #3184. Associated issues #3118, #3133, #3162, #3163, #3175, #3177, and #3181 are not additional PRs.
+
+### Verification
+
+- Pre-tag gate requirements and receipt locations are declared in `docs/qa/release-readiness-0.20.2.md`. This changelog asserts no local gate, review, CI run, tag, GitHub release, or npm publication result.
+
+## [0.20.1] - 2026-07-12
+
+Patch release for the reliability fixes in `v0.20.0..9eadab9f191103177fb3eac1b237188ada1f503c`. No intentional breaking CLI or package-layout changes.
+
+### Fixed
+
+- **CRLF AGENTS markers** — generated `AGENTS.md` marker insertion preserves CRLF line endings (#3107).
+- **Ralplan drafts** — the native planning-write boundary permits normalized direct-child Markdown artifacts under `.omx/drafts/` while retaining its fail-closed protections (#3110).
+- **Fresh configuration ownership** — setup no longer seeds legacy multi-agent or context-window defaults, preserving user-owned configuration and native role routing (#3111, #3115).
+- **Stop hook protocol** — Stop responses no longer emit unsupported top-level fields and remain schema-safe (#3114).
+- **Delegated child provenance** — the Conductor guard accepts trusted delegated collaboration children while continuing to protect leader and planning-boundary cases (#3117; issue #3116).
+- **Native delegation and Bash targets** — native delegation detection distinguishes incomplete capability inventories, and quoted Bash argument values no longer masquerade as write redirects (#3120; issue #3119).
+
+### Release collateral
+
+- `f644d2cd3ae98587942aa94f0030f083ea0bb10f` and `5d43a5bf6f008de17f9425bee4495c457c60b96a` are prior-release documentation corrections carried forward from 0.20.0 collateral; they are not 0.20.1 product-fix headlines.
+
+### PRs
+
+- #3107, #3110, #3111, #3114, #3115, #3117, #3120. Issues #3116 and #3119 are associated issues, not additional PRs.
+
+### Verification
+
+- Pre-tag requirements, evidence schema, and pending external evidence are declared in `docs/qa/release-readiness-0.20.1.md`; this changelog records no test, CI, tag, or publication result.
+## [0.20.0] - 2026-07-10
+
+Minor release migrating the entire model contract to OpenAI's GPT-5.6 generation (publicly released 2026-07-09), plus the accumulated dev-branch fixes and features merged since `0.19.1`.
+
+### Added
+
+- **Capabilities lockfile preflight** — new `omx capabilities lock`/`check` CLI providing a manual capabilities-lockfile preflight (#3087).
+- **GPT-5.6 model aliases** — `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol` recognized as known Codex model aliases (#3104).
+- **Canonical worktree tool context** — shared CodeGraph/worktree tool-context resolution (#3102).
+- **Persisted subagents reopen on SessionStart** (#3099).
+
+### Changed
+
+- **Model contract migrated to GPT-5.6 (Sol/Terra/Luna)** — frontier default `gpt-5.5` -> `gpt-5.6-sol`, standard `gpt-5.4-mini` -> `gpt-5.6-terra`, spark `gpt-5.3-codex-spark` -> `gpt-5.6-luna` across runtime defaults, agent definitions, Rust crates (sparkshell/explore/api), docs, prompts, skills, plugin mirror, and test fixtures.
+- **Role allocation on the new lanes** — planner/architect pinned to exact `gpt-5.6-sol` (medium/xhigh reasoning), researcher pinned to exact `gpt-5.6-terra`; standard worker/review roles use `gpt-5.6-terra`; fast/low-complexity roles and team low-complexity workers use `gpt-5.6-luna`.
+- **Exact-model composition seam retargeted** — `EXACT_GPT_5_4_MINI_MODEL` renamed to `EXACT_GPT_5_6_TERRA_MODEL`; guidance keys off the trimmed final resolved model with exact case-sensitive equality and now takes precedence over role `exactModel` pins.
+- **Setup legacy upgrade set widened** — setup offers prompt-gated upgrades from both `gpt-5.3-codex` and `gpt-5.5` to `gpt-5.6-sol`; declined and non-interactive runs preserve the existing model.
+- **Autopilot cheap-lane classifier** — canonical `gpt-5.6-terra` and `gpt-5.6-luna` are classified as cheap ahead of the generic heuristic, so Terra mains route heavy planning to the dedicated planner.
+- **Project setup defaults to plugin mode with plugin cache** (#3085); plugin hooks are gated to omx-launched sessions (#3086); resume plugin preflight is opt-in (#3088).
+
+### Fixed
+
+- **Team delegation child-model fallback** resolves through `getTeamChildModel()` (honors `OMX_TEAM_CHILD_MODEL`) instead of a hardcoded seam constant.
+- **Doctor Spark source labeling** reports `.omx-config.json env` and `.omx-config.json models.team_low_complexity` accurately instead of misattributing sources.
+- **Conductor deadlock without native subagents prevented** (#3079); resume `--sort updated` preserves transcript mtimes (#3080); plugin Stop hook accepts last-line JSON after launcher noise (#3082).
+- **Deep-interview state hardening** — runtime state allowlist (#3091) and terminal-state normalization (#3092).
+- **Ralplan/Ultragoal handoff fixes** — approval handoff and lane reuse (#3094), ralplan-handoff goal derivation guard (#3097), structured ultragoal steering cleanup (#3100).
+
+### PRs
+
+- #3079, #3080, #3082, #3085, #3086, #3087, #3088, #3091, #3092, #3094, #3097, #3099, #3100, #3102, #3104
+
+## [0.19.1] - 2026-07-08
+
+Patch release after `0.19.0` focused on Ultragoal/Ralplan terminal-state reliability, direct Team state roots, mission queue execution, and dependency hygiene.
+
+### Added
+
+- Mission queue runner MVP (#3063).
+
+### Fixed
+
+- Repair Ultragoal conductor provenance and task-scoped aggregate completion state (#3074, #3072).
+- Handle invalid mission summary JSON (#3070).
+- Fix Ralplan terminalization tracker lag and terminal Stop cache loops (#3068, #3058).
+- Fix state roots for direct Team state directory usage (#3062).
+
+### Changed
+
+- Refresh @types/node to 26.1.0 and @biomejs/biome to 2.5.2 (#3065, #3066).
+- Avoid stale catalog counts in the contributing guide (#3069).
+
+### PRs
+
+- #3058, #3062, #3063, #3065, #3066, #3068, #3069, #3070, #3072, #3074
+
+### Verification
+
+- Dev CI is green for `59a9cb80`; release workflow evidence is appended after tag publication.
+
+
+## [0.19.0] - 2026-07-04
+
+Reliability and safety-hardening train after `0.18.17`: planning-gate and handoff-artifact execution transports are locked down, the conductor contract and typed subagent/lane provenance are hardened, Ralplan consensus/terminal-state handling is tightened, madmax worktree and resume paths are fixed, and a long-standing parallel-test flake in the Rust suite is eliminated. The CLI/package/plugin contract is preserved.
+
+### Changed
+
+- **Planning and handoff execution transports are locked down** — `.omx/tmp` planning artifacts, same-command handoff artifact scripts, and planning-guard Python/read-only-Bash writes can no longer be used as execution transports, while legitimate deep-interview→ralplan artifact handoff is still allowed.
+- **Conductor and typed-lane contracts are hardened** — conductor contract, typed subagent provenance, typed-lane fences, shell-guard target parsing, and the conductor reuse ledger reduce unsafe or ambiguous delegation.
+
+### Fixed
+
+- **Test flakiness eliminated** — the Rust sparkshell test helper `unique_temp_dir()` now uses a per-process monotonic counter so parallel same-process tests can no longer collide on a shared temp state root, fixing intermittent `json_mode_reports_failed_worker_status` failures.
+- **Ralplan consensus and terminal state are safer** — consensus review evidence, terminal closeout state writes, and heredoc redirect scanning are hardened against stale or unsafe writes.
+- **Autopilot and madmax paths are sturdier** — Autopilot ralplan handoff, madmax worktree runtime roots, and madmax resume plugin cache preflight are corrected.
+- **HUD Ultragoal status is accurate** — superseded Ultragoal goals render correctly in the HUD.
+
+### PRs
+
+- #3056, #3055, #3054, #3051, #3050, #3048, #3047, #3046, #3045, #3042, #3040, #3038, #3037, #3035, #3032, #3031, #3030, #3025, #3022, #3018
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.19.0.md`.
+
+## [0.18.17] - 2026-07-01
+
+Patch release for the post-`0.18.16` runtime reliability train: Ultragoal null-goal recovery, MSYS/Windows Team startup handling, Ralplan terminal state, planning-gate write guards, and profile mention fallback behavior are tightened while preserving the existing CLI/package contract.
+
+### Changed
+
+- **Planning and conductor guardrails are stricter** — planning-gate state-write guards and exact-role worker routing reduce stale or unsafe planning writes in long-running workflows.
+- **Windows and MSYS workflow handling is sturdier** — psmux question rendering and Team worker startup paths are fixed for Windows/MSYS environments.
+
+### Fixed
+
+- **Ultragoal null-goal loops recover cleanly** — repeated `get_goal` null-result loops now have recovery behavior instead of leaving sessions stuck.
+- **Ralplan terminal session state is safer** — Ralplan terminal state handling avoids stale or mismatched continuation state.
+- **Stop keyword and profile mention edge cases are quieter** — path false positives and Discord mention fallback behavior are corrected.
+
+### PRs
+
+- #3020, #3017, #3015, #3014, #3012, #3011, #3009, #3008, #3006, #3004, #3003, #3000, #2999, #2998, #2997, #2996, #2991, #2990, #2989, #2987, #2986, #2985, #2982, #2981, #2979
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.17.md`.
+
+## [0.18.16] - 2026-06-27
+
+Patch release for the post-`0.18.15` diagnostics and stale-state hardening train: local session friction reporting is available, stale HUD/Ralph continuation state is guarded, and doctor artifact ownership warnings are safer.
+
+### Changed
+
+- **Local session friction reporting is available** — `omx session friction` can surface local run/session friction signals so resume and debugging workflows have more actionable history.
+
+### Fixed
+
+- **Stale HUD and Ralph continuation state is guarded** — HUD review status and Ralph Stop continuation handling avoid carrying stale review/stop signals across later workflow phases.
+- **Doctor artifact ownership diagnostics are safer** — `omx doctor` detects root-owned repository artifacts more clearly without over-warning on normal local files.
+
+### PRs
+
+- #2975, #2973, #2972, #2970
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.16.md`.
+
+## [0.18.15] - 2026-06-25
+
+Patch release for the post-`0.18.14` goal/runtime reliability train: completed-goal cleanup, state-path handling, guided autoresearch intake, MCP parity coverage, and native-hook resilience were tightened before the `0.18.16` follow-up train.
+
+### Fixed
+
+- **Goal and hook cleanup is sturdier** — completed-goal cleanup and native-hook handling are hardened for follow-up workflow runs.
+- **State path and autoresearch coverage is broader** — MCP state-path tests and guided autoresearch intake checks protect the release train.
+
+### Verification
+
+- `v0.18.15` was published from commit `e9e3bcc7` and superseded by the `0.18.16` release train.
+
+## [0.18.14] - 2026-06-20
+
+Patch release for the post-`0.18.13` reliability train: agent/model routing diagnostics are clearer, goal/planning workflows are safer, plugin and native-hook behavior is sturdier, HUD/Team/tmux edge cases are tightened, doctor catches root-owned repo artifacts, and resume search discovers madmax run histories.
+
+### Changed
+
+- **Agent/model routing is more transparent** — per-agent model overrides and launch diagnostics expose selected roles, tiers, and launch arguments without changing the default CLI/package contract.
+- **Goal and planning workflow guidance is clearer** — completed Codex goal cleanup, Ralplan transition diagnostics, supervised Autopilot review rework, Beads metadata handling, and goal/skill docs reduce stale or ambiguous handoffs.
+- **Doctor and resume discovery cover more local cases** — root-owned repo artifact detection and madmax run-history discovery improve troubleshooting and continuation.
+
+### Fixed
+
+- **Plugin, setup, and native hooks are safer** — plugin AGENTS policy blocks survive setup, dev plugin cache diagnostics are clearer, bundled skill agent tier references are present, native hooks succeed on null output, PreToolUse stdout/schema behavior is preserved, and Windows native hook command launching avoids shell wrapping.
+- **HUD, Team, and tmux behavior is sturdier** — stale Autopilot HUD state, cramped guard rendering, standalone pane-scoped HUD state, paste-buffer cleanup, worker AGENTS guidance, and HUD pane ownership on shutdown are hardened.
+- **Ralplan and Autopilot gates are fresher** — Ralplan consensus approval/freshness checks, guard/HUD phase authority, stale Autopilot stop state, and Ultragoal architecture invariant handling are tightened.
+
+### PRs
+
+- #2912, #2906, #2905, #2900, #2899, #2897, #2896, #2895, #2894, #2889, #2888, #2884, #2879, #2878, #2877, #2875, #2874, #2873, #2861, #2859, #2852, #2850, #2848, #2828
+
+### Issues
+
+- Held open PRs #2902, #2856, #2840, #2839, and #2838 are excluded from this release candidate unless already in `origin/dev`; prep confirmed they are open and `BEHIND` on base `dev`.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.14.md`.
+
+## [0.18.13] - 2026-06-17
+
+Patch release for the post-`0.18.12` reliability train: project-scoped resume/search discovery is broader, setup and hook handling are safer, ralplan/autopilot consensus gates are fresher, CI/release infrastructure is sturdier, sidecar Team state roots align with runtime behavior, geobench documentation/schema fixes are captured, and release prep selects `0.18.13` rather than `0.19.0` after explicit no-breaking-change review.
+
+### Changed
+
+- **Project resume/search discovery is more complete** — project-scoped runtime Codex homes are included in `omx resume` and `omx session search`, with `--project` and `--codex-home` escape hatches documented for narrower or explicit lookup.
+- **CI and release infrastructure is sturdier** — workflows move to GitHub-hosted runners where appropriate, dev-merge issue-close follow-up comments are best-effort, and the `0.18.12` promotion topology is accounted for before preparing `0.18.13`.
+- **Geobench visibility is documented** — the curated geobench profile, visibility spec, romanization schema, and enriched profile schema are captured for repeatable benchmark configuration.
+
+### Fixed
+
+- **Setup, hooks, and transcript preservation are safer** — generated native-agent TOMLs preserve user customization, setup overwrite behavior is covered, hook JSON state compatibility is hardened, and project Codex transcripts survive cleanup.
+- **Ralplan and Autopilot gates are fresher** — consensus freshness checks, tracker-backed native reviews, target-aware write detection, and Autopilot ralplan handoff validation are tightened.
+- **Team sidecar state roots align with runtime behavior** — sidecar collection uses the Team runtime state root, reducing mismatched state inspection.
+
+### PRs
+
+- #2816, #2817, #2820, #2821, #2824, #2826, #2829, #2831, #2832, #2833, #2836, #2843, #2845, #2846
+
+### Issues
+
+- No open GitHub issues were present at release-scope review time; open PRs #2840, #2839, #2838, and draft #2828 were scoped as fix/docs/warning/safety follow-ups and did not change the `0.18.13` patch decision.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.13.md`.
+
+## [0.18.12] - 2026-06-12
+
+Patch release for the post-`0.18.11` release-prep train: first-party MCP sibling detection is narrower, manual npm publishing is documented in CI, runtime/HUD/plugin/autopilot safeguards are tightened, Windows hook and state-input paths are safer, and release prep reconciles the main workflow history for `0.18.12`.
+
+### Changed
+
+- **Release and publication workflow is clearer** — manual npm publication workflow support and npm auth configuration are captured, while `0.18.12` release prep reconciles the main workflow history without tagging, merging main, or publishing locally.
+- **Runtime and automation gates are stricter** — Autopilot final gates, best-practice-research read-only boundaries, ralplan consensus guards, and deep-interview patch artifact handling are hardened.
+- **Plugin and generated guidance handling is safer** — persistent AGENTS guidance, plugin agent merge repair, developer-instruction prompt policy, setup plugin mode inference, and cleanup preservation are tightened.
+
+### Fixed
+
+- **Windows and CLI state paths are safer** — Windows hook shims preserve `Path`, emit `omx.cmd`, use absolute PowerShell hook paths, handle UTF-8 BOM for non-ASCII installs, and `omx state` gains a Windows-safe input surface.
+- **HUD/session visibility is more reliable** — dev version labels, stale HUD cleanup, HUD owner matching, terminal skill-active visibility, cancel hook-visible run-dir state, and detached history pruning tolerate more edge cases.
+- **MCP sibling detection is narrower** — post-traffic first-party MCP sibling capping avoids overmatching unrelated same-parent processes.
+
+### PRs
+
+- #2760, #2762, #2765, #2766, #2768, #2771, #2773, #2774, #2776, #2798, #2800, #2801, #2802, #2805, #2806, #2810, #2812
+
+### Issues
+
+- No open GitHub issues or open PRs were present at release prep time; release scope is represented by the merged PR and direct-commit inventory in the release notes.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.12.md`.
+
+
+## [0.18.11] - 2026-06-09
+
+Patch release for the post-`0.18.10` cleanup train: the `omx explore` command surface is hard-deprecated, `omx doctor` gains Spark/model lane routing diagnostics, launch-time tmux HUD splitting is safer in cramped windows, and the catalog registers the wiki skill manifest entry.
+
+### Changed
+
+- **`omx explore` command surface is hard-deprecated** — the explore command surface is fully retired and remaining `omx explore` mentions are removed from global AGENTS guidance.
+- **Catalog gains the wiki skill manifest entry** — the wiki skill manifest entry is registered so the skill is discoverable through the standard manifest surface.
+
+### Fixed
+
+- **`omx doctor` surfaces Spark/model lane routing** — doctor adds a Spark/model lane routing diagnostic so misrouted model lanes are visible during diagnosis.
+- **Launch-time HUD is safer in cramped tmux windows** — the launch-time HUD split is skipped inside cramped existing tmux windows to avoid unusable pane splits during startup.
+
+### PRs
+
+- #2746, #2747, #2750, #2755, #2758
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.10..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.11.md`.
+
+## [0.18.9] - 2026-06-03
+
+Patch release for the post-`0.18.8` update/runtime reliability train: stable/dev update channels, source-install packaging, Windows npm fallback, project-local runtime state lookup, cmux/tmux question rendering, deep-interview visibility/grounding, Autopilot/Ultragoal/review gate clarity, HUD pane scoping, and CI/release evidence hardening.
+
+### Changed
+
+- **Update channels are clearer** — stable and dev update paths are explicit, dev-source updates produce installable package artifacts, and update behavior is safer across local checkouts.
+- **Autopilot, review, and Ultragoal gates are clearer** — ralplan write guards are phase-aware, review subagent model/effort choices are respected, and Ultragoal HUD stays active until goals finish.
+- **Release and CI evidence is tighter** — fork PR CI avoids self-hosted skips, self-hosted prerequisite install is hardened, and 0.18.8 release evidence cleanup is captured as internal release hygiene.
+
+### Fixed
+
+- **Question and deep-interview rendering is more robust** — `omx question` works under cmux/tmux shims via env prefix delivery, short panes keep deep-interview questions visible, and deep-interview handoffs are grounded in repo docs.
+- **Project-local state lookup is safer** — boxed `OMX_ROOT` project memory lookup and project-local resume history listing preserve the intended project context during isolated launches.
+- **HUD/update edge cases are covered** — repeated tmux HUD reconciliation stays scoped to the emitting pane, and Windows update global-root lookup falls back to `npm.cmd`.
+
+### PRs
+
+- #2713, #2711, #2710, #2709, #2708, #2706, #2704, #2703, #2702, #2699, #2697, #2693, #2691, #2690
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.8..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.9.md`.
+
+## [0.18.8] - 2026-06-01
+
+Patch release for the post-`0.18.7` runtime reliability train: HUD/session ownership under native session drift, Autopilot replay and context-snapshot hardening, plugin hook/cache correctness, Team startup/disablement safety, native subagent guidance, and release/CI evidence improvements.
+
+### Changed
+
+- **HUD ownership is more session-authoritative** — source-pane scoping, resize-hook scoping, native session-id drift preservation, prompt-revive dedupe, and deleted-cwd safeguards reduce duplicate or stale HUD panes.
+- **Autopilot context and replay behavior is clearer** — terminal turn replay no longer reactivates completed Autopilot state, context snapshots are seeded/hardened, and task-seed provenance is documented.
+- **Team/native-agent guidance is tighter** — Team mode can be disabled, tmux worktree startup compatibility is fixed, native executor lanes stay leaf-only, and default native subagent routing guidance is corrected.
+- **Release and CI lanes are more explicit** — self-hosted Linux runner selection and GJC evidence lane optimization reduce avoidable broad CI churn.
+
+### Fixed
+
+- **Plugin hook cache and mirror behavior is safer** — stale hook cache refresh, setup-mode preservation, oversized Stop semantics, JSON fallback, and plugin hook metadata verification are protected.
+- **HUD edge cases are covered** — fallback authority respawn storms, escaped tmux separators, legacy focused panes, native session drift, and doctor panes for deleted cwd are handled.
+- **State and operator help improved** — state operation help and UltraQA temporary harness guidance are updated.
+
+### PRs
+
+- #2686, #2685, #2684, #2677, #2676, #2675, #2672, #2657, #2652, #2671, #2664, #2660, #2670, #2667, #2666, #2661, #2665, #2656, #2654, #2655, #2651, #2643, #2650, #2649, #2648, #2642, #2636, #2646, #2640, #2596
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.7..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.8.md`.
+
+## [0.18.7] - 2026-05-29
+
+Patch release for the post-`0.18.6` runtime reliability train: duplicate HUD and question-renderer pane prevention, HUD ownership preservation across native tmux session replacement, Stop-hook duplicate suppression safety, Autopilot/ralplan gate hardening, Hermes MCP pane routing, and Team coordination protocol updates.
+
+### Changed
+
+- **HUD ownership is more durable** — native session replacement preserves HUD ownership metadata, attached tmux HUD rendering stays singleton, and HUD watch remains bound to its live tmux cwd.
+- **Planning and automation gates are stricter** — ralplan remains a planning-only boundary, Autopilot completion requires gate evidence, and command-style Autopilot invocations route through the intended path.
+- **Team coordination is documented and typed** — lightweight team coordination protocol docs, state, and tests landed for the worker runtime surface.
+
+### Fixed
+
+- **Duplicate HUD panes are prevented** — standalone HUD restore and attached tmux rendering reuse existing same-owner panes instead of spawning duplicates.
+- **Duplicate question/Stop UI paths are safer** — question renderer panes close after answers, duplicate renderer panes are prevented, and duplicate worker Stop nudges preserve recovery evidence.
+- **Hermes MCP and detached tmux behavior are safer** — Hermes MCP tmux bridge pane routing is fixed and detached tmux history growth is constrained.
+- **Gitignore handling is protected** — effective gitignore regression coverage was added for release-critical file discovery.
+
+### PRs
+
+- #2571, #2573, #2574, #2583, #2593, #2594, #2595, #2605, #2608, #2609, #2611
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.6..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.7.md`.
+
+## [0.18.6] - 2026-05-27
+
+Patch release for the post-`0.18.5` Ultragoal/HUD rendering follow-up: adaptive HUD line budgets, tmux pane sizing from the same render policy, clearer current-Ultragoal accenting, ANSI-safe truncation, and watch-mode row-budget protection.
+
+### Changed
+
+- **Ultragoal HUD line budget is adaptive** — ordinary sessions keep the compact default while active Ultragoal state can use up to three bounded lines.
+- **HUD pane sizing follows render policy** — tmux reconcile/resize behavior now shares the Ultragoal-aware line-budget helper used by rendering.
+- **Current Ultragoal context is clearer** — the active goal uses a distinct magenta accent and compact output omits lower-priority next-goal text.
+
+### Fixed
+
+- **ANSI truncation is safer** — constrained-width truncation preserves ANSI styling.
+- **Watch-mode output respects the row budget** — watch rendering avoids adding an extra terminal row.
+
+### PRs
+
+- #2555
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.5..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.6.md`.
+
+## [0.18.5] - 2026-05-27
+
+Patch release for the post-`0.18.4` Ultragoal/HUD operator-experience train: clearer Ultragoal status when Codex goal storage is unavailable, more readable and compact HUD summaries, duplicate HUD pane prevention, safer `omx question`/Autopilot user-decision handling, narrower doctor warnings, and mandatory independent final review evidence for Ultragoal completion.
+
+### Changed
+
+- **Ultragoal final review evidence is stricter** — final aggregate completion now requires independent code-reviewer and architect evidence before the Codex goal can be marked complete.
+- **Ultragoal HUD summaries are more useful** — HUD output is compact, avoids duplicate combined-state summaries, and can show next active/pending Ultragoal items instead of only the current line.
+- **Autopilot preserves operator decisions** — deep-interview question handling keeps explicit user decisions intact while waiting through `omx question`.
+
+### Fixed
+
+- **Ultragoal status handles unavailable Codex goal storage** — goal DB unavailability is reported as recovery evidence instead of confusing completion state.
+- **HUD pane ownership converges cleanly** — Team/Ultragoal HUD panes no longer duplicate, and convergence still works when pane environment variables are absent.
+- **Doctor shared-skill warnings are narrower** — doctor avoids noisy shared skill-root warnings outside the relevant ownership boundary.
+
+### PRs
+
+- #2531, #2532, #2535, #2539, #2544, #2545, #2546, #2549, #2553, #2554
+
+### Issues
+
+- No separately closed GitHub issues were found for the `v0.18.4..HEAD` release range; the release scope is represented by the merged PR inventory above.
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.5.md`.
+
+## [0.18.4] - 2026-05-26
+
+Patch release for the post-`0.18.3` runtime-safety train: Ultragoal recovery, deprecated explore guidance, Team/HUD ownership fixes, plugin native-agent setup reliability, project-local trust sync, Autopilot question waiting, and ralplan reviewer-contract hardening.
+
+### Changed
+
+- **Explore is formally deprecated** — runtime guidance no longer recommends `omx explore` for new repository lookup work, while leaving compatibility behavior available for legacy callers.
+- **Ralplan reviewer contracts are tighter** — reviewer subagents now receive narrower instructions so consensus handoffs stay grounded and do not overstep execution authority.
+
+### Fixed
+
+- **Ultragoal recovery is safer** — plain-label checklist sections are ignored, and completed aggregate goals no longer trigger unrecoverable Stop recovery loops.
+- **Autopilot waits for operator answers** — deep-interview question flow can now block on `omx question` instead of racing ahead.
+- **Team and HUD ownership is cleaner** — worker UserPromptSubmit no longer owns leader HUD reconciliation, and duplicate HUD pane spawn convergence is fixed.
+- **Plugin/native-agent setup is more reliable** — doctor now surfaces missing reviewer roles, plugin native-agent role setup CI is fixed, and plugin-only obsolete native agents are preserved.
+- **Project-local trust sync relaunches safely** — Codex config trust sync no longer corrupts config during relaunch.
+
+### PRs
+
+- #2499, #2501, #2502, #2504, #2507, #2508, #2515, #2519, #2521, #2522, #2524, #2525
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.4.md`.
+
+## [0.18.3] - 2026-05-25
+
+Patch release for the post-`0.18.2` reliability and operator-experience train: HUD/tmux lifecycle cleanup, Team diff gutter preservation, auth slot hot-swap support, visible explore prompt syntax guidance, deep-interview runtime config overrides, stricter `plan_then_execute` handoff authority, plugin-owned hook preservation, and the Scholastic ontology reviewer agent.
+
+### Added
+
+- **Scholastic ontology reviewer** — adds a first-class Scholastic reviewer agent across definitions, native config, catalog, plugin metadata, and docs.
+- **Skills/agents bloat audit collateral** — records the inventory and connectivity roadmap for future consolidation work.
+
+### Changed
+
+- **Deep-interview runtime configuration** — supports `deepInterview` runtime config overrides and mirrors the guidance through canonical and plugin skill surfaces.
+- **Auth slot hot-swap support** — includes the auth slot hot-swap wrapper from the final `dev` delta.
+- **Explore prompt syntax visibility** — keeps prompt syntax visible in runtime guidance.
+- **Handoff authority is stricter** — `plan_then_execute` downstream authority is enforced as a binding gate for deep-interview/ralplan handoffs.
+
+### Fixed
+
+- **HUD lifecycle and ownership** — coalesces launch HUD panes by leader, preserves session id and owner env during reconcile, reaps dead-leader HUD panes, and reuses the existing HUD during UserPromptSubmit revive.
+- **Team diff readability** — preserves diff gutters on wrapped multi-line hunks.
+- **Plugin hook ownership** — respects plugin-owned hooks without overwriting user/plugin surfaces during setup/update paths.
+
+### PRs
+
+- #2474, #2476, #2477, #2478, #2481, #2482, #2483, #2484, #2485, #2486, #2487, #2488, #2489, #2491, #2492, #2493, #2494, #2495
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.3.md`.
+- Accepted residual risk: one `cargo test` assertion in `omx-explore` process-group timeout cleanup was waived by release-owner direction for this cut.
+
+## [0.18.2] - 2026-05-23
+
+Patch release for the closed post-`0.18.1` issue train. This release promotes the `dev` fixes for every currently closed, completed GitHub issue opened after `v0.18.1`, plus the Prometheus Strict planner surface and Ultragoal HUD progress display that also merged during the compare range.
+
+### Added
+
+- **Prometheus Strict recipe workflow** — restores a recipe-only interview-driven planner surface with `omx question` routing, native agent definitions, catalog entries, mirrored plugin skill files, and dogfood documentation (#2415, #2437).
+- **Ultragoal HUD progress** — HUD output now summarizes active Ultragoal progress and tightens review follow-up handling so long-running durable goals stay visible during execution (#2472).
+
+### Changed
+
+- **Autopilot and planning handoffs are more auditable** — Autopilot now exposes the full durable phase chain, ralplan consensus requires explicit Architect/Critic evidence before handoff, and ralplan examples point to Ultragoal as the default durable execution path (#2432, #2447, #2455).
+- **Deep-interview remains a requirements boundary** — deep-interview handoffs now avoid implicit implementation and preserve explicit execution transition requirements (#2427).
+- **Research workflow guidance is clearer** — best-practice research, Autoresearch, Autoresearch Goal, and ralplan now have sharper boundaries, with in-repo docs CSS paths verified (#2469).
+
+### Fixed
+
+- **Plugin/native hook reliability** — doctor no longer warns about missing setup-owned `hooks.json` when plugin-mode hook coverage is valid, native review subagents no longer activate workflow state from quoted parent keywords, and project-scope runtime `CODEX_HOME` launches no longer duplicate native hooks or lose trust state (#2431, #2448, #2471).
+- **Tmux/HUD/madmax stability** — tmux 3.2a-compatible resize hooks, per-run madmax detached lock identity, stale-lock diagnostics/recovery, boxed `OMX_ROOT` forwarding, per-leader HUD ownership, and clearer same-directory madmax lock diagnostics are included (#2434, #2436, #2442, #2452, #2461, #2463).
+- **Team and notification safety** — team startup-direct evidence gates, team Stop state isolation, and bounded Codex Desktop `turn-ended` notification dispatch prevent false success paths and runaway notify storms (#2439, #2450, #2457).
+- **Ultragoal recovery** — unavailable Codex goal storage such as `no such table: thread_goals` is classified and checkpointed as non-terminal blocked recovery evidence instead of trapping completed work (#2467).
+
+### Closed issue audit
+
+Opened after `v0.18.1` and currently closed:
+
+- Completed and merged to `dev`: #2429→#2431, #2430→#2432, #2433→#2434, #2435→#2436, #2438→#2439, #2440→#2442, #2443→#2447, #2445→#2448, #2449→#2450, #2451→#2452, #2453→#2455, #2456→#2457, #2460→#2461, #2462→#2463, #2466→#2467, #2468→#2469, #2470→#2471.
+- Closed as not planned / not an execution-track merge: #2428 (too broad; requested narrower follow-ups) and #2465 (contribution-gate closure). These had no required release merge.
+
+### PRs
+
+- #2415, #2427, #2431, #2432, #2434, #2436, #2437, #2439, #2442, #2447, #2448, #2450, #2452, #2455, #2457, #2461, #2463, #2467, #2469, #2471, #2472
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.2.md`.
+
+
+## [0.18.0] - 2026-05-19
+
+Minor release focused on local-generation infrastructure, SparkShell operator safety, and runtime reliability after `0.17.3`. The release adds the OMX API gateway, routes SparkShell summaries through the local API surface, improves real/local generation compatibility, and closes a cluster of hook, notify, tmux, Windows MCP, and workflow-state regressions found while preparing the release.
+
+### Added
+
+- **OMX API gateway for local generation** — new `omx api` support provides a localhost-compatible API surface for OMX-owned generation flows and SparkShell summaries.
+- **Bounded best-practice research workflow** — `$best-practice-research` gives release and implementation work an upstream-evidence-first workflow with explicit bounds.
+- **SparkShell diagnostics for operators** — SparkShell can summarize team panes, cache pane observations incrementally, preserve passthrough contracts, and keep raw secrets out of summaries.
+
+### Changed
+
+- **Real/local generation compatibility** — local real generation paths and Responses metadata propagation are aligned with the OMX API gateway.
+- **Release and CI readiness** — targeted CI lanes reduce wasted PR work, API CLI tests are more reliable under load, and the release train now includes `omx api` / `omx sparkshell` smoke coverage.
+- **Workflow durability across compaction** — autopilot review state and autoresearch-goal Stop reconciliation survive the handoff conditions that previously caused review skips or stale loops.
+
+### Fixed
+
+- **Notify recursion and fork bombs** — stale wrapper recursion, `previousNotify` self-reference, fallback watcher respawns, and dispatcher recursive forks are blocked.
+- **Stop/hook false positives** — stale Ralph/ralplan state, autoresearch-goal reconciliation drift, MCP transport false positives, and tmux diagnostic false positives no longer trigger erroneous lifecycle loops.
+- **Team/tmux/HUD/Windows reliability** — wrapped tmux drafts are no longer trusted as sent input, HUD resize hooks survive reflow, worker tmux rc fan-out is stopped, provider env vars are preserved for directly launched tmux sessions, and Windows MCP siblings avoid duplicate watchdog collisions.
+- **Advisor prompt compatibility** — `omx ask` role prompts that start with YAML frontmatter are handled correctly.
+- **0.18.0 release blockers** — API auth defaults, request bounds, redaction, help text, version metadata, and smoke commands were hardened before release.
+
+### PRs
+
+- #2295, #2332, #2334, #2335, #2338, #2339, #2341, #2342, #2344, #2345, #2347, #2349, #2351, #2357, #2359, #2360, #2361, #2365, #2367, #2372, #2374, #2375, #2376
+
+### Verification
+
+- Release readiness evidence is tracked in `docs/qa/release-readiness-0.18.0.md`.
 
 ## [0.17.3] - 2026-05-14
 

@@ -5,7 +5,7 @@ import { getStateDir } from '../mcp/state-paths.js';
 import { writeAtomic } from '../team/state.js';
 import { sleep } from '../utils/sleep.js';
 import { appendQuestionAnsweredEventOnce, appendQuestionEvent, normalizeSubmittedAnswers, resolveQuestionRunId } from './events.js';
-import { injectQuestionAnswersToPane as defaultInjectQuestionAnswersToPane } from './renderer.js';
+import { closeQuestionRenderer as defaultCloseQuestionRenderer } from './renderer.js';
 import { getNormalizedQuestionType, isMultiAnswerableQuestion, normalizeQuestionInput } from './types.js';
 import type {
   NormalizedQuestionItem,
@@ -22,10 +22,7 @@ const DEFAULT_POLL_INTERVAL_MS = 100;
 const QUESTION_SUBMIT_LOCK_STALE_MS = 30_000;
 const QUESTION_SUBMIT_LOCK_TIMEOUT_MS = 10_000;
 
-export type InjectQuestionAnswersToPane = (
-  paneId: string,
-  answers: QuestionAnswerEntry[],
-) => boolean;
+export type CloseQuestionRenderer = (renderer: QuestionRendererState | undefined) => boolean;
 
 export type QuestionSubmitFailureCode =
   | 'question_unknown'
@@ -50,8 +47,17 @@ export function getQuestionStateDir(cwd: string, sessionId?: string): string {
   return join(getStateDir(cwd, sessionId), QUESTION_NAMESPACE);
 }
 
+export function getQuestionStateDirForStateDir(stateDir: string, sessionId?: string): string {
+  const scopedStateDir = sessionId ? join(stateDir, 'sessions', sessionId) : stateDir;
+  return join(scopedStateDir, QUESTION_NAMESPACE);
+}
+
 export function getQuestionRecordPath(cwd: string, questionId: string, sessionId?: string): string {
   return join(getQuestionStateDir(cwd, sessionId), `${questionId}.json`);
+}
+
+export function getQuestionRecordPathForStateDir(stateDir: string, questionId: string, sessionId?: string): string {
+  return join(getQuestionStateDirForStateDir(stateDir, sessionId), `${questionId}.json`);
 }
 
 export async function writeQuestionRecord(recordPath: string, record: QuestionRecord): Promise<void> {
@@ -121,25 +127,49 @@ export async function updateQuestionRecord(
 export async function markQuestionPrompting(
   recordPath: string,
   renderer: QuestionRendererState,
+  options: { closeQuestionRenderer?: CloseQuestionRenderer } = {},
 ): Promise<QuestionRecord> {
-  return updateQuestionRecord(recordPath, (record) => ({
-    ...record,
-    status: isTerminalQuestionStatus(record.status) ? record.status : 'prompting',
-    updated_at: new Date().toISOString(),
-    renderer,
-  }));
+  return await withQuestionSubmitLock(recordPath, async () => {
+    let rendererToClose: QuestionRendererState | undefined;
+    const updated = await updateQuestionRecord(recordPath, (record) => {
+      if (isTerminalQuestionStatus(record.status)) {
+        rendererToClose = renderer;
+        return record;
+      }
+      return {
+        ...record,
+        status: 'prompting',
+        updated_at: new Date().toISOString(),
+        renderer,
+      };
+    });
+    if (rendererToClose) maybeCloseQuestionRenderer(rendererToClose, options.closeQuestionRenderer);
+    return updated;
+  });
 }
 
 export async function markQuestionAnswered(
   recordPath: string,
   answerOrAnswers: QuestionAnswer | QuestionAnswerEntry[],
-  options: { injectAnswersToPane?: InjectQuestionAnswersToPane } = {},
+  options: { closeQuestionRenderer?: CloseQuestionRenderer } = {},
 ): Promise<QuestionRecord> {
+  const { record, answered } = await withQuestionSubmitLock(recordPath, () => persistQuestionAnswered(recordPath, answerOrAnswers));
+  if (answered) runAnsweredQuestionSideEffects(record, options);
+  return record;
+}
+
+async function persistQuestionAnswered(
+  recordPath: string,
+  answerOrAnswers: QuestionAnswer | QuestionAnswerEntry[],
+): Promise<{ record: QuestionRecord; answered: boolean }> {
+  let answered = false;
   const updated = await updateQuestionRecord(recordPath, (record) => {
+    if (isTerminalQuestionStatus(record.status)) return record;
     const answers = Array.isArray(answerOrAnswers)
       ? answerOrAnswers
       : [{ question_id: record.questions?.[0]?.id ?? 'q-1', index: 0, answer: answerOrAnswers }];
     const firstAnswer = answers[0]?.answer;
+    answered = true;
     return {
       ...record,
       status: 'answered',
@@ -149,19 +179,21 @@ export async function markQuestionAnswered(
       error: undefined,
     };
   });
-  maybeInjectQuestionAnswersToReturnPane(updated, options.injectAnswersToPane);
-  return updated;
+  return { record: updated, answered };
 }
 
-function maybeInjectQuestionAnswersToReturnPane(
+function runAnsweredQuestionSideEffects(
   record: QuestionRecord,
-  injectAnswersToPane: InjectQuestionAnswersToPane = defaultInjectQuestionAnswersToPane,
+  options: { closeQuestionRenderer?: CloseQuestionRenderer } = {},
+): void {
+  maybeCloseQuestionRenderer(record.renderer, options.closeQuestionRenderer);
+}
+
+function maybeCloseQuestionRenderer(
+  renderer: QuestionRendererState | undefined,
+  closeQuestionRenderer: CloseQuestionRenderer = defaultCloseQuestionRenderer,
 ): boolean {
-  const returnTarget = record.renderer?.return_target;
-  if (record.renderer?.return_transport !== 'tmux-send-keys') return false;
-  if (typeof returnTarget !== 'string' || !/^%\d+$/.test(returnTarget.trim())) return false;
-  if (!record.answers?.length) return false;
-  return injectAnswersToPane(returnTarget.trim(), record.answers);
+  return closeQuestionRenderer(renderer);
 }
 
 function isValidQuestionId(questionId: string): boolean {
@@ -185,16 +217,26 @@ function lockOwnerToken(): string {
   return `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
 }
 
-async function maybeRecoverStaleQuestionLock(lockDir: string): Promise<boolean> {
-  try {
-    const info = await stat(lockDir);
-    if (Date.now() - info.mtimeMs > QUESTION_SUBMIT_LOCK_STALE_MS) {
-      await rm(lockDir, { recursive: true, force: true });
-      return true;
-    }
-  } catch {
+async function assertQuestionSubmitLockNotStale(lockDir: string): Promise<void> {
+  const observedLock = await stat(lockDir).catch(() => null);
+  if (!observedLock) return;
+  const token = await readFile(join(lockDir, 'owner'), 'utf8').catch(() => '');
+  const pid = Number(/^(\d+)\./.exec(token.trim())?.[1]);
+  if (Number.isSafeInteger(pid) && pid > 0) {
+    try { process.kill(pid, 0); return; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return; }
+  } else {
+    try {
+      const info = await stat(lockDir);
+      if (Date.now() - info.mtimeMs <= QUESTION_SUBMIT_LOCK_STALE_MS) return;
+    } catch { return; }
   }
-  return false;
+  const currentToken = await readFile(join(lockDir, 'owner'), 'utf8').catch(() => '');
+  const currentLock = await stat(lockDir).catch(() => null);
+  if (currentToken !== token || !currentLock
+    || currentLock.dev !== observedLock.dev || currentLock.ino !== observedLock.ino) return;
+  // shortcut: abandoned submit locks need manual recovery until owner-fenced reclamation is available.
+  throw new QuestionSubmitError('question_not_open', `question_submit_lock_recovery_required:${lockDir}: Confirm no operation is using this lock before manually removing it.`);
 }
 
 async function withQuestionSubmitLock<T>(recordPath: string, fn: () => Promise<T>): Promise<T> {
@@ -216,7 +258,7 @@ async function withQuestionSubmitLock<T>(recordPath: string, fn: () => Promise<T
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       if (err.code !== 'EEXIST') throw error;
-      if (await maybeRecoverStaleQuestionLock(lockDir)) continue;
+      await assertQuestionSubmitLockNotStale(lockDir);
       if (Date.now() > deadline) {
         throw new QuestionSubmitError('question_not_open', `Timed out acquiring submit lock for ${recordPath}`);
       }
@@ -396,7 +438,7 @@ export async function submitQuestionAnswerById(
   cwd: string,
   questionId: string,
   answerPayload: unknown,
-  options: { sessionId?: string; runId?: string; injectAnswersToPane?: InjectQuestionAnswersToPane } = {},
+  options: { sessionId?: string; runId?: string; closeQuestionRenderer?: CloseQuestionRenderer } = {},
 ): Promise<{ recordPath: string; record: QuestionRecord }> {
   const normalizedQuestionId = questionId.trim();
   if (!isValidQuestionId(normalizedQuestionId)) {
@@ -404,7 +446,7 @@ export async function submitQuestionAnswerById(
   }
 
   const recordPath = getQuestionRecordPath(cwd, normalizedQuestionId, options.sessionId);
-  return await withQuestionSubmitLock(recordPath, async () => {
+  const result = await withQuestionSubmitLock(recordPath, async () => {
     const current = await readQuestionRecord(recordPath);
     if (!current) throw new QuestionSubmitError('question_unknown', `Unknown question id: ${normalizedQuestionId}`);
     if (current.status !== 'pending' && current.status !== 'prompting') {
@@ -421,12 +463,12 @@ export async function submitQuestionAnswerById(
     } catch (error) {
       throw new QuestionSubmitError('question_invalid_answer', error instanceof Error ? error.message : String(error));
     }
-    const record = await markQuestionAnswered(recordPath, answers, {
-      injectAnswersToPane: options.injectAnswersToPane,
-    });
+    const { record } = await persistQuestionAnswered(recordPath, answers);
     await appendQuestionAnsweredEventOnce(cwd, record, { recordPath, runId: options.runId });
     return { recordPath, record };
   });
+  runAnsweredQuestionSideEffects(result.record, options);
+  return result;
 }
 
 export async function markQuestionTerminalError(
@@ -435,20 +477,46 @@ export async function markQuestionTerminalError(
   code: string,
   message: string,
 ): Promise<QuestionRecord> {
-  return updateQuestionRecord(recordPath, (record) => ({
-    ...record,
-    status,
-    updated_at: new Date().toISOString(),
-    error: {
-      code,
-      message,
-      at: new Date().toISOString(),
-    },
-  }));
+  return await withQuestionSubmitLock(recordPath, () => updateQuestionRecord(recordPath, (record) => (
+    isTerminalQuestionStatus(record.status) ? record : {
+      ...record,
+      status,
+      updated_at: new Date().toISOString(),
+      error: {
+        code,
+        message,
+        at: new Date().toISOString(),
+      },
+    }
+  )));
+}
+
+export async function markQuestionSuperseded(
+  recordPath: string,
+  options: { nowIso?: string; closeQuestionRenderer?: CloseQuestionRenderer } = {},
+): Promise<QuestionRecord | null> {
+  return await withQuestionSubmitLock(recordPath, async () => {
+    const current = await readQuestionRecord(recordPath);
+    if (!current || (current.status !== 'pending' && current.status !== 'prompting')) return null;
+    const nowIso = options.nowIso ?? new Date().toISOString();
+    const record: QuestionRecord = {
+      ...current,
+      status: 'superseded',
+      updated_at: nowIso,
+      error: {
+        code: 'question_superseded',
+        message: 'Question was superseded by a newer omx question launch for the same session.',
+        at: nowIso,
+      },
+    };
+    await writeQuestionRecord(recordPath, record);
+    maybeCloseQuestionRenderer(record.renderer, options.closeQuestionRenderer);
+    return record;
+  });
 }
 
 export function isTerminalQuestionStatus(status: QuestionStatus): boolean {
-  return status === 'answered' || status === 'aborted' || status === 'error';
+  return status === 'answered' || status === 'aborted' || status === 'error' || status === 'superseded';
 }
 
 export async function waitForQuestionTerminalState(
@@ -468,14 +536,17 @@ export async function waitForQuestionTerminalState(
     const record = await readQuestionRecord(recordPath);
     if (!record) throw new Error(`Question record not found while waiting: ${recordPath}`);
     if (isTerminalQuestionStatus(record.status)) return record;
-    if (options.rendererAlive && !options.rendererAlive(record)) {
-      throw new Error(
-        options.rendererDeathMessage?.(record)
-          ?? `Question renderer ${record.renderer?.renderer ?? 'unknown'} exited before answering.`,
-      );
-    }
-    if (typeof timeoutMs === 'number' && timeoutMs >= 0 && Date.now() - startedAt > timeoutMs) {
-      throw new Error(`Timed out waiting for question answer after ${timeoutMs}ms`);
+    const rendererDead = options.rendererAlive && !options.rendererAlive(record);
+    const timedOut = typeof timeoutMs === 'number' && timeoutMs >= 0 && Date.now() - startedAt > timeoutMs;
+    if (rendererDead || timedOut) {
+      return await withQuestionSubmitLock(recordPath, async () => {
+        const current = await readQuestionRecord(recordPath);
+        if (current && isTerminalQuestionStatus(current.status)) return current;
+        throw new Error(rendererDead
+          ? options.rendererDeathMessage?.(record)
+            ?? `Question renderer ${record.renderer?.renderer ?? 'unknown'} exited before answering.`
+          : `Timed out waiting for question answer after ${timeoutMs}ms`);
+      });
     }
     await sleep(pollIntervalMs);
   }

@@ -9,15 +9,21 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { readFile, writeFile, mkdir, rename } from 'fs/promises';
 import { join } from 'path';
-import { existsSync } from 'fs';
+import { randomBytes } from 'crypto';
+import { existsSync, readFileSync, statSync } from 'fs';
+import { withCrossProcessFileLockSync } from '../subagents/tracker.js';
 import { parseNotepadPruneDaysOld } from './memory-validation.js';
 import { autoStartStdioMcpServer } from './bootstrap.js';
 import { resolveWorkingDirectoryForState } from './state-paths.js';
+import { resolveProjectMemoryPath } from '../utils/paths.js';
+import {
+  MAX_ACTIVE_DIRECTIVES, MAX_DIRECTIVE_CHARS, directiveId, isDirectiveActive, resolveExpiry,
+  type Directive,
+} from '../utils/directives.js';
 
 function getMemoryPath(wd: string): string {
-  return join(wd, '.omx', 'project-memory.json');
+  return resolveProjectMemoryPath(wd) ?? join(wd, '.omx', 'project-memory.json');
 }
 
 function getNotepadPath(wd: string): string {
@@ -30,7 +36,15 @@ interface ProjectMemory {
   conventions?: string;
   structure?: string;
   notes?: Array<{ category: string; content: string; timestamp: string }>;
-  directives?: Array<{ directive: string; priority: string; context?: string; timestamp: string }>;
+  directives?: Directive[];
+}
+
+function readProjectMemory(path: string): ProjectMemory {
+  const value: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid project memory object at ${path}`);
+  }
+  return value as ProjectMemory;
 }
 
 const server = new Server(
@@ -87,9 +101,25 @@ export function buildMemoryServerTools() {
           directive: { type: 'string', description: 'The directive text' },
           priority: { type: 'string', enum: ['high', 'normal'] },
           context: { type: 'string' },
+          expires_at: { type: 'string', description: 'ISO time after which the directive is ignored' },
+          ttl: { type: 'string', description: 'Lifetime such as 30m, 2h, 1d (ignored if expires_at is set)' },
           workingDirectory: { type: 'string' },
         },
         required: ['directive'],
+      },
+    },
+    {
+      name: 'project_memory_list_directives',
+      description: 'List active (unexpired) directives with id, priority, created time and expiry.',
+      inputSchema: { type: 'object', properties: { workingDirectory: { type: 'string' } } },
+    },
+    {
+      name: 'project_memory_remove_directive',
+      description: 'Remove a directive by id. Unknown ids are an error.',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, workingDirectory: { type: 'string' } },
+        required: ['id'],
       },
     },
     // Notepad tools
@@ -183,6 +213,29 @@ export async function handleMemoryToolCall(request: {
     };
   }
 
+  const memoryWrite = ['project_memory_write', 'project_memory_add_note', 'project_memory_add_directive', 'project_memory_remove_directive'].includes(name);
+  const notepadWrite = ['notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune'].includes(name);
+  if (memoryWrite || notepadWrite) {
+    const path = memoryWrite ? getMemoryPath(wd) : getNotepadPath(wd);
+    return withCrossProcessFileLockSync(path, (lock) => handleMemoryOperation(name, a, wd, (contents) => {
+      lock.assertOwnership();
+      lock.publish(memoryWrite ? pruneExpiredDirectives(contents) : contents);
+    }));
+  }
+  return handleMemoryOperation(name, a, wd);
+}
+
+/** The one prune point: every project-memory write drops expired directives. */
+function pruneExpiredDirectives(contents: string): string {
+  const data = JSON.parse(contents) as ProjectMemory;
+  if (!Array.isArray(data.directives)) return contents;
+  data.directives = data.directives.filter((d) => isDirectiveActive(d));
+  return JSON.stringify(data, null, 2);
+}
+
+function handleMemoryOperation(
+  name: string, a: Record<string, unknown>, wd: string, publish?: (contents: string) => void,
+) {
   switch (name) {
     // === Project Memory ===
     case 'project_memory_read': {
@@ -192,10 +245,11 @@ export async function handleMemoryToolCall(request: {
       }
       let data: ProjectMemory = {};
       try {
-        data = JSON.parse(await readFile(memPath, 'utf-8')) as ProjectMemory;
+        data = readProjectMemory(memPath);
       } catch {
         data = {};
       }
+      if (Array.isArray(data.directives)) data.directives = data.directives.filter((d) => isDirectiveActive(d));
       const section = a.section as string | undefined;
       if (section && section !== 'all' && section in data) {
         return text((data as Record<string, unknown>)[section]);
@@ -205,34 +259,23 @@ export async function handleMemoryToolCall(request: {
 
     case 'project_memory_write': {
       const memPath = getMemoryPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       const merge = a.merge as boolean;
       const newMem = a.memory as Record<string, unknown>;
       if (merge && existsSync(memPath)) {
-        let existing: Record<string, unknown> = {};
-        try {
-          existing = JSON.parse(await readFile(memPath, 'utf-8')) as Record<string, unknown>;
-        } catch {
-          existing = {};
-        }
+        const existing = readProjectMemory(memPath);
         const merged = { ...existing, ...newMem };
-        await writeFile(memPath, JSON.stringify(merged, null, 2));
+        publish!(JSON.stringify(merged, null, 2));
       } else {
-        await writeFile(memPath, JSON.stringify(newMem, null, 2));
+        publish!(JSON.stringify(newMem, null, 2));
       }
       return text({ success: true });
     }
 
     case 'project_memory_add_note': {
       const memPath = getMemoryPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       let data: ProjectMemory = {};
       if (existsSync(memPath)) {
-        try {
-          data = JSON.parse(await readFile(memPath, 'utf-8')) as ProjectMemory;
-        } catch {
-          data = {};
-        }
+        data = readProjectMemory(memPath);
       }
       if (!data.notes) data.notes = [];
       data.notes.push({
@@ -240,29 +283,52 @@ export async function handleMemoryToolCall(request: {
         content: a.content as string,
         timestamp: new Date().toISOString(),
       });
-      await writeFile(memPath, JSON.stringify(data, null, 2));
+      publish!(JSON.stringify(data, null, 2));
       return text({ success: true, noteCount: data.notes.length });
     }
 
     case 'project_memory_add_directive': {
       const memPath = getMemoryPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       let data: ProjectMemory = {};
       if (existsSync(memPath)) {
-        try {
-          data = JSON.parse(await readFile(memPath, 'utf-8')) as ProjectMemory;
-        } catch {
-          data = {};
-        }
+        data = readProjectMemory(memPath);
       }
-      if (!data.directives) data.directives = [];
-      data.directives.push({
-        directive: a.directive as string,
+      const active = (data.directives ?? []).filter((d) => isDirectiveActive(d));
+      const body = a.directive as string;
+      if (body.length > MAX_DIRECTIVE_CHARS) return fail(`directive_limit: max ${MAX_DIRECTIVE_CHARS} characters per directive`);
+      if (active.length >= MAX_ACTIVE_DIRECTIVES) return fail(`directive_limit: ${MAX_ACTIVE_DIRECTIVES} active directives; remove one first`);
+      let expiresAt: string | undefined;
+      try { expiresAt = resolveExpiry(a.expires_at, a.ttl); } catch (e) { return fail((e as Error).message); }
+      const now = new Date().toISOString();
+      const id = `dir-${randomBytes(4).toString('hex')}`;
+      active.push({
+        id,
+        directive: body,
         priority: (a.priority as string) || 'normal',
         context: a.context as string | undefined,
-        timestamp: new Date().toISOString(),
+        timestamp: now,
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
       });
-      await writeFile(memPath, JSON.stringify(data, null, 2));
+      data.directives = active; // expired entries are pruned on write
+      publish!(JSON.stringify(data, null, 2));
+      return text({ success: true, id, directiveCount: active.length });
+    }
+
+    case 'project_memory_list_directives': {
+      const memPath = getMemoryPath(wd);
+      const all = existsSync(memPath) ? readProjectMemory(memPath).directives ?? [] : [];
+      return text(all.filter((d) => isDirectiveActive(d)).map((d) => ({
+        id: directiveId(d), priority: d.priority, directive: d.directive, created: d.timestamp, expires_at: d.expires_at ?? null,
+      })));
+    }
+
+    case 'project_memory_remove_directive': {
+      const memPath = getMemoryPath(wd);
+      const data: ProjectMemory = existsSync(memPath) ? readProjectMemory(memPath) : {};
+      const all = data.directives ?? [];
+      if (!all.some((d) => directiveId(d) === a.id)) return fail(`unknown directive id: ${String(a.id)}`);
+      data.directives = all.filter((d) => isDirectiveActive(d) && directiveId(d) !== a.id);
+      publish!(JSON.stringify(data, null, 2));
       return text({ success: true, directiveCount: data.directives.length });
     }
 
@@ -272,7 +338,7 @@ export async function handleMemoryToolCall(request: {
       if (!existsSync(notePath)) {
         return text({ exists: false, content: '' });
       }
-      const content = await readFile(notePath, 'utf-8');
+      const content = readFileSync(notePath, 'utf-8');
       const section = a.section as string | undefined;
       if (section && section !== 'all') {
         const sectionContent = extractSection(content, section);
@@ -283,11 +349,10 @@ export async function handleMemoryToolCall(request: {
 
     case 'notepad_write_priority': {
       const notePath = getNotepadPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       const content = a.content as string;
       let existing: string;
       try {
-        existing = await readFile(notePath, 'utf-8');
+        existing = readFileSync(notePath, 'utf-8');
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           existing = '';
@@ -296,19 +361,16 @@ export async function handleMemoryToolCall(request: {
         }
       }
       existing = replaceSection(existing, 'PRIORITY', content.slice(0, 500));
-      const tmpPath = notePath + '.tmp.' + process.pid;
-      await writeFile(tmpPath, existing);
-      await rename(tmpPath, notePath);
+      publish!(existing);
       return text({ success: true });
     }
 
     case 'notepad_write_working': {
       const notePath = getNotepadPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       const entry = `\n[${new Date().toISOString()}] ${a.content as string}`;
       let existing: string;
       try {
-        existing = await readFile(notePath, 'utf-8');
+        existing = readFileSync(notePath, 'utf-8');
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           existing = '';
@@ -317,19 +379,16 @@ export async function handleMemoryToolCall(request: {
         }
       }
       existing = appendToSection(existing, 'WORKING MEMORY', entry);
-      const tmpPath = notePath + '.tmp.' + process.pid;
-      await writeFile(tmpPath, existing);
-      await rename(tmpPath, notePath);
+      publish!(existing);
       return text({ success: true });
     }
 
     case 'notepad_write_manual': {
       const notePath = getNotepadPath(wd);
-      await mkdir(join(wd, '.omx'), { recursive: true });
       const entry = `\n${a.content as string}`;
       let existing: string;
       try {
-        existing = await readFile(notePath, 'utf-8');
+        existing = readFileSync(notePath, 'utf-8');
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
           existing = '';
@@ -338,9 +397,7 @@ export async function handleMemoryToolCall(request: {
         }
       }
       existing = appendToSection(existing, 'MANUAL', entry);
-      const tmpPath = notePath + '.tmp.' + process.pid;
-      await writeFile(tmpPath, existing);
-      await rename(tmpPath, notePath);
+      publish!(existing);
       return text({ success: true });
     }
 
@@ -358,28 +415,27 @@ export async function handleMemoryToolCall(request: {
       }
       const days = parsedDays.days;
       const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
-      const content = await readFile(notePath, 'utf-8');
+      const content = readFileSync(notePath, 'utf-8');
       const workingSection = extractSection(content, 'WORKING MEMORY');
       if (!workingSection) {
         return text({ pruned: 0, message: 'No working memory entries found' });
       }
       const lines = workingSection.split('\n');
       let pruned = 0;
+      let pruneEntry = false;
       const kept: string[] = [];
       for (const line of lines) {
         const match = line.match(/^\[(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)\]/);
         if (match) {
           const entryTime = new Date(match[1]).getTime();
-          if (entryTime < cutoff) {
-            pruned++;
-            continue;
-          }
+          pruneEntry = entryTime < cutoff;
+          if (pruneEntry) pruned++;
         }
-        kept.push(line);
+        if (!pruneEntry) kept.push(line);
       }
       if (pruned > 0) {
         const updated = replaceSection(content, 'WORKING MEMORY', kept.join('\n'));
-        await writeFile(notePath, updated);
+        publish!(updated);
       }
       return text({ pruned, remaining: kept.filter(l => l.match(/^\[/)).length });
     }
@@ -389,8 +445,8 @@ export async function handleMemoryToolCall(request: {
       if (!existsSync(notePath)) {
         return text({ exists: false, size: 0, entryCount: 0, oldestEntry: null });
       }
-      const content = await readFile(notePath, 'utf-8');
-      const stats = await import('fs/promises').then(fs => fs.stat(notePath));
+      const content = readFileSync(notePath, 'utf-8');
+      const stats = statSync(notePath);
       const workingSection = extractSection(content, 'WORKING MEMORY');
       const timestamps: string[] = [];
       if (workingSection) {
@@ -421,6 +477,10 @@ export async function handleMemoryToolCall(request: {
 }
 
 server.setRequestHandler(CallToolRequestSchema, handleMemoryToolCall);
+
+function fail(message: string) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }], isError: true };
+}
 
 function text(data: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };

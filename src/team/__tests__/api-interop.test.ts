@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -30,8 +30,9 @@ import {
   updateWorkerHeartbeat,
   writeMonitorSnapshot,
   writeWorkerStatus,
+  readTeamConfig,
+  saveTeamConfig,
 } from '../state.js';
-
 async function setupTeam(name: string): Promise<{ cwd: string; cleanup: () => Promise<void> }> {
   const cwd = await mkdtemp(join(tmpdir(), `omx-interop-${name}-`));
   const previousTeamStateRoot = process.env.OMX_TEAM_STATE_ROOT;
@@ -106,12 +107,18 @@ function writeJson(file, value) {
   fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\\n');
 }
 if (argv[0] === 'schema') {
-  process.stdout.write(JSON.stringify({ schema_version: 1, commands: [], events: [], transport: 'tmux' }) + '\\n');
+  process.stdout.write(JSON.stringify({ schema_version: 1, capabilities: ['team-mailbox-scope-v1'], commands: ['acquire-authority','renew-authority','queue-dispatch','mark-notified','mark-delivered','mark-failed','remove-dispatch-records','request-replay','capture-snapshot'], events: [], transport: 'tmux' }) + '\\n');
   process.exit(0);
 }
-if (argv[0] !== 'exec') process.exit(1);
+if (argv[0] !== 'exec' && argv[0] !== 'exec-scoped') process.exit(1);
 const command = JSON.parse(argv[1] || '{}');
 const dir = stateDir();
+if (command.command === 'CaptureSnapshot') {
+  const dispatchPath = path.join(dir, 'dispatch.json');
+  writeJson(dispatchPath, readJson(dispatchPath, { records: [] }));
+  process.stdout.write(JSON.stringify({ event: 'SnapshotCaptured' }) + '\\n');
+  process.exit(0);
+}
 if (command.command === 'CreateMailboxMessage') {
   writeJson(path.join(dir, 'mailbox.json'), readJson(path.join(dir, 'mailbox.json'), { records: [] }));
   process.stdout.write(JSON.stringify({ event: 'MailboxMessageCreated', message_id: command.message_id, from_worker: command.from_worker, to_worker: command.to_worker }) + '\\n');
@@ -136,6 +143,43 @@ process.stdout.write(JSON.stringify({ event: 'ok' }) + '\\n');
     else delete process.env.OMX_RUNTIME_BRIDGE;
   }
 
+}
+async function markTeamSessionAuthoritativelyAbsent(teamName: string, cwd: string): Promise<void> {
+  const config = await readTeamConfig(teamName, cwd);
+  assert.ok(config, 'team config should exist');
+  if (!config) throw new Error('missing team config');
+
+  // These API cleanup fixtures model an initialized but never materialized
+  // interactive team. An empty configured session is canonical evidence that
+  // no detached session exists; it authorizes state cleanup but never a tmux
+  // effect.
+  config.tmux_session = '';
+  config.leader_pane_id = null;
+  config.leader_pane_pid = null;
+  config.hud_pane_id = null;
+  config.hud_pane_pid = null;
+  for (const worker of config.workers) {
+    worker.pane_id = '';
+    worker.pid = undefined;
+  }
+  await saveTeamConfig(config, cwd);
+
+  const manifest = await readTeamManifestV2(teamName, cwd);
+  assert.ok(manifest, 'team manifest should exist');
+  if (!manifest) throw new Error('missing team manifest');
+  await writeTeamManifestV2({
+    ...manifest,
+    tmux_session: '',
+    leader_pane_id: null,
+    leader_pane_pid: null,
+    hud_pane_id: null,
+    hud_pane_pid: null,
+    workers: manifest.workers.map((worker) => ({
+      ...worker,
+      pane_id: '',
+      pid: undefined,
+    })),
+  }, cwd);
 }
 
 async function readTeamDeliveryLog(cwd: string): Promise<Array<Record<string, unknown>>> {
@@ -175,7 +219,7 @@ describe('resolveTeamApiOperation', () => {
     assert.equal(resolveTeamApiOperation('  SEND_MESSAGE  '), 'send-message');
   });
 
-  it('resolves all 33 operations from the operation list', () => {
+  it('resolves all 34 operations from the operation list', () => {
     for (const op of TEAM_API_OPERATIONS) {
       assert.equal(resolveTeamApiOperation(op), op);
     }
@@ -217,8 +261,8 @@ describe('LEGACY_TEAM_MCP_TOOLS', () => {
 });
 
 describe('TEAM_API_OPERATIONS', () => {
-  it('contains 33 operations', () => {
-    assert.equal(TEAM_API_OPERATIONS.length, 33);
+  it('contains 34 operations', () => {
+    assert.equal(TEAM_API_OPERATIONS.length, 34);
   });
 
   it('all use kebab-case', () => {
@@ -591,6 +635,52 @@ describe('executeTeamApiOperation: mailbox-mark-delivered', () => {
     }
   });
 
+  it('keeps one mailbox wake pending until every queued message is acknowledged', async () => {
+    const { cwd, cleanup } = await setupTeam('mark-dlv-coalesced');
+    try {
+      const firstMessage = await sendDirectMessage('mark-dlv-coalesced', 'worker-1', 'worker-2', 'first', cwd);
+      const secondMessage = await sendDirectMessage('mark-dlv-coalesced', 'worker-1', 'worker-2', 'second', cwd);
+      const firstId = firstMessage.message_id;
+      const secondId = secondMessage.message_id;
+
+      const wake = await enqueueDispatchRequest('mark-dlv-coalesced', {
+        kind: 'mailbox', to_worker: 'worker-2', worker_index: 2,
+        message_id: firstId, trigger_message: 'check mailbox', intent: 'pending-mailbox-review',
+      }, cwd);
+      const coalesced = await enqueueDispatchRequest('mark-dlv-coalesced', {
+        kind: 'mailbox', to_worker: 'worker-2', worker_index: 2,
+        message_id: secondId, trigger_message: 'check mailbox', intent: 'pending-mailbox-review',
+      }, cwd);
+      assert.equal(coalesced.deduped, true);
+      assert.equal(coalesced.request.request_id, wake.request.request_id);
+      const alternateWake = await enqueueDispatchRequest('mark-dlv-coalesced', {
+        kind: 'mailbox', to_worker: 'worker-2', worker_index: 2,
+        message_id: secondId, trigger_message: 'follow up', intent: 'followup-relaunch',
+      }, cwd);
+      assert.equal(alternateWake.deduped, false);
+
+      const firstAck = await executeTeamApiOperation('mailbox-mark-delivered', {
+        team_name: 'mark-dlv-coalesced', worker: 'worker-2', message_id: firstId,
+      }, cwd);
+      assert.equal(firstAck.ok, true);
+      if (!firstAck.ok) throw new Error('expected first acknowledgement to succeed');
+      assert.equal(firstAck.data.dispatch_updated, false);
+      assert.equal((await readDispatchRequest('mark-dlv-coalesced', wake.request.request_id, cwd))?.status, 'pending');
+      assert.equal((await readDispatchRequest('mark-dlv-coalesced', alternateWake.request.request_id, cwd))?.status, 'pending');
+
+      const finalAck = await executeTeamApiOperation('mailbox-mark-delivered', {
+        team_name: 'mark-dlv-coalesced', worker: 'worker-2', message_id: secondId,
+      }, cwd);
+      assert.equal(finalAck.ok, true);
+      if (!finalAck.ok) throw new Error('expected final acknowledgement to succeed');
+      assert.equal(finalAck.data.dispatch_updated, true);
+      assert.equal((await readDispatchRequest('mark-dlv-coalesced', wake.request.request_id, cwd))?.status, 'delivered');
+      assert.equal((await readDispatchRequest('mark-dlv-coalesced', alternateWake.request.request_id, cwd))?.status, 'delivered');
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('marks leader-fixed mailbox delivery from a worker worktree and resolves the matching dispatch receipt', async () => {
     const teamName = 'mark-dlv-leader-worktree';
     const repoCwd = await mkdtemp(join(tmpdir(), 'omx-interop-mark-dlv-root-'));
@@ -737,11 +827,104 @@ describe('executeTeamApiOperation: create-task', () => {
         team_name: 'create-tsk-opt',
         subject: 'Owned task',
         description: 'Has owner',
-        owner: 'worker-1',
+        owner: 'worker-3',
         blocked_by: ['999'],
         requires_code_change: true,
       }, cwd);
-      assert.equal(result.ok, true);
+      assert.ok(result.ok);
+      const task = await readTask('create-tsk-opt', '1', cwd);
+      assert.equal(task?.owner, 'worker-3');
+      assert.deepEqual(task?.blocked_by, ['999']);
+      assert.deepEqual(task?.depends_on, ['999']);
+      assert.equal(task?.requires_code_change, true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('rejects the same malformed blocked_by values as update-task without writes', async () => {
+    const team_name = 'create-tsk-invalid-deps';
+    const { cwd, cleanup } = await setupTeam(team_name);
+    try {
+      const task = await createTask(team_name, {
+        subject: 'Existing task', description: 'Keep existing bytes', status: 'pending', depends_on: ['999'],
+      }, cwd);
+      const root = join(cwd, '.omx', 'state', 'team', team_name);
+      const tasksDir = join(root, 'tasks');
+      const taskFile = `task-${task.id}.json`;
+      const paths = [join(root, 'config.json'), join(root, 'manifest.v2.json'), join(tasksDir, taskFile)];
+      const before = await Promise.all(paths.map((path) => readFile(path)));
+
+      for (const [blocked_by, message] of [
+        ['1', /must be an array/],
+        [{ length: 0 }, /must be an array/],
+        [null, /must be an array/],
+        [[1], /entries must be strings/],
+        [['abc'], /invalid task ID/],
+      ] as const) {
+        const created = await executeTeamApiOperation('create-task', {
+          team_name, subject: 'Invalid task', description: 'Reject invalid dependencies', blocked_by,
+        }, cwd);
+        const updated = await executeTeamApiOperation('update-task', {
+          team_name, task_id: task.id, blocked_by,
+        }, cwd);
+        assert.ok(!created.ok, JSON.stringify(created));
+        assert.ok(!updated.ok, JSON.stringify(updated));
+        assert.equal(created.error.code, 'invalid_input');
+        assert.match(created.error.message, message);
+        assert.deepEqual(created.error, updated.error);
+      }
+
+      assert.deepEqual(await readdir(tasksDir), [taskFile]);
+      assert.deepEqual(await Promise.all(paths.map((path) => readFile(path))), before);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps future IDs and cycles blocked until a prerequisite completes', async () => {
+    const team_name = 'create-tsk-schedule';
+    const { cwd, cleanup } = await setupTeam(team_name);
+    try {
+      const create = (subject: string, blocked_by: string[]) => executeTeamApiOperation('create-task', {
+        team_name, subject, description: 'Verify task readiness', blocked_by,
+      }, cwd);
+      const claim = (task_id: string) => executeTeamApiOperation('claim-task', {
+        team_name, task_id, worker: 'worker-1',
+      }, cwd);
+      const dependent = await create('Dependent', [' 2 ']);
+      assert.ok(dependent.ok);
+      assert.deepEqual((await readTask(team_name, '1', cwd))?.depends_on, ['2']);
+      const blocked = await claim('1');
+      assert.ok(blocked.ok);
+      assert.deepEqual(blocked.data, { ok: false, error: 'blocked_dependency', dependencies: ['2'] });
+
+      const prerequisite = await create('Prerequisite', []);
+      assert.ok(prerequisite.ok);
+      assert.deepEqual((await readTask(team_name, '2', cwd))?.depends_on, []);
+
+      const cycle = await executeTeamApiOperation('update-task', { team_name, task_id: '2', blocked_by: [' 1 '] }, cwd);
+      assert.ok(cycle.ok);
+      const cycleBlocked = await claim('2');
+      assert.ok(cycleBlocked.ok);
+      assert.deepEqual(cycleBlocked.data, { ok: false, error: 'blocked_dependency', dependencies: ['1'] });
+      assert.deepEqual(await claim('1'), blocked);
+
+      const cleared = await executeTeamApiOperation('update-task', { team_name, task_id: '2', blocked_by: [] }, cwd);
+      assert.ok(cleared.ok);
+      const claimedPrerequisite = await claim('2');
+      assert.ok(claimedPrerequisite.ok && claimedPrerequisite.data.ok === true);
+      const completed = await executeTeamApiOperation('transition-task-status', {
+        team_name, task_id: '2', from: 'in_progress', to: 'completed', claim_token: claimedPrerequisite.data.claimToken,
+      }, cwd);
+      assert.ok(completed.ok && completed.data.ok === true);
+
+      const claimedDependent = await claim('1');
+      assert.ok(claimedDependent.ok && claimedDependent.data.ok === true);
+      const task = await readTask(team_name, '1', cwd);
+      assert.equal(task?.status, 'in_progress');
+      assert.equal(task?.owner, 'worker-1');
+      assert.deepEqual(task?.depends_on, ['2']);
     } finally {
       await cleanup();
     }
@@ -2112,6 +2295,8 @@ describe('executeTeamApiOperation: cleanup', () => {
   it('routes normal cleanup through shutdownTeam', async () => {
     const { cwd, cleanup } = await setupTeam('cleanup-team');
     try {
+      await markTeamSessionAuthoritativelyAbsent('cleanup-team', cwd);
+
       const result = await executeTeamApiOperation('cleanup', {
         team_name: 'cleanup-team',
       }, cwd);
@@ -2128,6 +2313,8 @@ describe('executeTeamApiOperation: cleanup', () => {
   it('deactivates lingering team mode state after cleanup removes canonical team state', async () => {
     const { cwd, cleanup } = await setupTeam('cleanup-mode-sync');
     try {
+      await markTeamSessionAuthoritativelyAbsent('cleanup-mode-sync', cwd);
+
       const stateDir = join(cwd, '.omx', 'state');
       const sessionId = 'sess-cleanup-mode-sync';
       await mkdir(join(stateDir, 'sessions', sessionId), { recursive: true });
@@ -2231,6 +2418,7 @@ describe('executeTeamApiOperation: cleanup', () => {
   it('allows cleanup with confirm_issues when failed tasks remain', async () => {
     const { cwd, cleanup } = await setupTeam('cleanup-confirm-issues');
     try {
+      await markTeamSessionAuthoritativelyAbsent('cleanup-confirm-issues', cwd);
       await createTask('cleanup-confirm-issues', {
         subject: 'failed task',
         description: 'requires explicit confirmation',

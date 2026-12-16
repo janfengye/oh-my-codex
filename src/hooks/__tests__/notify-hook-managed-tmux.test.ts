@@ -1,11 +1,13 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildTmuxSessionName } from '../../cli/index.js';
 import {
+  probeActualTmuxInstanceEvidence,
+  tmuxEvidenceBindsCandidate,
   resolveManagedPaneFromAnchor,
   resolveManagedSessionContext,
   resolveManagedSessionPane,
@@ -13,30 +15,7 @@ import {
 } from '../../scripts/notify-hook/managed-tmux.js';
 import { writeSessionStart } from '../session.js';
 
-function readLinuxStartTicks(pid: number): number | null {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
-    const commandEnd = stat.lastIndexOf(')');
-    if (commandEnd === -1) return null;
-    const remainder = stat.slice(commandEnd + 1).trim();
-    const fields = remainder.split(/\s+/);
-    if (fields.length <= 19) return null;
-    const startTicks = Number(fields[19]);
-    return Number.isFinite(startTicks) ? startTicks : null;
-  } catch {
-    return null;
-  }
-}
 
-function readLinuxCmdline(pid: number): string | null {
-  try {
-    const raw = readFileSync(`/proc/${pid}/cmdline`);
-    const text = raw.toString('utf-8').replace(/\0+/g, ' ').trim();
-    return text.length > 0 ? text : null;
-  } catch {
-    return null;
-  }
-}
 
 describe('notify-hook managed tmux windows fallback', () => {
   async function withFakeTmux(cwd: string, script: string, run: () => Promise<void>): Promise<void> {
@@ -68,6 +47,150 @@ describe('notify-hook managed tmux windows fallback', () => {
     else delete process.env.TMUX_PANE;
     if (originalTeamWorker !== undefined) process.env.OMX_TEAM_WORKER = originalTeamWorker;
     else delete process.env.OMX_TEAM_WORKER;
+  });
+
+  it('uses the actual pane instance tag without reading a conflicting session tag', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-managed-tmux-evidence-pane-'));
+    try {
+      await withFakeTmux(cwd, `#!/usr/bin/env bash
+set -eu
+cmd="$1"
+shift || true
+if [[ "$cmd" == "display-message" ]]; then
+  echo "shared-session"
+  exit 0
+fi
+if [[ "$cmd" == "show-option" ]]; then
+  pane_scope=0
+  target=""
+  option=""
+  while (($#)); do
+    case "$1" in
+      -qv) shift ;;
+      -p) pane_scope=1; shift ;;
+      -t) target="$2"; shift 2 ;;
+      *) option="$1"; shift ;;
+    esac
+  done
+  if [[ "$pane_scope" == "1" && "$target" == "%42" && "$option" == "@omx_pane_instance_id" ]]; then
+    echo "omx-pane-owner"
+    exit 0
+  fi
+  echo "session fallback must not be read when the pane is tagged" >&2
+  exit 1
+fi
+exit 1
+`, async () => {
+        process.env.TMUX = '1';
+        process.env.TMUX_PANE = '%42';
+
+        const evidence = await probeActualTmuxInstanceEvidence();
+        assert.equal(evidence.source, 'pane');
+        assert.equal(evidence.instanceId, 'omx-pane-owner');
+        assert.equal(evidence.paneInstanceId, 'omx-pane-owner');
+        assert.equal(evidence.sessionInstanceId, '');
+        assert.equal(evidence.sessionName, 'shared-session');
+        assert.equal(evidence.paneTagStatus, 'present');
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to the actual pane session tag only when the pane tag is absent', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-managed-tmux-evidence-session-'));
+    try {
+      await withFakeTmux(cwd, `#!/usr/bin/env bash
+set -eu
+cmd="$1"
+shift || true
+if [[ "$cmd" == "display-message" ]]; then
+  echo "shared-session"
+  exit 0
+fi
+if [[ "$cmd" == "show-option" ]]; then
+  pane_scope=0
+  target=""
+  option=""
+  while (($#)); do
+    case "$1" in
+      -qv) shift ;;
+      -p) pane_scope=1; shift ;;
+      -t) target="$2"; shift 2 ;;
+      *) option="$1"; shift ;;
+    esac
+  done
+  if [[ "$pane_scope" == "1" && "$target" == "%42" && "$option" == "@omx_pane_instance_id" ]]; then
+    exit 0
+  fi
+  if [[ "$pane_scope" == "0" && "$target" == "shared-session" && "$option" == "@omx_instance_id" ]]; then
+    echo "omx-session-owner"
+    exit 0
+  fi
+fi
+exit 1
+`, async () => {
+        process.env.TMUX = '1';
+        process.env.TMUX_PANE = '%42';
+
+        const evidence = await probeActualTmuxInstanceEvidence();
+        assert.equal(evidence.source, 'session');
+        assert.equal(evidence.instanceId, 'omx-session-owner');
+        assert.equal(evidence.paneInstanceId, '');
+        assert.equal(evidence.sessionInstanceId, 'omx-session-owner');
+        assert.equal(evidence.sessionName, 'shared-session');
+        assert.equal(evidence.paneTagStatus, 'absent');
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects session-tag fallback when the pane-tag lookup errors', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-managed-tmux-evidence-error-'));
+    try {
+      await withFakeTmux(cwd, `#!/usr/bin/env bash
+set -eu
+cmd="$1"
+shift || true
+if [[ "$cmd" == "display-message" ]]; then
+  echo "shared-session"
+  exit 0
+fi
+if [[ "$cmd" == "show-option" ]]; then
+  pane_scope=0
+  target=""
+  option=""
+  while (($#)); do
+    case "$1" in
+      -qv) shift ;;
+      -p) pane_scope=1; shift ;;
+      -t) target="$2"; shift 2 ;;
+      *) option="$1"; shift ;;
+    esac
+  done
+  if [[ "$pane_scope" == "1" && "$target" == "%42" && "$option" == "@omx_pane_instance_id" ]]; then
+    exit 1
+  fi
+  if [[ "$pane_scope" == "0" && "$target" == "shared-session" && "$option" == "@omx_instance_id" ]]; then
+    echo "omx-session-owner"
+    exit 0
+  fi
+fi
+exit 1
+`, async () => {
+        process.env.TMUX = '1';
+        process.env.TMUX_PANE = '%42';
+
+        const evidence = await probeActualTmuxInstanceEvidence();
+        assert.equal(evidence.source, 'none');
+        assert.equal(evidence.paneTagStatus, 'error');
+        assert.equal(evidence.instanceId, '');
+        assert.equal(tmuxEvidenceBindsCandidate(evidence, 'omx-session-owner'), false);
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   it('does not rely on ps ancestry checks on native Windows', async () => {
@@ -332,15 +455,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -423,15 +538,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -514,15 +621,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -593,15 +692,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -684,15 +775,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -775,15 +858,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -866,15 +941,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -958,15 +1025,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -1059,15 +1118,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu
@@ -1150,15 +1201,7 @@ exit 1
 
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(stateDir, 'session.json'), JSON.stringify({
-        session_id: sessionId,
-        started_at: new Date().toISOString(),
-        cwd,
-        pid: process.pid,
-        platform: process.platform,
-        pid_start_ticks: readLinuxStartTicks(process.pid),
-        pid_cmdline: readLinuxCmdline(process.pid),
-      }, null, 2));
+      await writeSessionStart(cwd, sessionId);
 
       const fakeTmux = `#!/usr/bin/env bash
 set -eu

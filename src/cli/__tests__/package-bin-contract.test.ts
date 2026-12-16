@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
-import { arch, platform } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { arch, platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { getInstallableNativeAgentNames } from '../../agents/policy.js';
@@ -40,20 +40,26 @@ describe('package bin contract', () => {
     assert.deepEqual(pkg.bin, { omx: 'dist/cli/omx.js' });
     assert.equal(pkg.scripts?.['build:explore'], 'cargo build -p omx-explore-harness');
     assert.equal(pkg.scripts?.['build:explore:release'], 'node dist/scripts/build-explore-harness.js');
-    assert.equal(pkg.scripts?.['build:full'], 'npm run build && npm run build:explore:release && npm run build:sparkshell');
+    assert.equal(pkg.scripts?.['build:full'], 'npm run build && npm run build:explore:release && npm run build:sparkshell && npm run build:api');
+    assert.equal(pkg.scripts?.['build:api'], 'node dist/scripts/build-api.js');
     assert.equal(pkg.scripts?.['clean:native-package-assets'], 'node dist/scripts/cleanup-explore-harness.js');
     assert.equal(pkg.scripts?.['sync:plugin'], 'node dist/scripts/sync-plugin-mirror.js');
     assert.equal(pkg.scripts?.['sync:plugin:check'], 'node dist/scripts/sync-plugin-mirror.js --check');
     assert.equal(pkg.scripts?.['verify:plugin-bundle'], 'node dist/scripts/sync-plugin-mirror.js --check');
     assert.equal(pkg.scripts?.['verify:native-agents'], 'node dist/scripts/verify-native-agents.js');
     assert.equal(pkg.scripts?.prepack, 'npm run build && npm run verify:native-agents && npm run sync:plugin && npm run verify:plugin-bundle && npm run clean:native-package-assets');
-    assert.equal(pkg.scripts?.postinstall, 'node src/scripts/postinstall-bootstrap.js');
+    assert.equal(pkg.scripts?.prepare, 'node src/scripts/prepare-build.js');
+    assert.match(pkg.scripts?.postinstall ?? '', /dist\/scripts\/postinstall\.js/);
+    assert.match(pkg.scripts?.postinstall ?? '', /existsSync/);
     assert.equal(pkg.scripts?.postpack, 'npm run clean:native-package-assets');
     assert.equal(pkg.scripts?.['test:explore'], 'cargo test -p omx-explore-harness && node --test dist/cli/__tests__/explore.test.js dist/hooks/__tests__/explore-routing.test.js dist/hooks/__tests__/explore-sparkshell-guidance-contract.test.js');
-    assert.equal(pkg.scripts?.['test:team:cross-rebase-smoke:compiled'], 'node --test dist/team/__tests__/cross-rebase-smoke.test.js');
+    assert.equal(pkg.scripts?.['test:team:cross-rebase-smoke:compiled'], 'node dist/scripts/run-test-files.js dist/team/__tests__/cross-rebase-smoke.test.js');
     assert.equal(pkg.scripts?.['test:node'], 'node dist/scripts/run-test-files.js dist');
-    assert.equal(pkg.scripts?.test, 'npm run build && npm run verify:native-agents && npm run verify:plugin-bundle && npm run test:node && node dist/scripts/generate-catalog-docs.js --check');
-    assert.equal(pkg.scripts?.['test:ci:compiled'], 'npm run verify:native-agents && npm run verify:plugin-bundle && npm run test:node && node dist/scripts/generate-catalog-docs.js --check');
+    assert.equal(pkg.scripts?.test, 'npm run build && npm run build:runtime && npm run verify:native-agents && npm run verify:plugin-bundle && npm run verify:capabilities-lock && npm run verify:prompt-guidance && npm run test:node && node dist/scripts/generate-catalog-docs.js --check && node dist/scripts/prompt-inventory.js --check');
+    assert.equal(pkg.scripts?.['verify:capabilities-lock'], 'node dist/scripts/verify-capabilities-lock.js');
+    assert.equal(pkg.scripts?.['verify:prompt-guidance'], 'node dist/scripts/sync-prompt-guidance-fragments.js --check');
+    assert.equal(pkg.scripts?.['verify:generated'], 'npm run verify:plugin-bundle && npm run verify:capabilities-lock && npm run verify:prompt-guidance && node dist/scripts/generate-catalog-docs.js --check');
+    assert.equal(pkg.scripts?.['test:ci:compiled'], 'node dist/scripts/run-compiled-ci.js');
     assert.equal(
       pkg.scripts?.['coverage:team-critical'],
       'npm run build && npm run coverage:team-critical:compiled',
@@ -72,15 +78,15 @@ describe('package bin contract', () => {
     );
     assert.equal(
       pkg.scripts?.['test:ralph-persistence:compiled'],
-      'node --test dist/cli/__tests__/session-scoped-runtime.test.js dist/mcp/__tests__/trace-server.test.js dist/hud/__tests__/state.test.js dist/mcp/__tests__/state-server-ralph-phase.test.js dist/ralph/__tests__/persistence.test.js dist/verification/__tests__/ralph-persistence-gate.test.js',
+      'node dist/scripts/run-test-files.js dist/cli/__tests__/session-scoped-runtime.test.js dist/mcp/__tests__/trace-server.test.js dist/hud/__tests__/state.test.js dist/mcp/__tests__/state-server-ralph-phase.test.js dist/ralph/__tests__/persistence.test.js dist/verification/__tests__/ralph-persistence-gate.test.js',
     );
     assert.equal(
       pkg.scripts?.['test:plugin-boundaries:compiled'],
-      'node --test dist/cli/__tests__/codex-plugin-layout.test.js dist/cli/__tests__/package-bin-contract.test.js dist/cli/__tests__/setup-hooks-shared-ownership.test.js dist/catalog/__tests__/plugin-bundle-ssot.test.js',
+      'node dist/scripts/run-test-files.js dist/cli/__tests__/codex-plugin-layout.test.js dist/cli/__tests__/package-bin-contract.test.js dist/cli/__tests__/setup-hooks-shared-ownership.test.js dist/catalog/__tests__/plugin-bundle-ssot.test.js',
     );
     assert.equal(pkg.scripts?.['test:compat:node'], 'npm run build && node dist/scripts/run-test-files.js dist/compat/__tests__');
 
-    for (const scriptName of ['test:node', 'test:ci:compiled', 'coverage:team-critical', 'coverage:team-critical:compiled', 'coverage:ts:full', 'coverage:ts:full:compiled', 'test:ralph-persistence:compiled', 'test:plugin-boundaries:compiled', 'test:compat:node'] as const) {
+    for (const scriptName of ['test:node', 'test:ci:compiled', 'coverage:team-critical', 'coverage:team-critical:compiled', 'coverage:ts:full', 'coverage:ts:full:compiled', 'test:team:cross-rebase-smoke:compiled', 'test:team:worker-runtime-identity:compiled', 'test:recent-bug-regressions:compiled', 'test:ralph-persistence:compiled', 'test:plugin-boundaries:compiled', 'test:explicit-terminal-contract:compiled', 'test:compat:node'] as const) {
       const script: string | undefined = pkg.scripts?.[scriptName];
       assert.ok(script, `expected ${scriptName} to exist`);
       assert.equal(script.includes('$(find '), false, `${scriptName} should not rely on POSIX command substitution`);
@@ -98,6 +104,21 @@ describe('package bin contract', () => {
 
     const binPath = join(process.cwd(), 'dist', 'cli', 'omx.js');
     const compiledCliPath = join(process.cwd(), 'dist', 'cli', 'index.js');
+
+    const prepareBuildSource = readFileSync(join(process.cwd(), 'src', 'scripts', 'prepare-build.js'), 'utf-8');
+    assert.match(prepareBuildSource, /dist.*cli.*omx\.js/s);
+    assert.match(prepareBuildSource, /dist.*scripts.*postinstall\.js/s);
+    assert.match(prepareBuildSource, /npm.*run.*build/s);
+    assert.match(prepareBuildSource, /--global=false/s);
+    assert.match(prepareBuildSource, /--location=project/s);
+    assert.match(prepareBuildSource, /npm_config_global.*false/s);
+    assert.match(prepareBuildSource, /npm_config_location.*project/s);
+    assert.match(prepareBuildSource, /shouldCleanupBootstrappedDependencies/s);
+    assert.match(prepareBuildSource, /hadNodeModules/s);
+    assert.match(prepareBuildSource, /nodeModulesDir/s);
+    assert.match(prepareBuildSource, /rmSync.*node_modules/s);
+    assert.match(prepareBuildSource, /--include=dev/s);
+    assert.match(prepareBuildSource, /--ignore-scripts/s);
 
     const binSource = readFileSync(binPath, 'utf-8');
     const compiledCliSource = readFileSync(compiledCliPath, 'utf-8');
@@ -142,15 +163,29 @@ describe('package bin contract', () => {
         `${target} initialize response should include serverInfo`,
       );
     }
-    assert.match(compiledCliSource, /omx update\s+Check npm now, update the global install immediately, then refresh setup/);
+    assert.match(compiledCliSource, /omx update\s+Install the stable channel now, then refresh setup/);
+    assert.match(compiledCliSource, /omx update --stable\s+Install\/rollback to npm stable \(oh-my-codex@latest\), then refresh setup/);
+    assert.match(compiledCliSource, /omx update --dev\s+Install the upstream dev branch, then refresh setup/);
     assert.match(compiledCliSource, /case "update"/);
 
     rmSync(packagedSparkShellPath, { force: true });
 
-    const packed = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-      cwd: process.cwd(),
-      encoding: 'utf-8',
-    });
+    const packed = (() => {
+      const npmCache = mkdtempSync(join(tmpdir(), 'omx-npm-pack-cache-'));
+      try {
+        return spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+          cwd: process.cwd(),
+          encoding: 'utf-8',
+          env: {
+            ...process.env,
+            npm_config_cache: npmCache,
+            npm_config_update_notifier: 'false',
+          },
+        });
+      } finally {
+        rmSync(npmCache, { recursive: true, force: true });
+      }
+    })();
 
     assert.equal(packed.status, 0, packed.stderr || packed.stdout);
 
@@ -165,7 +200,7 @@ describe('package bin contract', () => {
     const packagedHarnessPath = process.platform === 'win32' ? 'bin/omx-explore-harness.exe' : 'bin/omx-explore-harness';
     const packagedHarnessEntry = results[0]?.files?.find((file) => file.path === packagedHarnessPath);
     const packagedHarnessMetaEntry = results[0]?.files?.find((file) => file.path === 'bin/omx-explore-harness.meta.json');
-    const sparkshellEntry = results[0]?.files?.find((file) => file.path.includes('bin/native/'));
+    const nativeBinaryEntry = results[0]?.files?.find((file) => file.path.includes('bin/native/'));
     const cargoTomlEntry = results[0]?.files?.find((file) => file.path === 'Cargo.toml');
     const cargoLockEntry = results[0]?.files?.find((file) => file.path === 'Cargo.lock');
     const crateManifestEntry = results[0]?.files?.find((file) => file.path === 'crates/omx-explore/Cargo.toml');
@@ -174,6 +209,8 @@ describe('package bin contract', () => {
     const pluginManifestEntry = results[0]?.files?.find((file) => file.path === 'plugins/oh-my-codex/.codex-plugin/plugin.json');
     const pluginMcpEntry = results[0]?.files?.find((file) => file.path === 'plugins/oh-my-codex/.mcp.json');
     const pluginAppsEntry = results[0]?.files?.find((file) => file.path === 'plugins/oh-my-codex/.app.json');
+    const pluginHooksManifestEntry = results[0]?.files?.find((file) => file.path === 'plugins/oh-my-codex/hooks/hooks.json');
+    const pluginHookLauncherEntry = results[0]?.files?.find((file) => file.path === 'plugins/oh-my-codex/hooks/codex-native-hook.mjs');
     const stateServerEntry = results[0]?.files?.find((file) => file.path === 'dist/mcp/state-server.js');
     const memoryServerEntry = results[0]?.files?.find((file) => file.path === 'dist/mcp/memory-server.js');
     const codeIntelServerEntry = results[0]?.files?.find((file) => file.path === 'dist/mcp/code-intel-server.js');
@@ -182,7 +219,6 @@ describe('package bin contract', () => {
     const rootRalphSkillEntry = results[0]?.files?.find((file) => file.path === 'skills/ralph/SKILL.md');
     const promptEntry = results[0]?.files?.find((file) => file.path === 'prompts/executor.md');
     const templateEntry = results[0]?.files?.find((file) => file.path === 'templates/AGENTS.md');
-    const postinstallEntry = results[0]?.files?.find((file) => file.path === 'src/scripts/postinstall-bootstrap.js');
     const rootNativeAgentEntry = results[0]?.files?.find((file) => file.path === 'agents' || file.path.startsWith('agents/'));
     const pluginScopedHooksEntry = results[0]?.files?.find((file) =>
       file.path === 'plugins/oh-my-codex/hooks.json'
@@ -192,7 +228,7 @@ describe('package bin contract', () => {
 
     assert.equal(packagedHarnessEntry, undefined, `did not expect ${packagedHarnessPath} in npm pack output`);
     assert.equal(packagedHarnessMetaEntry, undefined, 'did not expect packaged explore harness metadata in npm pack output');
-    assert.equal(sparkshellEntry, undefined, 'did not expect staged sparkshell binaries in npm pack output');
+    assert.equal(nativeBinaryEntry, undefined, 'did not expect staged native binaries in npm pack output');
     assert.ok(cargoTomlEntry, 'expected npm pack output to include Cargo.toml');
     assert.ok(cargoLockEntry, 'expected npm pack output to include Cargo.lock');
     assert.ok(crateManifestEntry, 'expected npm pack output to include crates/omx-explore/Cargo.toml');
@@ -201,6 +237,8 @@ describe('package bin contract', () => {
     assert.ok(pluginManifestEntry, 'expected npm pack output to include plugins/oh-my-codex/.codex-plugin/plugin.json');
     assert.ok(pluginMcpEntry, 'expected npm pack output to include plugins/oh-my-codex/.mcp.json');
     assert.ok(pluginAppsEntry, 'expected npm pack output to include plugins/oh-my-codex/.app.json');
+    assert.ok(pluginHooksManifestEntry, 'expected npm pack output to include plugins/oh-my-codex/hooks/hooks.json');
+    assert.ok(pluginHookLauncherEntry, 'expected npm pack output to include plugins/oh-my-codex/hooks/codex-native-hook.mjs');
     assert.ok(stateServerEntry, 'expected npm pack output to include dist/mcp/state-server.js for omx mcp-serve');
     assert.ok(memoryServerEntry, 'expected npm pack output to include dist/mcp/memory-server.js for omx mcp-serve');
     assert.ok(codeIntelServerEntry, 'expected npm pack output to include dist/mcp/code-intel-server.js for omx mcp-serve');
@@ -224,11 +262,41 @@ describe('package bin contract', () => {
         `expected npm pack output to include prompt for native agent ${agentName}`,
       );
     }
-    assert.ok(rootRalphSkillEntry, 'expected npm pack output to keep canonical root skills');
+    assert.ok(rootRalphSkillEntry, 'expected npm pack output to keep canonical root skills (sunset stubs remain in root)');
     assert.ok(promptEntry, 'expected npm pack output to keep prompts');
     assert.ok(templateEntry, 'expected npm pack output to keep templates');
-    assert.ok(postinstallEntry, 'expected npm pack output to keep postinstall bootstrap script');
     assert.equal(rootNativeAgentEntry, undefined, 'did not expect generated root native agent TOMLs in package output');
     assert.equal(pluginScopedHooksEntry, undefined, 'did not expect setup-owned hook assets inside the installable plugin bundle');
+  });
+
+  it('documents local-source guidance against the declared built CLI entrypoint, never the removed bin/omx.js (#3559)', async () => {
+    const packageJsonPath = join(process.cwd(), 'package.json');
+    const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf-8')) as PackageJson;
+    const declaredBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.omx;
+    assert.ok(declaredBin, 'expected package.json to declare an omx bin entry');
+    assert.match(declaredBin, /^dist\/cli\/omx\.js$/, 'expected package bin to declare dist/cli/omx.js');
+
+    const localSourceSkillDocs = [
+      'skills/omx-setup/SKILL.md',
+      'skills/doctor/SKILL.md',
+      'plugins/oh-my-codex/skills/omx-setup/SKILL.md',
+      'plugins/oh-my-codex/skills/doctor/SKILL.md',
+    ];
+
+    for (const docPath of localSourceSkillDocs) {
+      const content = readFileSync(join(process.cwd(), ...docPath.split('/')), 'utf-8');
+      assert.equal(
+        content.includes('node bin/omx.js'),
+        false,
+        `${docPath} must not instruct local-source users to run the removed bin/omx.js launcher`,
+      );
+      const localSourceLine = content.split('\n').find((line) => line.includes('local source'));
+      assert.ok(localSourceLine, `${docPath} should keep its local-source checkout guidance`);
+      assert.match(
+        localSourceLine,
+        new RegExp(`node ${declaredBin.replace(/\//g, '\\/')}( setup| doctor)`),
+        `${docPath} local-source guidance must invoke the declared built CLI entrypoint`,
+      );
+    }
   });
 });

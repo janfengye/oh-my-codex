@@ -25,7 +25,8 @@ Current code recognizes these top-level `.omx-config.json` keys:
 
 | Top-level key | Supported shape | Primary use |
 | --- | --- | --- |
-| `agentReasoning` | Object mapping agent names to `low`, `medium`, `high`, or `xhigh` | Optional per-agent reasoning overrides for generated native agent TOML and role-based worker/Ralph staffing guidance. |
+| `agentModels` | Object mapping agent names to non-empty model strings | Optional per-agent model overrides for generated native agent TOML, AGENTS.md model tables, and role-based worker/Ralph fallback routing. |
+| `agentReasoning` | Object mapping agent names to `low`, `medium`, `high`, `xhigh`, or `max` | Optional per-agent reasoning overrides for generated native agent TOML and role-based worker/Ralph staffing guidance.
 | `env` | Object of non-empty string values | Fallback environment values for model routing and helper launch paths. Model-related supported keys are listed below. |
 | `models` | Object of non-empty string values | Mode defaults and low-complexity model aliases. Supported model-routing keys are listed below. |
 | `notifications` | Object | Notification transports, profiles, templates, cooldowns, replies, and OpenClaw/custom aliases. See the notification summary below and the OpenClaw guide for full examples. |
@@ -38,10 +39,11 @@ Current code recognizes these top-level `.omx-config.json` keys:
 
 `notifications` supports the following current shapes:
 
-- Global fields: `enabled`, `verbosity` (`verbose`, `agent`, `session`, or `minimal`), `defaultProfile`, `profiles`, `events`, `hookTemplates`, `reply`, `dispatchCooldownSeconds`, and `idleCooldownSeconds`.
+- Global fields: `enabled`, `verbosity` (`verbose`, `agent`, `session`, or `minimal`), `includeChildAgents`, `defaultProfile`, `profiles`, `events`, `hookTemplates`, `reply`, `dispatchCooldownSeconds`, and `idleCooldownSeconds`.
 - Platform fields: `discord`, `discord-bot`, `telegram`, `slack`, `webhook`.
 - OpenClaw/custom transport fields: `openclaw`, `custom_webhook_command`, and `custom_cli_command`.
-- Event keys under `events`: `session-start`, `session-stop`, `session-end`, `session-idle`, and `ask-user-question`. Each event can set `enabled`, `messageTemplate`, and platform overrides.
+- Event keys under top-level `notifications.events`: `session-start`, `session-stop`, `session-end`, `session-idle`, and `ask-user-question`. Each event can set `enabled`, `messageTemplate`, and platform overrides; per-platform blocks such as `notifications.telegram` do not own an `events` filter.
+- Native child-agent/subagent lifecycle hook dispatches are suppressed at `minimal`/`session` verbosity by default. Set `notifications.verbosity` to `agent`/`verbose`, or set `notifications.includeChildAgents: true`, to receive independent child-agent start/finish hook events.
 - `hookTemplates` supports `version`, `enabled`, `events`, and `defaultTemplate`; per-event template config supports `enabled`, `template`, and platform template overrides.
 - `reply` supports `enabled`, `authorizedDiscordUserIds`, `pollIntervalMs`, `rateLimitPerMinute`, `maxMessageLength`, and `includePrefix`.
 - `notifications.openclaw` supports `enabled`, `gateways`, and `hooks`. Gateway entries are HTTP (`type`, `url`, `headers`, `method`, `timeout`) or command (`type`, `command`, `timeout`). Hook entries use `gateway`, `instruction`, and `enabled`.
@@ -50,24 +52,16 @@ Use [`docs/discord-integration.md`](../discord-integration.md) for Discord webho
 
 ## Supported model/env keys
 
-The model-routing reader supports `env`, `models`, and the role-reasoning override map `agentReasoning`.
+The model-routing reader supports `env`, `models`, and the per-role override maps `agentModels` and `agentReasoning`. `agentModels` is empty by default; role defaults come from the tier environment variable or built-in tier default.
 
 ```json
 {
-  "agentReasoning": {
-    "architect": "xhigh",
-    "critic": "xhigh"
-  },
   "env": {
-    "OMX_DEFAULT_FRONTIER_MODEL": "gpt-5.5",
-    "OMX_DEFAULT_STANDARD_MODEL": "gpt-5.4-mini",
-    "OMX_DEFAULT_SPARK_MODEL": "gpt-5.3-codex-spark"
+    "OMX_DEFAULT_FRONTIER_MODEL": "gpt-6.3-astra",
+    "OMX_DEFAULT_STANDARD_MODEL": "gpt-6.2-sol",
+    "OMX_DEFAULT_SPARK_MODEL": "gpt-6-luna"
   },
-  "models": {
-    "default": "gpt-5.5",
-    "team": "gpt-5.5",
-    "team_low_complexity": "gpt-5.3-codex-spark"
-  }
+  "agentModels": {}
 }
 ```
 
@@ -79,55 +73,98 @@ Supported model-related keys:
 
 | Key | Purpose |
 | --- | --- |
-| `OMX_DEFAULT_FRONTIER_MODEL` | Main/frontier default used by leaders and frontier-class roles when no stronger config wins. |
-| `OMX_DEFAULT_STANDARD_MODEL` | Optional standard-lane override. If omitted, standard agents inherit the main/frontier default. |
-| `OMX_DEFAULT_SPARK_MODEL` | Spark/fast-lane default for low-cost exploration and low-complexity workers. |
-| `OMX_SPARK_MODEL` | Legacy spark fallback; prefer `OMX_DEFAULT_SPARK_MODEL` for new config. |
+| `OMX_DEFAULT_FRONTIER_MODEL` | Frontier-agent model override; built-in default is `gpt-6.3-astra`. The root `config.toml` model is not used for agent tiers. |
+| `OMX_DEFAULT_STANDARD_MODEL` | Standard-agent model override; built-in default is `gpt-6.2-sol`. Standard agents never inherit the frontier or leader model. |
+| `OMX_DEFAULT_SPARK_MODEL` | Spark-agent model override; built-in default is `gpt-6-luna`. Spark agents never inherit the leader model. |
+| `OMX_SPARK_MODEL` | Legacy fallback used only within the spark model chain; prefer `OMX_DEFAULT_SPARK_MODEL` for new config. |
 | `OMX_TEAM_CHILD_MODEL` | Default child model for specific team-child paths that read this setting directly. |
 
 `readConfiguredEnvOverrides()` also passes through other non-empty string values from `env` for launch helpers such as `omx explore` and `omx sparkshell`. Treat those as advanced environment overrides, not a schema for per-role model routing.
 
+For `omx sparkshell`, the documented helper-specific environment keys are:
+
+| Key | Purpose |
+| --- | --- |
+| `OMX_SPARKSHELL_BIN` | Override the native `omx-sparkshell` binary path. |
+| `OMX_SPARKSHELL_MODEL` | Override the primary summary model. |
+| `OMX_SPARKSHELL_FALLBACK_MODEL` | Override the retry summary model when the primary model is unavailable. |
+| `OMX_SPARKSHELL_MODEL_INSTRUCTIONS_FILE` | Override the packaged lightweight summary instructions file. |
+| `OMX_SPARKSHELL_SUMMARY_TIMEOUT_MS` | Override the local API summary timeout in milliseconds. |
+
+Both Sparkshell summary model defaults are `gpt-6-astra` (independent of the agent tier defaults). To retry with a distinct model when the primary is unavailable, explicitly set `OMX_SPARKSHELL_FALLBACK_MODEL` to a different model.
+
 ### `models`
 
 `models` maps mode names to explicit model overrides. Values must be non-empty strings.
+
+Model names configured under `models` are mode-specific and do not change agent tiers. The built-in frontier-agent default is `gpt-6.3-astra`, the standard-agent default is `gpt-6.2-sol`, and the spark-agent default is `gpt-6-luna`. The known-alias list contains `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, and `gpt-6-luna`, plus the configurable GPT-5.6 alternatives `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`. Legacy prior-generation names (for example `gpt-5.5`, `gpt-5.4-mini`, `gpt-5.3-codex-spark`) are not aliases and carry no special routing meaning; like any provider-specific model name, they pass through only as opaque override strings. The known-alias list is used for display and contract tests, not as a closed allow-list.
 
 Supported model-routing keys:
 
 | Key shape | Purpose |
 | --- | --- |
 | `default` | Fallback for `getModelForMode(mode)` when the requested mode has no explicit key. |
-| Any mode key, for example `team`, `autopilot`, `ralph` | Explicit model for that mode when code calls `getModelForMode("mode")`. |
+| Any mode key, for example `team`, `autopilot`, `ralph` | Explicit model for that mode when code calls `getModelForMode("mode")`. If `models.autopilot` or the inherited main/default model is cheap/mini, Autopilot records dedicated planner ownership for heavy ralplan planning. |
 | `team_low_complexity` | Low-complexity team/spark model override. |
 | `team-low-complexity` | Alias for `team_low_complexity`. |
 | `teamLowComplexity` | Alias for `team_low_complexity`. |
 
 Do not invent per-role maps such as `models.executor`, `models.architect`, or `models.roles` unless your installed version documents that exact key. Current role routing is based on agent definitions and model class, not arbitrary per-role JSON maps.
 
+### `agentModels`
+
+`agentModels` is the supported per-agent model override map. Keys are normalized OMX agent names using the same normalization as `agentReasoning`: case-insensitive agent names containing letters, numbers, underscores, and hyphens. Values must be non-empty strings. Malformed agent names, empty values, and non-string values are ignored rather than fatal.
+
+These overrides do not change built-in defaults in source. They are user/project configuration that applies when OMX resolves generated native agent TOML, generated developer metadata/instructions, AGENTS.md model capability tables, and role-based team/Ralph fallback model selection. Rerun `omx setup --force` after changing this map so setup-managed native agent TOML and AGENTS.md managed sections are regenerated.
+
+For every role, effective model precedence is `.omx-config.json` `agentModels[role]` > the role's tier environment variable > the built-in model for that tier.
+
+`agentModels` is the durable per-role surface. Do not put per-role models under `models.executor`, `models.architect`, or `models.roles`.
+
 ### `agentReasoning`
 
-`agentReasoning` is the supported per-agent reasoning override map. Keys are agent names and values must be one of `low`, `medium`, `high`, or `xhigh`.
+`agentReasoning` is the supported **per-agent** reasoning override map. Keys are normalized agent names; configured string values are trimmed and case-normalized to exactly `low`, `medium`, `high`, `xhigh`, or `max`. This normalization is configuration-only: it does not make `max` a root CLI value or launch shorthand.
+
+`max` is passed unchanged to generated native-agent TOML and Team role defaults. Its availability remains capability-dependent on the installed Codex version, selected model, and provider; OMX does not probe capability, downgrade or retry it as `xhigh`, or hide downstream errors. `ultra` is unsupported on OMX-owned `agentReasoning` surfaces and is not an alias for `max`.
 
 ```json
 {
   "agentReasoning": {
-    "architect": "xhigh",
+    "architect": "MAX",
     "critic": "xhigh"
   }
 }
 ```
 
-These overrides do not change built-in defaults in source. They are user/project configuration that applies when OMX resolves role reasoning for generated native agent TOML and role-based team/Ralph staffing/worker guidance. Rerun `omx setup` after changing this map so setup-managed native agent TOML files are regenerated. Malformed agent names, empty values, and unsupported effort values are ignored.
+These overrides do not change built-in defaults in source. Every built-in `AgentDefinition.reasoningEffort` remains required and one of `low`, `medium`, `high`, or `xhigh`; it is never omitted, `max`, or `ultra`. A valid override affects only that normalized agent key. Malformed agent names, empty/non-string values, `ultra`, and unknown values are ignored, so valid sibling overrides remain effective and an affected role keeps its unchanged built-in fallback. Rerun `omx setup --force` after changing this map so setup-managed native agent TOML files are regenerated.
 
-## Effective model precedence
+### Effective model precedence for native agents
 
-### Main/frontier default
+For every role, model precedence is `.omx-config.json` `agentModels[role]` > the tier environment variable > the built-in tier default. The tier assignment and defaults are:
 
-The main default resolves in this order:
+| Tier | Environment variable | Built-in default | Roles |
+| --- | --- | --- | --- |
+| Frontier | `OMX_DEFAULT_FRONTIER_MODEL` | `gpt-6.3-astra` | `planner`, `architect`, `critic` |
+| Standard | `OMX_DEFAULT_STANDARD_MODEL` | `gpt-6.2-sol` | Every other non-spark role, including `researcher`, `analyst`, `security-reviewer`, `test-engineer`, `code-reviewer`, `code-simplifier`, `team-executor`, and `executor` |
+| Spark | `OMX_DEFAULT_SPARK_MODEL` | `gpt-6-luna` | `explore`, `style-reviewer`, `vision` |
 
-1. Shell `OMX_DEFAULT_FRONTIER_MODEL`
-2. `.omx-config.json` `env.OMX_DEFAULT_FRONTIER_MODEL`
-3. Active Codex `config.toml` root `model`
-4. Built-in default: `gpt-5.5`
+The standard tier never inherits the frontier model. The spark tier never inherits the main/leader model. Existing reasoning effort defaults remain per role; `agentReasoning` is the per-role override.
+
+The root `config.toml` model is the main/leader session model only. Setup seeds it to `gpt-6.2-sol` when no root model exists and preserves an existing user model unless an explicit model change is requested; it does not set agent tiers. The leader model resolves from shell `OMX_DEFAULT_FRONTIER_MODEL`, then `.omx-config.json` `env.OMX_DEFAULT_FRONTIER_MODEL`, then the root model, then the built-in leader default `gpt-6.2-sol`.
+
+Native agent TOML behavior depends on the provider. With a built-in or implicit provider, the resolved tier model is written for every role. With a custom provider, `model` is omitted unless `.omx-config.json` `agentModels[role]` is set. A configured role override still takes precedence in instruction `resolved_model` metadata; otherwise, custom-provider metadata uses the configured root/profile model or is absent when none is configured.
+
+The example under “Supported model/env keys” is sufficient for agent tiers: it uses only tier environment values and leaves `agentModels` empty.
+
+The spark chain may also use the legacy `OMX_SPARK_MODEL` environment setting and low-complexity `models` aliases; these apply only to spark roles.
+
+### Frontier model compatibility
+
+GPT-6.3 Astra is the built-in frontier default. Use it with a Codex client and account that offer `gpt-6.3-astra`. GPT-6.2 Astra remains a supported model choice for OMX routing.
+
+If your Codex client or account offers GPT-6.2 Astra and does not offer GPT-6.3 Astra, set `env.OMX_DEFAULT_FRONTIER_MODEL` to `gpt-6.2-astra` in the [active `.omx-config.json`](#where-the-file-is-read). Use `agentModels` for a pin on an individual role. Explicit role pins keep precedence over the tier setting.
+
+Rerun setup in the same scope to refresh setup-managed native agent TOMLs. New Team launches use the configured model when they resolve worker launch arguments.
 
 ### Mode-specific model lookup
 
@@ -135,52 +172,13 @@ When code asks for `getModelForMode(mode)`, the mode model resolves in this orde
 
 1. `.omx-config.json` `models[mode]`
 2. `.omx-config.json` `models.default`
-3. Main/frontier default above
+3. Main/leader session default
 
-Example: with `models.team = "gpt-5.5"` and `models.default = "gpt-5.4-mini"`, `team` uses `gpt-5.5`; a mode without its own key uses `gpt-5.4-mini`.
+For example, with `models.team = "gpt-5.6-sol"` and `models.default = "gpt-5.6-terra"`, `team` uses `gpt-5.6-sol`; a mode without its own key uses `gpt-5.6-terra`. Mode-specific values do not change per-role agent tiers.
 
-### Standard-lane agents
+### Team worker model selection
 
-Standard-lane agents resolve in this order:
-
-1. Shell `OMX_DEFAULT_STANDARD_MODEL`
-2. `.omx-config.json` `env.OMX_DEFAULT_STANDARD_MODEL`
-3. Main/frontier default
-
-This means standard agents inherit the leader/frontier model unless you opt into a standard-lane override.
-
-### Spark/fast-lane agents
-
-Spark/fast defaults resolve in this order:
-
-1. Shell `OMX_DEFAULT_SPARK_MODEL`
-2. Shell legacy `OMX_SPARK_MODEL`
-3. `.omx-config.json` `env.OMX_DEFAULT_SPARK_MODEL`
-4. `.omx-config.json` legacy `env.OMX_SPARK_MODEL`
-5. `.omx-config.json` `models.team_low_complexity`, `models.team-low-complexity`, or `models.teamLowComplexity`
-6. Built-in default: `gpt-5.3-codex-spark`
-
-For team low-complexity helpers, the exact order depends on the call path: `getSparkDefaultModel()` checks spark env/config values before low-complexity aliases, while `getTeamLowComplexityModel()` checks low-complexity aliases before falling back to the spark default.
-
-## Role/category routing examples
-
-Native agent TOML generation and team model-contract logic use agent definitions with `modelClass` and `reasoningEffort` metadata. Native-agent generation has one important frontier-lane precedence detail: for frontier roles and the `executor` special case, it reads the active Codex `config.toml` root `model` first, then falls back to `getMainDefaultModel()` if that root model is absent. Because `getMainDefaultModel()` is only the fallback in this path, `.omx-config.json` `env.OMX_DEFAULT_FRONTIER_MODEL` does not override an explicit `config.toml` root `model` for generated native-agent TOML.
-
-Examples:
-
-| Role/category | Examples | Model class behavior |
-| --- | --- | --- |
-| Frontier orchestration | `planner`, `architect`, `critic`, `code-reviewer`, `security-reviewer`, `team-executor`, `vision` | Native-agent generation uses active `config.toml` root `model` first, then the main/frontier default fallback. |
-| Standard worker/review | `debugger`, `quality-reviewer`, `api-reviewer`, `performance-reviewer`, `dependency-expert`, `writer`, `researcher` | Uses the standard-lane default, which inherits main/frontier unless `OMX_DEFAULT_STANDARD_MODEL` is set. |
-| Fast/low-complexity | `explore`, `style-reviewer` | Uses the spark/low-complexity default. |
-| Executor special case | `executor` | Native-agent generation uses active `config.toml` root `model` first, then the main/frontier default fallback; team fallback routing keeps it on the frontier lane. |
-
-Team worker launches add another layer:
-
-1. Explicit `--model ...` inside `OMX_TEAM_WORKER_LAUNCH_ARGS` wins.
-2. Inheritable leader launch model args can be passed through to workers.
-3. If no explicit/inherited model is present, the worker role's default model class selects the fallback model.
-4. Fast roles such as `explore` and role names ending in `-low` use the low-complexity/spark fallback.
+A distinct `OMX_TEAM_WORKER_LAUNCH_ARGS --model` wins first. Otherwise, for a known role, `resolveAgentDefaultModel()` uses `.omx-config.json` `agentModels[role]` > the role's tier environment variable > the built-in tier default, and that role model wins over an inherited leader model. Spark's legacy `OMX_SPARK_MODEL` and low-complexity aliases apply only within the spark chain.
 
 Use `omx team status <team-name> --model-inspect` when you need inspect hints for a running team; the regular status path avoids spending model quota on summaries.
 
@@ -188,75 +186,28 @@ Use `omx team status <team-name> --model-inspect` when you need inspect hints fo
 
 `.omx-config.json` is **not** the general place to configure root `model_reasoning_effort`. Do not add arbitrary keys such as `reasoningEffort`, `modelReasoningEffort`, `reasoning`, or undeclared per-role reasoning maps. The supported per-agent override map is exactly `agentReasoning`.
 
-Supported reasoning-effort surfaces are:
+Root and per-agent reasoning vocabularies are deliberately separate:
 
-- Active Codex `config.toml` root key: `model_reasoning_effort = "medium"`.
-- `omx reasoning <low|medium|high|xhigh>`, which edits the active Codex `config.toml`.
-- `omx --high` and `omx --xhigh`, which pass `-c model_reasoning_effort="high|xhigh"` to Codex launch.
-- Generated native agent TOML files, where OMX writes each role's built-in `reasoningEffort` metadata.
-- `.omx-config.json` `agentReasoning`, which overrides selected role defaults for generated native agent TOML and role-based team/Ralph reasoning allocation without changing built-in defaults.
-- Team worker launch args, for example:
+- Root `config.toml` accepts `model_reasoning_effort = "low"`, `"medium"`, `"high"`, or `"xhigh"`.
+- `omx reasoning <low|medium|high|xhigh>` edits that root setting. There is no `omx reasoning max`, `omx --max`, or root `max` shorthand.
+- `omx --low`, `omx --medium`, `omx --high`, and `omx --xhigh` pass `-c model_reasoning_effort="low|medium|high|xhigh"` to Codex launch.
+- `.omx-config.json` `agentReasoning` accepts the five configured per-agent values described above and overrides selected role defaults for generated native agent TOML and role-based Team/Ralph staffing without changing built-in defaults.
+- Generated native agent TOML files otherwise write each role's unchanged built-in `reasoningEffort` metadata.
 
-```bash
-OMX_TEAM_WORKER_LAUNCH_ARGS='-c model_reasoning_effort="low" --model gpt-5.3-codex-spark' \
-  omx team 3:explore "map the config surfaces"
-```
+Team runtime can inject a role-default or `agentReasoning`-overridden value when no explicit reasoning override is present. Explicit raw `-c model_reasoning_effort=...` is opaque Codex passthrough: it wins over configured and built-in role defaults, is forwarded unchanged (including `ultra` or future values), and preserves inherited Team explicit reasoning precedence over environment explicit reasoning. OMX does not validate, normalize, downgrade, retry, or claim provider support for that raw value.
 
-Team runtime can also inject role-default or `agentReasoning`-overridden reasoning for Codex workers when no explicit reasoning override is present. Explicit launch args win.
+The launch parser has one narrow end-of-options rule: literal `--max` and `--ultra` are rejected as OMX shorthands before `--`, but `omx -- --max` and `omx -- --ultra` are passed through unchanged to Codex. This does not make unrelated post-`--` arguments an OMX configuration surface.
 
-## Starter configs
+## Starter config
 
-JSON does not allow comments, so copy only the JSON blocks.
-
-### Cost-saving starter
-
-This keeps orchestration on the frontier default, routes standard workers to a cheaper standard model, and uses the spark lane for exploration/low-complexity work.
-
-```json
-{
-  "env": {
-    "OMX_DEFAULT_FRONTIER_MODEL": "gpt-5.5",
-    "OMX_DEFAULT_STANDARD_MODEL": "gpt-5.4-mini",
-    "OMX_DEFAULT_SPARK_MODEL": "gpt-5.3-codex-spark"
-  },
-  "models": {
-    "default": "gpt-5.4-mini",
-    "team": "gpt-5.5",
-    "team_low_complexity": "gpt-5.3-codex-spark"
-  }
-}
-```
-
-### Max-quality starter
-
-This keeps standard agents inheriting the frontier model by omitting `OMX_DEFAULT_STANDARD_MODEL`, while still preserving a fast spark lane for explicit low-complexity routing.
-
-```json
-{
-  "agentReasoning": {
-    "architect": "xhigh",
-    "critic": "xhigh"
-  },
-  "env": {
-    "OMX_DEFAULT_FRONTIER_MODEL": "gpt-5.5",
-    "OMX_DEFAULT_SPARK_MODEL": "gpt-5.3-codex-spark"
-  },
-  "models": {
-    "default": "gpt-5.5",
-    "team": "gpt-5.5",
-    "autopilot": "gpt-5.5",
-    "ralph": "gpt-5.5",
-    "team_low_complexity": "gpt-5.3-codex-spark"
-  }
-}
-```
+The environment-only example above selects the built-in default models explicitly and leaves `agentModels` empty. Change only the tier environment values you want to override; `config.toml` remains the leader model setting, not an agent-tier setting.
 
 ## Verifying the effective config
 
-After editing `.omx-config.json` or `config.toml`, run setup/doctor from the same shell and project shape that will launch OMX:
+After editing `.omx-config.json` `agentReasoning` or `config.toml`, regenerate setup-managed native agent TOML from the same shell and project shape that will launch OMX:
 
 ```bash
-omx setup
+omx setup --force
 omx doctor
 ```
 

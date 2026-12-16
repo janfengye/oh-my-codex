@@ -7,12 +7,20 @@
 export interface AgentDefinition {
   name: string;
   description: string;
-  reasoningEffort: 'low' | 'medium' | 'high';
+  reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
   posture: 'frontier-orchestrator' | 'deep-worker' | 'fast-lane';
   modelClass: 'frontier' | 'standard' | 'fast';
   routingRole: 'leader' | 'specialist' | 'executor';
   /** Tool access pattern */
   tools: 'read-only' | 'analysis' | 'execution' | 'data';
+  /**
+   * Whether a generated native-agent role may dispatch child native subagents.
+   * Omitted means the role is a leaf lane and must report missing specialist
+   * coverage upward to its leader instead of spawning grandchildren. This is
+   * enforced by generated native developer instructions plus verifier checks;
+   * add a runtime tool-capability gate here if native TOML gains one later.
+   */
+  nativeSubagentDelegation?: 'allowed';
   /** Category for grouping */
   category: 'build' | 'review' | 'domain' | 'product' | 'coordination';
 }
@@ -33,7 +41,7 @@ const TEAM_EXECUTOR_AGENT: AgentDefinition = {
   description: 'Supervised team execution for conservative delivery lanes',
   reasoningEffort: 'medium',
   posture: 'deep-worker',
-  modelClass: 'frontier',
+  modelClass: 'standard',
   routingRole: 'executor',
   tools: 'execution',
   category: 'build',
@@ -44,7 +52,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
   'explore': {
     name: 'explore',
     description: 'Fast codebase search and file/symbol mapping',
-    reasoningEffort: 'low',
+    reasoningEffort: 'medium',
     posture: 'fast-lane',
     modelClass: 'fast',
     routingRole: 'specialist',
@@ -56,7 +64,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Requirements clarity, acceptance criteria, hidden constraints',
     reasoningEffort: 'medium',
     posture: 'frontier-orchestrator',
-    modelClass: 'frontier',
+    modelClass: 'standard',
     routingRole: 'leader',
     tools: 'analysis',
     category: 'build',
@@ -74,7 +82,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
   'architect': {
     name: 'architect',
     description: 'System design, boundaries, interfaces, long-horizon tradeoffs',
-    reasoningEffort: 'high',
+    reasoningEffort: 'xhigh',
     posture: 'frontier-orchestrator',
     modelClass: 'frontier',
     routingRole: 'leader',
@@ -140,7 +148,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Vulnerabilities, trust boundaries, authn/authz',
     reasoningEffort: 'medium',
     posture: 'frontier-orchestrator',
-    modelClass: 'frontier',
+    modelClass: 'standard',
     routingRole: 'leader',
     tools: 'read-only',
     category: 'review',
@@ -160,7 +168,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Comprehensive review across all concerns',
     reasoningEffort: 'high',
     posture: 'frontier-orchestrator',
-    modelClass: 'frontier',
+    modelClass: 'standard',
     routingRole: 'leader',
     tools: 'read-only',
     category: 'review',
@@ -182,7 +190,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Test strategy, coverage, flaky-test hardening',
     reasoningEffort: 'medium',
     posture: 'deep-worker',
-    modelClass: 'frontier',
+    modelClass: 'standard',
     routingRole: 'executor',
     tools: 'execution',
     category: 'domain',
@@ -252,7 +260,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Simplifies recently modified code for clarity and consistency without changing behavior',
     reasoningEffort: 'high',
     posture: 'deep-worker',
-    modelClass: 'frontier',
+    modelClass: 'standard',
     routingRole: 'executor',
     tools: 'execution',
     category: 'domain',
@@ -311,6 +319,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
   },
 
   // Coordination
+
   'critic': {
     name: 'critic',
     description: 'Plan/design critical challenge and review',
@@ -326,7 +335,7 @@ export const AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
     description: 'Image/screenshot/diagram analysis',
     reasoningEffort: 'low',
     posture: 'fast-lane',
-    modelClass: 'frontier',
+    modelClass: 'fast',
     routingRole: 'specialist',
     tools: 'read-only',
     category: 'coordination',

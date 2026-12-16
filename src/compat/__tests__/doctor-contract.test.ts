@@ -18,6 +18,8 @@ const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(testDir, '..', '..', '..');
 const defaultTarget = join(repoRoot, 'dist', 'cli', 'omx.js');
 const fixturesRoot = join(repoRoot, 'src', 'compat', 'fixtures', 'doctor');
+const SAFE_DOCTOR_RECOVERY = 'Review warnings above. Follow the check-specific recovery guidance; for AGENTS.md preservation prefer "omx setup --merge-agents".';
+const SAFE_DOCTOR_FAILURE = 'Review failed checks above. Follow the check-specific recovery guidance; inspect invalid or ambiguous hook documents manually because doctor will not modify them.';
 
 function readFixture(name: string): string {
   return readFileSync(join(fixturesRoot, name), 'utf-8');
@@ -42,10 +44,21 @@ function resolveCompatTarget(): { command: string; argsPrefix: string[] } {
 
 function runCompatTarget(cwd: string, argv: string[], envOverrides: Record<string, string> = {}): CompatRunResult {
   const target = resolveCompatTarget();
+  const env = { ...process.env };
+  for (const key of [
+    'OMX_ROOT',
+    'OMX_STATE_ROOT',
+    'OMX_TEAM_STATE_ROOT',
+    'OMX_SESSION_ID',
+    'CODEX_SESSION_ID',
+    'USE_OMX_EXPLORE_CMD',
+  ]) {
+    delete env[key];
+  }
   const result = spawnSync(target.command, [...target.argsPrefix, ...argv], {
     cwd,
     encoding: 'utf-8',
-    env: { ...process.env, ...envOverrides },
+    env: { ...env, ...envOverrides },
   });
   return { status: result.status, stdout: result.stdout || '', stderr: result.stderr || '', error: result.error?.message };
 }
@@ -65,13 +78,25 @@ function normalizeInstallDoctorOutput(text: string, home: string, cwd: string): 
       if (line.startsWith('  [OK] Node.js:')) {
         return '  [OK] Node.js: <NODE_VERSION>';
       }
+      if (line.startsWith('  [OK] Process identity:') || line.startsWith('  [XX] Process identity:')) {
+        return '  [PROCESS_IDENTITY_STATUS]';
+      }
       if (line.startsWith('  [OK] Explore Harness:') || line.startsWith('  [!!] Explore Harness:')) {
         return '  [EXPLORE_HARNESS_STATUS]';
+      }
+      if (line.startsWith('  [OK] Spark quota routing:') || line.startsWith('  [!!] Spark quota routing:')) {
+        return '  [SPARK_ROUTING_STATUS]';
+      }
+      if (line.startsWith('  [OK] Native agent configuration:') || line.startsWith('  [!!] Native agent configuration:')) {
+        return '  [NATIVE_AGENT_CONFIG_STATUS]';
       }
       if (line.startsWith('Results: ')) {
         return 'Results: <RESULTS>';
       }
       if (line.startsWith('Run "omx setup')) {
+        return 'Run <SETUP_FOLLOWUP>';
+      }
+      if (line === SAFE_DOCTOR_RECOVERY || line === SAFE_DOCTOR_FAILURE) {
         return 'Run <SETUP_FOLLOWUP>';
       }
       return line;
@@ -92,7 +117,13 @@ describe('compat doctor contract', () => {
       if (shouldSkipForSpawnPermissions(result.error)) return;
       assert.equal(result.status, Number.parseInt(readFixture('install-onboarding.exitcode.txt').trim(), 10), result.stderr || result.stdout);
       assert.equal(result.stderr, '');
-      assert.equal(normalizeInstallDoctorOutput(result.stdout, home, wd), readFixture('install-onboarding.stdout.txt'));
+      const expected = readFixture('install-onboarding.stdout.txt');
+      const platformExpected = process.platform === 'darwin' || process.platform === 'win32'
+        ? expected.replace('  [OK] Node.js: <NODE_VERSION>\n', '  [OK] Node.js: <NODE_VERSION>\n  [PROCESS_IDENTITY_STATUS]\n')
+        : expected;
+      assert.equal(normalizeInstallDoctorOutput(result.stdout, home, wd), platformExpected);
+      assert.ok(result.stdout.includes(SAFE_DOCTOR_RECOVERY) || result.stdout.includes(SAFE_DOCTOR_FAILURE));
+      assert.doesNotMatch(result.stdout, /^Review (?:warnings|failed checks) above\.[^\n]*--force/m);
     } finally {
       await rm(wd, { recursive: true, force: true });
     }

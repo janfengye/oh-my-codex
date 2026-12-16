@@ -18,8 +18,6 @@ import { readFile, writeFile, mkdir, rm } from "fs/promises";
 import { dirname, join } from "path";
 import { existsSync } from "fs";
 import {
-  codexHome,
-  listInstalledSkillDirectories,
   omxNotepadPath,
   omxProjectMemoryPath,
   omxStateDir,
@@ -30,29 +28,23 @@ import {
   readPlanningArtifacts,
 } from "../planning/artifacts.js";
 import {
-  getReadScopedStateDirs,
+  getAuthoritativeActiveStateDirs,
+  getAuthoritativeActiveStatePaths,
   getStateDir,
-  listModeStateFilesWithScopePreference,
 } from "../mcp/state-paths.js";
 import { generateCodebaseMap } from "./codebase-map.js";
+import { readDirectiveLines } from "../utils/directives.js";
 import { buildExploreRoutingGuidance } from "./explore-routing.js";
 import {
   SKILL_ACTIVE_STATE_FILE,
   listActiveSkills,
-  readVisibleSkillActiveState,
+  readVisibleSkillActiveStateForStateDir,
 } from "../state/skill-active.js";
-import {
-  OMX_GENERATED_AGENTS_MARKER,
-  OMX_MANAGED_AGENTS_END_MARKER,
-  OMX_MANAGED_AGENTS_START_MARKER,
-} from "../utils/agents-md.js";
-
 const START_MARKER = "<!-- OMX:RUNTIME:START -->";
 const END_MARKER = "<!-- OMX:RUNTIME:END -->";
 const WORKER_START_MARKER = "<!-- OMX:TEAM:WORKER:START -->";
 const WORKER_END_MARKER = "<!-- OMX:TEAM:WORKER:END -->";
 const MAX_OVERLAY_SIZE = 3500;
-const SKILL_REFERENCE_PATTERN = /\/skills\/([^/\s`]+)\/SKILL\.md\b/g;
 
 // ── Lock helpers ─────────────────────────────────────────────────────────────
 
@@ -180,19 +172,14 @@ async function isRalphActive(
   cwd: string,
   sessionId?: string,
 ): Promise<boolean> {
-  if (sessionId && !existsSync(getStateDir(cwd, sessionId))) {
-    return false;
-  }
-  const refs = await listModeStateFilesWithScopePreference(cwd, sessionId);
-  const ralphRef = refs.find((ref) => ref.mode === "ralph");
-  if (!ralphRef) return false;
-
-  try {
-    const data = JSON.parse(await readFile(ralphRef.path, "utf-8"));
-    return data?.active === true;
-  } catch {
-    return false;
-  }
+  const [baseStateDir] = await getAuthoritativeActiveStateDirs(cwd, sessionId);
+  const canonicalState = await readVisibleSkillActiveStateForStateDir(
+    sessionId ? dirname(dirname(baseStateDir)) : baseStateDir,
+    sessionId,
+  );
+  return listActiveSkills(canonicalState ?? {}).some(
+    (entry) => entry.skill === "ralph",
+  );
 }
 
 async function readRalphPlanningArtifacts(
@@ -210,59 +197,31 @@ async function readActiveModes(
   cwd: string,
   sessionId?: string,
 ): Promise<string> {
-  if (sessionId && !existsSync(getStateDir(cwd, sessionId))) {
-    return "";
-  }
-  const refs = await listModeStateFilesWithScopePreference(cwd, sessionId);
-  const canonicalState = await readVisibleSkillActiveState(cwd, sessionId);
-  const canonicalSkills = new Map(
-    listActiveSkills(canonicalState).map((entry) => [entry.skill, entry] as const),
+  const [baseStateDir] = await getAuthoritativeActiveStateDirs(cwd, sessionId);
+  const canonicalState = await readVisibleSkillActiveStateForStateDir(
+    sessionId ? dirname(dirname(baseStateDir)) : baseStateDir,
+    sessionId,
   );
-  const useCompatibilityFallback = canonicalState == null;
-
-  const preferredByMode = new Map<
-    string,
-    { mode: string; path: string; scope: "root" | "session" }
-  >();
-  for (const ref of refs) {
-    preferredByMode.set(ref.mode, ref);
-  }
-
+  const canonicalEntries = listActiveSkills(canonicalState ?? {}).sort((a, b) => a.skill.localeCompare(b.skill));
   const modes: string[] = [];
-  const emittedCanonicalSkills = new Set<string>();
-  for (const ref of [...preferredByMode.values()].sort((a, b) =>
-    a.mode.localeCompare(b.mode),
-  )) {
-    try {
-      if (
-        !useCompatibilityFallback &&
-        !canonicalSkills.has(ref.mode)
-      ) {
-        continue;
-      }
-      const data = JSON.parse(await readFile(ref.path, "utf-8"));
-      if (!data.active) continue;
-      const details: string[] = [];
-      if (data.iteration !== undefined)
-        details.push(
-          `iteration ${data.iteration}/${data.max_iterations || "?"}`,
-        );
-      const canonicalPhase = canonicalSkills.get(ref.mode)?.phase;
-      const phase = data.current_phase || canonicalPhase;
-      if (phase) details.push(`phase: ${phase}`);
-      modes.push(`- ${ref.mode}: ${details.join(", ") || "active"}`);
-      emittedCanonicalSkills.add(ref.mode);
-    } catch {
-      // Skip malformed mode state files.
-    }
-  }
 
-  if (!useCompatibilityFallback) {
-    for (const [skill, entry] of [...canonicalSkills.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      if (emittedCanonicalSkills.has(skill)) continue;
+  for (const entry of canonicalEntries) {
+    try {
+      const [detailPath] = await getAuthoritativeActiveStatePaths(entry.skill, cwd, sessionId);
+      const data = detailPath && existsSync(detailPath)
+        ? JSON.parse(await readFile(detailPath, "utf-8"))
+        : null;
+      const details: string[] = [];
+      if (data?.iteration !== undefined) {
+        details.push(`iteration ${data.iteration}/${data.max_iterations || "?"}`);
+      }
+      const phase = data?.current_phase || entry.phase;
+      if (phase) details.push(`phase: ${phase}`);
+      modes.push(`- ${entry.skill}: ${details.join(", ") || "active"}`);
+    } catch {
       const details: string[] = [];
       if (entry.phase) details.push(`phase: ${entry.phase}`);
-      modes.push(`- ${skill}: ${details.join(", ") || "active"}`);
+      modes.push(`- ${entry.skill}: ${details.join(", ") || "active"}`);
     }
   }
 
@@ -299,18 +258,18 @@ async function readProjectMemorySummary(cwd: string): Promise<string> {
     if (data.techStack) parts.push(`- Stack: ${data.techStack}`);
     if (data.conventions) parts.push(`- Conventions: ${data.conventions}`);
     if (data.build) parts.push(`- Build: ${data.build}`);
-    if (data.directives && Array.isArray(data.directives)) {
-      const highPriority = data.directives.filter(
-        (d: { priority?: string }) => d.priority === "high",
-      );
-      for (const d of highPriority.slice(0, 3)) {
-        parts.push(`- Directive: ${d.directive}`);
-      }
-    }
     return parts.join("\n");
   } catch {
     return "";
   }
+}
+
+function getNativeSubagentRoutingInstructions(): string {
+  return [
+    "When the native surface exposes `agent_type` role routing, set `agent_type` to an installed OMX role and never omit it for OMX work.",
+    "On that routing-capable surface, use the most specific role (`architect`, `code-reviewer`, `critic`, `planner`, `debugger`, etc.); use `executor` only for generic implementation work.",
+    "When it reports `role_routing_unavailable` and adapted Ralplan authority is requested, do not fabricate `agent_type`; run `omx ralplan preflight --json` and stop on `unsupported_documented_leader_proof`. Ordinary work remains under its own workflow gates. Never fake the role via a prompt label or infer authority from session/thread/pointer/transcript/cwd state.",
+  ].join("\n");
 }
 
 function getCompactionInstructions(): string {
@@ -318,7 +277,8 @@ function getCompactionInstructions(): string {
     "Before context compaction, preserve critical state:",
     "1. Write progress checkpoint via `omx state write --input '<json>' --json`",
     "2. Save key decisions via `omx notepad write-working --input '<json>' --json`",
-    "3. If context is >80% full, proactively checkpoint state",
+    "3. Before large Team work near compaction, reload `.omx/state/team/<team>/preflight-context.json`",
+    "4. If context is >80% full, proactively checkpoint state",
   ].join("\n");
 }
 
@@ -342,7 +302,7 @@ export async function resolveSessionOrchestrationMode(
     return "default";
   }
 
-  const scopedStateDirs = await getReadScopedStateDirs(cwd, sessionId);
+  const scopedStateDirs = await getAuthoritativeActiveStateDirs(cwd, sessionId);
   for (const stateDir of scopedStateDirs) {
     const statePath = join(stateDir, SKILL_ACTIVE_STATE_FILE);
     if (!existsSync(statePath)) continue;
@@ -404,6 +364,23 @@ export async function generateOverlay(
     text: truncate(sessionMeta, 200),
     optional: false,
   });
+
+  sections.push({
+    key: "native_subagent_routing",
+    text: `**Native Subagent Routing:**\n${truncate(getNativeSubagentRoutingInstructions(), 700)}`,
+    optional: false,
+  });
+
+  // Directives get their own section (never cut by the Project Context cap), first among the optional
+  // sections so overflow drops it last; same reader/formatter as SessionStart.
+  const directiveLines = await readDirectiveLines(cwd);
+  if (directiveLines.length > 0) {
+    sections.push({
+      key: "directives",
+      text: `**Standing Directives:**\n${directiveLines.join("\n")}`,
+      optional: true,
+    });
+  }
 
   // Codebase map (max 1000 chars) - optional, injected at session start for token-efficient exploration
   if (codebaseMap) {
@@ -493,6 +470,11 @@ export async function generateOverlay(
   const safeBody = capBodyToMax(
     [
       { key: "session", text: truncate(sessionMeta, 200), optional: false },
+      {
+        key: "native_subagent_routing",
+        text: `**Native Subagent Routing:**\n${truncate(getNativeSubagentRoutingInstructions(), 700)}`,
+        optional: false,
+      },
       {
         key: "compaction",
         text: `**Compaction Protocol:**\n${truncate(getCompactionInstructions(), 380)}`,
@@ -612,55 +594,17 @@ export function sessionModelInstructionsPath(
   return join(getStateDir(cwd, sessionId), "AGENTS.md");
 }
 
-function dropShadowedSkillReferenceLines(
-  content: string,
-  shadowedSkillNames: ReadonlySet<string>,
-): string {
-  if (shadowedSkillNames.size === 0) return content;
-
-  const lines = content.split("\n");
-  const keptLines = lines.filter((line) => {
-    SKILL_REFERENCE_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = SKILL_REFERENCE_PATTERN.exec(line)) !== null) {
-      if (shadowedSkillNames.has(match[1] || "")) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  return keptLines.join("\n");
-}
-
-function stripOmxManagedAgentsBlocks(content: string): string {
-  let next = content;
-
-  while (true) {
-    const startIndex = next.indexOf(OMX_MANAGED_AGENTS_START_MARKER);
-    if (startIndex < 0) return next;
-
-    const endIndex = next.indexOf(
-      OMX_MANAGED_AGENTS_END_MARKER,
-      startIndex + OMX_MANAGED_AGENTS_START_MARKER.length,
-    );
-    if (endIndex < 0) return next;
-
-    const replaceEnd = endIndex + OMX_MANAGED_AGENTS_END_MARKER.length;
-    next = `${next.slice(0, startIndex)}${next.slice(replaceEnd)}`;
-  }
-}
-
-function stripGeneratedOmxAgentsForSession(content: string): string {
-  const withoutManagedBlocks = stripOmxManagedAgentsBlocks(content).trim();
-  if (withoutManagedBlocks.includes(OMX_GENERATED_AGENTS_MARKER)) return "";
-  return withoutManagedBlocks;
-}
-
 /**
- * Build a session-scoped AGENTS.md that combines user-level CODEX_HOME
- * instructions, project instructions (if any), and the runtime overlay,
- * without mutating the source AGENTS.md files.
+ * Write the session-scoped model instructions file.
+ *
+ * The file carries only the OMX runtime overlay. Durable global
+ * (`${CODEX_HOME}/AGENTS.md`) and project `AGENTS.md` guidance is owned by
+ * Codex native AGENTS discovery and must not be copied into this second
+ * instruction channel, otherwise the same rules reach the model twice.
+ *
+ * Team workers compose their own instructions in `src/team/worker-bootstrap.ts`
+ * and are deliberately out of scope here: they support non-Codex providers that
+ * have no native AGENTS discovery.
  */
 export async function writeSessionModelInstructionsFile(
   cwd: string,
@@ -669,41 +613,7 @@ export async function writeSessionModelInstructionsFile(
 ): Promise<string> {
   const sessionPath = sessionModelInstructionsPath(cwd, sessionId);
   await mkdir(dirname(sessionPath), { recursive: true });
-
-  const baseParts: string[] = [];
-  const userAgentsPath = join(codexHome(), "AGENTS.md");
-  const sourcePaths = [userAgentsPath, join(cwd, "AGENTS.md")];
-  const seenPaths = new Set<string>();
-  const installedSkills = await listInstalledSkillDirectories(cwd);
-  const projectSkillNames = new Set(
-    installedSkills
-      .filter((skill) => skill.scope === "project")
-      .map((skill) => skill.name),
-  );
-
-  for (const sourcePath of sourcePaths) {
-    if (seenPaths.has(sourcePath) || !existsSync(sourcePath)) continue;
-    seenPaths.add(sourcePath);
-
-    let content = await readFile(sourcePath, "utf-8");
-    content = stripOverlayContent(content).trim();
-    if (sourcePath === userAgentsPath) {
-      content = dropShadowedSkillReferenceLines(
-        content,
-        projectSkillNames,
-      ).trim();
-    } else {
-      content = stripGeneratedOmxAgentsForSession(content);
-    }
-    if (!content) continue;
-    baseParts.push(content);
-  }
-
-  const base = baseParts.join("\n\n");
-  const composed =
-    base.trim().length > 0 ? `${base}\n\n${overlay}\n` : `${overlay}\n`;
-
-  await writeFile(sessionPath, composed);
+  await writeFile(sessionPath, `${overlay}\n`);
   return sessionPath;
 }
 

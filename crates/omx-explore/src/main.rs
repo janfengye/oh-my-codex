@@ -1554,9 +1554,9 @@ mod tests {
                 "--instructions-file",
                 "/tmp/explore-agents.md",
                 "--model-spark",
-                "gpt-5.3-codex-spark",
+                "gpt-5.6-luna",
                 "--model-fallback",
-                "gpt-5.5",
+                "gpt-5.6-sol",
             ]
             .into_iter()
             .map(OsString::from),
@@ -1567,8 +1567,8 @@ mod tests {
         assert_eq!(args.prompt, "find auth");
         assert_eq!(args.prompt_file, Path::new("/tmp/explore.md"));
         assert_eq!(args.instructions_file, Path::new("/tmp/explore-agents.md"));
-        assert_eq!(args.spark_model, "gpt-5.3-codex-spark");
-        assert_eq!(args.fallback_model, "gpt-5.5");
+        assert_eq!(args.spark_model, "gpt-5.6-luna");
+        assert_eq!(args.fallback_model, "gpt-5.6-sol");
     }
 
     #[test]
@@ -2721,6 +2721,10 @@ sleep 30
         let TimedCommandOutput::TimedOut { .. } = result else {
             panic!("expected timeout");
         };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !term_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(read_to_string(&term_file).unwrap_or_default(), "term");
     }
 

@@ -15,6 +15,7 @@ pub use mailbox::{MailboxError, MailboxLog, MailboxRecord};
 pub use replay::ReplayState;
 
 pub const RUNTIME_SCHEMA_VERSION: u32 = 1;
+pub const RUNTIME_CAPABILITIES: &[&str] = &["team-mailbox-scope-v1"];
 pub const RUNTIME_COMMAND_NAMES: &[&str] = &[
     "acquire-authority",
     "renew-authority",
@@ -22,6 +23,7 @@ pub const RUNTIME_COMMAND_NAMES: &[&str] = &[
     "mark-notified",
     "mark-delivered",
     "mark-failed",
+    "remove-dispatch-records",
     "request-replay",
     "capture-snapshot",
     "create-mailbox-message",
@@ -35,6 +37,7 @@ pub const RUNTIME_EVENT_NAMES: &[&str] = &[
     "dispatch-notified",
     "dispatch-delivered",
     "dispatch-failed",
+    "dispatch-records-removed",
     "replay-requested",
     "snapshot-captured",
     "mailbox-message-created",
@@ -216,20 +219,29 @@ pub enum RuntimeCommand {
         request_id: String,
         reason: String,
     },
+    RemoveDispatchRecords {
+        request_ids: Vec<String>,
+    },
     RequestReplay {
         cursor: Option<String>,
     },
     CaptureSnapshot,
     CreateMailboxMessage {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
         from_worker: String,
         to_worker: String,
         body: String,
     },
     MarkMailboxNotified {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
     },
     MarkMailboxDelivered {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
     },
 }
@@ -263,11 +275,16 @@ pub enum RuntimeEvent {
         request_id: String,
         reason: String,
     },
+    DispatchRecordsRemoved {
+        request_ids: Vec<String>,
+    },
     ReplayRequested {
         cursor: Option<String>,
     },
     SnapshotCaptured,
     MailboxMessageCreated {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
         from_worker: String,
         to_worker: String,
@@ -275,9 +292,13 @@ pub enum RuntimeEvent {
         body: Option<String>,
     },
     MailboxNotified {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
     },
     MailboxDelivered {
+        #[serde(default)]
+        team_name: Option<String>,
         message_id: String,
     },
 }
@@ -643,6 +664,7 @@ mod tests {
         assert_eq!(
             deserialized,
             RuntimeEvent::MailboxMessageCreated {
+                team_name: None,
                 message_id: "msg-1".into(),
                 from_worker: "worker-1".into(),
                 to_worker: "leader-fixed".into(),

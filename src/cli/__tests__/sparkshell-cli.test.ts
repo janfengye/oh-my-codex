@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -14,6 +14,7 @@ import {
   packagedSparkShellBinaryCandidatePaths,
   parseSparkShellFallbackInvocation,
   repoLocalSparkShellBinaryPath,
+  resolveFallbackShellArgv,
   resolveSparkShellBinaryPath,
   resolveSparkShellBinaryPathWithHydration,
   runSparkShellBinary,
@@ -45,6 +46,9 @@ function shouldSkipForSpawnPermissions(err?: string): boolean {
   return typeof err === 'string' && /(EPERM|EACCES)/i.test(err);
 }
 
+const fixturePackageRoot = join(tmpdir(), 'omx-sparkshell-package-root');
+
+
 describe('resolveSparkShellBinaryPath', () => {
   it('prefers OMX_SPARKSHELL_BIN override', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omx-sparkshell-override-'));
@@ -54,7 +58,8 @@ describe('resolveSparkShellBinaryPath', () => {
         resolveSparkShellBinaryPath({
           cwd,
           env: { OMX_SPARKSHELL_BIN: './bin/custom-sparkshell' },
-          packageRoot: '/unused',
+          packageRoot: fixturePackageRoot,
+
         }),
         binary,
       );
@@ -64,13 +69,12 @@ describe('resolveSparkShellBinaryPath', () => {
   });
 
   it('falls back from packaged binary to repo-local build artifact', () => {
-    const packageRoot = '/repo';
-    const packaged = join(packageRoot, 'bin', 'native', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'omx-sparkshell.exe' : 'omx-sparkshell');
-    const repoLocal = repoLocalSparkShellBinaryPath(packageRoot);
+    const packaged = join(fixturePackageRoot, 'bin', 'native', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'omx-sparkshell.exe' : 'omx-sparkshell');
+    const repoLocal = repoLocalSparkShellBinaryPath(fixturePackageRoot);
 
     assert.equal(
       resolveSparkShellBinaryPath({
-        packageRoot,
+        packageRoot: fixturePackageRoot,
         exists: (path) => path === repoLocal,
       }),
       repoLocal,
@@ -80,23 +84,22 @@ describe('resolveSparkShellBinaryPath', () => {
 
   it('checks Linux musl packaged paths before glibc and legacy paths', () => {
     assert.deepEqual(
-      packagedSparkShellBinaryCandidatePaths('/repo', 'linux', 'x64', {}, ['musl', 'glibc']),
+      packagedSparkShellBinaryCandidatePaths(fixturePackageRoot, 'linux', 'x64', {}, ['musl', 'glibc']),
       [
-        '/repo/bin/native/linux-x64-musl/omx-sparkshell',
-        '/repo/bin/native/linux-x64-glibc/omx-sparkshell',
-        '/repo/bin/native/linux-x64/omx-sparkshell',
+        join(fixturePackageRoot, 'bin', 'native', 'linux-x64-musl', 'omx-sparkshell'),
+        join(fixturePackageRoot, 'bin', 'native', 'linux-x64-glibc', 'omx-sparkshell'),
+        join(fixturePackageRoot, 'bin', 'native', 'linux-x64', 'omx-sparkshell'),
       ],
     );
   });
 
   it('tries Linux musl packaged binaries before glibc fallbacks', () => {
-    const packageRoot = '/repo';
     const seen: string[] = [];
-    const glibcPath = '/repo/bin/native/linux-x64-glibc/omx-sparkshell';
+    const glibcPath = join(fixturePackageRoot, 'bin', 'native', 'linux-x64-glibc', 'omx-sparkshell');
 
     assert.equal(
       resolveSparkShellBinaryPath({
-        packageRoot,
+        packageRoot: fixturePackageRoot,
         platform: 'linux',
         arch: 'x64',
         linuxLibcPreference: ['musl', 'glibc'],
@@ -110,19 +113,18 @@ describe('resolveSparkShellBinaryPath', () => {
     assert.deepEqual(
       seen.slice(0, 2),
       [
-        '/repo/bin/native/linux-x64-musl/omx-sparkshell',
-        '/repo/bin/native/linux-x64-glibc/omx-sparkshell',
+        join(fixturePackageRoot, 'bin', 'native', 'linux-x64-musl', 'omx-sparkshell'),
+        join(fixturePackageRoot, 'bin', 'native', 'linux-x64-glibc', 'omx-sparkshell'),
       ],
     );
   });
 
   it('falls back to nested repo-local native build artifact when present', () => {
-    const packageRoot = '/repo';
-    const nestedRepoLocal = nestedRepoLocalSparkShellBinaryPath(packageRoot);
+    const nestedRepoLocal = nestedRepoLocalSparkShellBinaryPath(fixturePackageRoot);
 
     assert.equal(
       resolveSparkShellBinaryPath({
-        packageRoot,
+        packageRoot: fixturePackageRoot,
         exists: (path) => path === nestedRepoLocal,
       }),
       nestedRepoLocal,
@@ -131,9 +133,56 @@ describe('resolveSparkShellBinaryPath', () => {
 
   it('throws with checked paths when neither packaged nor repo-local binary exists', () => {
     assert.throws(
-      () => resolveSparkShellBinaryPath({ packageRoot: '/repo', exists: () => false }),
+      () => resolveSparkShellBinaryPath({ packageRoot: fixturePackageRoot, exists: () => false }),
       /native binary not found/,
     );
+  });
+
+  it('reports the first rejected cache entry instead of an earlier missing candidate', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-sparkshell-rejected-cache-'));
+    try {
+      await writeFile(join(cwd, 'package.json'), JSON.stringify({ version: '0.8.15' }));
+      const cacheDir = join(cwd, 'cache');
+      const rejected = join(cacheDir, '0.8.15', 'linux-x64-glibc', 'omx-sparkshell', 'omx-sparkshell');
+      await mkdir(dirname(rejected), { recursive: true });
+      await writeFile(rejected, 'unverified');
+      await assert.rejects(
+        () => resolveSparkShellBinaryPathWithHydration({
+          packageRoot: cwd,
+          platform: 'linux',
+          arch: 'x64',
+          linuxLibcPreference: ['musl', 'glibc'],
+          env: { OMX_NATIVE_CACHE_DIR: cacheDir, OMX_NATIVE_AUTO_FETCH: '0' },
+        }),
+        (error: Error) => error.message.includes(rejected) && error.message.includes('legacy-unverified'),
+      );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a sidecarless managed cache binary before selecting packaged sparkshell', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-sparkshell-sidecarless-'));
+    try {
+      await writeFile(join(cwd, 'package.json'), JSON.stringify({ version: '0.8.15' }));
+      const cacheDir = join(cwd, 'cache');
+      const cachedDir = join(cacheDir, '0.8.15', 'linux-x64-musl', 'omx-sparkshell');
+      const cachedBinary = join(cachedDir, 'omx-sparkshell');
+      const packaged = join(cwd, 'bin', 'native', 'linux-x64-musl', 'omx-sparkshell');
+      await mkdir(cachedDir, { recursive: true });
+      await mkdir(dirname(packaged), { recursive: true });
+      await writeFile(cachedBinary, '#!/bin/sh\necho untrusted\n');
+      await writeFile(packaged, '#!/bin/sh\necho packaged\n');
+      assert.equal(await resolveSparkShellBinaryPathWithHydration({
+        packageRoot: cwd,
+        platform: 'linux',
+        arch: 'x64',
+        linuxLibcPreference: ['musl'],
+        env: { OMX_NATIVE_CACHE_DIR: cacheDir, OMX_NATIVE_AUTO_FETCH: '0' },
+      }), packaged);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   it('hydrates a native binary when packaged and repo-local binaries are absent', async () => {
@@ -187,14 +236,18 @@ describe('resolveSparkShellBinaryPath', () => {
 
       try {
         await writeFile(join(assetRoot, 'native-release-manifest.json'), JSON.stringify({
+          manifest_version: 1,
+          tag: 'v0.8.15',
           version: '0.8.15',
           assets: [{
             product: 'omx-sparkshell',
             version: '0.8.15',
             platform: process.platform === 'win32' ? 'win32' : 'linux',
             arch: 'x64',
+            target: process.platform === 'win32' ? 'x86_64-pc-windows-msvc' : 'x86_64-unknown-linux-musl',
+            ...(process.platform === 'win32' ? {} : { libc: 'musl' }),
             archive: archiveName,
-            binary: process.platform === 'win32' ? 'omx-sparkshell.exe' : 'omx-sparkshell',
+            binary: 'omx-sparkshell',
             binary_path: process.platform === 'win32' ? 'omx-sparkshell.exe' : 'omx-sparkshell',
             sha256: checksum,
             size: archiveBuffer.length,
@@ -399,6 +452,69 @@ describe('parseSparkShellFallbackInvocation', () => {
     );
   });
 
+  it('strips native-only summary flags before raw command fallback', () => {
+    assert.deepEqual(
+      parseSparkShellFallbackInvocation(['--json', '--budget', '4096', '--cache=off', 'node', '-e', 'console.log("ok")']),
+      { kind: 'command', argv: ['node', '-e', 'console.log("ok")'] },
+    );
+  });
+
+  it('strips native-only flags before explicit shell fallback', () => {
+    assert.deepEqual(
+      parseSparkShellFallbackInvocation(['--json', '--budget=4096', '--shell', 'printf ok'], { platform: 'linux' }),
+      { kind: 'command', argv: ['sh', '-lc', 'printf ok'] },
+    );
+  });
+
+  it('translates explicit shell fallback through sh -lc', () => {
+    assert.deepEqual(
+      parseSparkShellFallbackInvocation(['--shell', 'printf ok'], { platform: 'linux' }),
+      { kind: 'command', argv: ['sh', '-lc', 'printf ok'] },
+    );
+  });
+
+  it('rejects extra argv after explicit --shell fallback', () => {
+    assert.throws(
+      () => parseSparkShellFallbackInvocation(['--shell', 'printf ok', '--help'], { platform: 'linux' }),
+      /--shell does not accept additional arguments/,
+    );
+    assert.throws(
+      () => parseSparkShellFallbackInvocation(['--shell=printf ok', 'extra'], { platform: 'linux' }),
+      /--shell does not accept additional arguments/,
+    );
+  });
+
+  it('translates explicit shell fallback through pwsh on Windows when available', () => {
+    assert.deepEqual(
+      parseSparkShellFallbackInvocation(['--shell', 'Write-Output ok'], {
+        platform: 'win32',
+        commandExists: (command) => command === 'pwsh',
+      }),
+      { kind: 'command', argv: ['pwsh', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ok'] },
+    );
+  });
+
+  it('falls back from pwsh to powershell.exe on Windows', () => {
+    assert.deepEqual(
+      resolveFallbackShellArgv('Write-Output ok', {
+        platform: 'win32',
+        commandExists: (command) => command === 'powershell.exe',
+      }),
+      ['powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ok'],
+    );
+  });
+
+  it('uses minimal cmd fallback for explicit shell fallback on Windows', () => {
+    assert.deepEqual(
+      resolveFallbackShellArgv('echo ok', {
+        platform: 'win32',
+        env: {},
+        commandExists: () => false,
+      }),
+      ['cmd.exe', '/d', '/s', '/c', 'echo ok'],
+    );
+  });
+
   it('matches the shared notification capture-pane argv contract', () => {
     const parsed = parseSparkShellFallbackInvocation(['--tmux-pane', '%12', '--tail-lines', '400']);
     assert.deepEqual(parsed, {
@@ -413,6 +529,17 @@ describe('parseSparkShellFallbackInvocation', () => {
       { kind: 'tmux-pane', argv: ['tmux', 'capture-pane', '-t', '%12', '-p', '-S', '-400'] },
     );
   });
+
+  it('rejects tail line values that are not entirely integers', () => {
+    assert.throws(
+      () => parseSparkShellFallbackInvocation(['--tmux-pane', '%12', '--tail-lines', '400junk']),
+      /--tail-lines must be an integer between 100 and 1000/,
+    );
+    assert.throws(
+      () => parseSparkShellFallbackInvocation(['--tmux-pane=%12', '--tail-lines=400.5']),
+      /--tail-lines must be an integer between 100 and 1000/,
+    );
+  });
 });
 
 describe('omx sparkshell', () => {
@@ -423,10 +550,10 @@ describe('omx sparkshell', () => {
       if (shouldSkipForSpawnPermissions(result.error)) return;
 
       assert.equal(result.status, 0, result.stderr || result.stdout);
-      assert.match(result.stdout, /omx explore\s+Default read-only exploration entrypoint \(may adaptively use sparkshell backend\)/);
+      assert.match(result.stdout, /omx explore\s+DEPRECATED compatibility command; use normal repo inspection or omx sparkshell/);
       assert.match(result.stdout, /omx sparkshell <command> \[args\.\.\.\]/);
       assert.match(result.stdout, /omx sparkshell --tmux-pane <pane-id> \[--tail-lines <100-1000>\]/);
-      assert.match(result.stdout, /adaptive backend for qualifying read-only explore tasks/i);
+      assert.match(result.stdout, /explicit tmux-pane summarization/i);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -441,6 +568,8 @@ describe('omx sparkshell', () => {
       assert.equal(result.status, 0, result.stderr || result.stdout);
       assert.match(result.stdout, /Usage: omx sparkshell <command> \[args\.\.\.\]/);
       assert.match(result.stdout, /or: omx sparkshell --tmux-pane <pane-id> \[--tail-lines <100-1000>\]/);
+      assert.match(result.stdout, /OMX_SPARKSHELL_BIN overrides the native binary/);
+      assert.match(result.stdout, /OMX_SPARKSHELL_MODEL_INSTRUCTIONS_FILE overrides packaged summary instructions/);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -449,24 +578,11 @@ describe('omx sparkshell', () => {
   it('preserves child stdout, stderr, and exit code through the JS bridge', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omx-sparkshell-bridge-'));
     try {
-      const binDir = join(cwd, 'bin');
-      const stubPath = join(binDir, process.platform === 'win32' ? 'omx-sparkshell.cmd' : 'omx-sparkshell');
-      await mkdir(binDir, { recursive: true });
-      if (process.platform === 'win32') {
-        await writeFile(
-          stubPath,
-          '@echo off\r\necho spark-stdout\r\n>&2 echo spark-stderr\r\nexit /b 7\r\n',
-        );
-      } else {
-        await writeFile(
-          stubPath,
-          '#!/bin/sh\necho spark-stdout\necho spark-stderr 1>&2\nexit 7\n',
-        );
-        await chmod(stubPath, 0o755);
-      }
+      const stubPath = join(cwd, 'sparkshell-stub.cjs');
+      await writeFile(stubPath, 'process.stdout.write("spark-stdout\\n"); process.stderr.write("spark-stderr\\n"); process.exit(7);\n');
 
-      const result = runOmx(cwd, ['sparkshell', 'git', 'status'], {
-        OMX_SPARKSHELL_BIN: stubPath,
+      const result = runOmx(cwd, ['sparkshell', stubPath], {
+        OMX_SPARKSHELL_BIN: process.execPath,
       });
       if (shouldSkipForSpawnPermissions(result.error)) return;
 
@@ -486,15 +602,16 @@ describe('omx sparkshell', () => {
       const packageJson = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf-8')) as { version: string };
       const cacheDir = join(cwd, 'cache');
       const binDir = join(cacheDir, packageJson.version, `${process.platform}-${process.arch}`, 'omx-sparkshell');
+      if (process.platform === 'win32') return;
       await mkdir(binDir, { recursive: true });
-      const stubPath = join(binDir, process.platform === 'win32' ? 'omx-sparkshell.exe' : 'omx-sparkshell');
+      const stubPath = join(binDir, 'omx-sparkshell');
       await writeFile(
         stubPath,
-        process.platform === 'win32'
-          ? '@echo off\r\n>&2 echo omx-sparkshell: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39\' not found\r\nexit /b 1\r\n'
-          : "#!/bin/sh\necho \"omx-sparkshell: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.39' not found\" 1>&2\nexit 1\n",
+        "#!/bin/sh\necho \"omx-sparkshell: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.39' not found\" 1>&2\nexit 1\n",
       );
-      if (process.platform !== 'win32') await chmod(stubPath, 0o755);
+      await chmod(stubPath, 0o755);
+      const stubDigest = createHash('sha256').update(await readFile(stubPath)).digest('hex');
+      await writeFile(`${stubPath}.sha256`, `${stubDigest}\n`);
 
       const result = runOmx(cwd, ['sparkshell', 'node', '-e', 'process.stdout.write("raw-fallback\\n")'], {
         OMX_NATIVE_CACHE_DIR: cacheDir,
@@ -503,8 +620,11 @@ describe('omx sparkshell', () => {
 
       assert.equal(result.status, 0, result.stderr || result.stdout);
       assert.equal(result.stdout, 'raw-fallback\n');
-      assert.match(result.stderr, /GLIBC-incompatible/i);
-      assert.doesNotMatch(result.stderr, /version `GLIBC_2\.39' not found/);
+      assert.match(result.stderr, /cause=.*GLIBC_2\.39/i);
+      const canonicalStubPath = await realpath(stubPath);
+      assert.match(result.stderr, new RegExp(`path=${canonicalStubPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+      assert.match(result.stderr, /state=glibc-incompatible/i);
+      assert.match(result.stderr, /remediation=/i);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

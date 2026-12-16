@@ -5,10 +5,12 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { basename, join } from 'node:path';
 import TOML from '@iarna/toml';
+import { NATIVE_AGENT_NAME_PATTERN } from '../agents/policy.js';
+import { DEFAULT_LEADER_MODEL } from '../config/models.js';
 import { codexAgentsDir, projectCodexAgentsDir } from '../utils/paths.js';
 
 export const RESERVED_NATIVE_AGENT_NAMES = new Set(['default', 'worker', 'explorer']);
-const DEFAULT_AGENT_MODEL = 'gpt-5.5';
+const DEFAULT_AGENT_MODEL = DEFAULT_LEADER_MODEL;
 const AGENTS_USAGE = [
   'Usage:',
   '  omx agents list [--scope user|project]',
@@ -44,7 +46,7 @@ function normalizeAgentName(name: string): string {
   if (!trimmed) {
     throw new Error('agent name must not be empty');
   }
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(trimmed)) {
+  if (!NATIVE_AGENT_NAME_PATTERN.test(trimmed)) {
     throw new Error(`invalid agent name: ${name}`);
   }
   if (isReservedNativeAgentName(trimmed)) {

@@ -4,21 +4,23 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRalphAppendInstructions } from '../ralph.js';
+import {
+  LEADER_CONDUCTOR_BLOCK,
+  LEADER_CONDUCTOR_GOLDEN_RULE,
+  LEADER_CONDUCTOR_REUSE_AND_LEDGER_GUIDANCE,
+} from '../../leader/contract.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ralphSkill = readFileSync(join(__dirname, '../../../skills/ralph/SKILL.md'), 'utf-8');
 
-describe('ralph goal mode integration contract', () => {
-  it('documents Codex goal-mode audit and completion semantics in the Ralph skill', () => {
-    assert.match(ralphSkill, /Goal Mode Integration/i);
-    assert.match(ralphSkill, /get_goal/i);
-    assert.match(ralphSkill, /create_goal/i);
-    assert.match(ralphSkill, /update_goal\(\{status: "complete"\}\)/i);
-    assert.match(ralphSkill, /prompt-to-artifact checklist/i);
-    assert.match(ralphSkill, /Do not use passing tests, Ralph state, or architect approval as proxy proof/i);
-    assert.match(ralphSkill, /"completion_audit":\{"passed":true/i);
-    assert.match(ralphSkill, /"prompt_to_artifact_checklist":\["<requirement mapped to artifact\/evidence>"\]/i);
-    assert.match(ralphSkill, /"verification_evidence":\["<fresh test\/build\/lint command and result>"\]/i);
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+describe('ralph sunset stub and goal mode runtime', () => {
+  it('ralph is a sunset stub pointing to ultragoal', () => {
+    assert.match(ralphSkill, /was removed/i);
+    assert.match(ralphSkill, /\$ultragoal/i);
   });
 
   it('injects goal-mode guidance into launched Ralph sessions', () => {
@@ -28,6 +30,10 @@ describe('ralph goal mode integration contract', () => {
     });
 
     assert.match(instructions, /Goal mode guidance/i);
+    assert.match(instructions, /Conductor philosophy:/i);
+    assert.match(instructions, new RegExp(escapeRegExp(LEADER_CONDUCTOR_BLOCK)));
+    assert.match(instructions, new RegExp(escapeRegExp(LEADER_CONDUCTOR_GOLDEN_RULE)));
+    assert.match(instructions, new RegExp(escapeRegExp(LEADER_CONDUCTOR_REUSE_AND_LEDGER_GUIDANCE)));
     assert.match(instructions, /get_goal/i);
     assert.match(instructions, /create_goal/i);
     assert.match(instructions, /update_goal\(\{status: "complete"\}\)/i);

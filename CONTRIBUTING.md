@@ -6,6 +6,7 @@ Thanks for contributing.
 
 - Node.js >= 20
 - npm
+- Stable Rust with `cargo` on `PATH` so `npm test` can build `omx-runtime`
 
 ```bash
 npm install
@@ -14,6 +15,14 @@ npm run build
 npm test
 ```
 
+The Node test runner starts each test file with an empty temporary `HOME` and
+`USERPROFILE`, then removes that home when the file finishes. This prevents
+installed plugins and personal model overrides from changing test defaults.
+`PATH`, `TMPDIR`, and explicit runtime-binary overrides retain their existing
+behavior; tests can still select their own home fixtures. For a deliberate
+personal-home diagnostic, use `OMX_NODE_TEST_PRESERVE_HOME=1`. This is separate
+from `OMX_NODE_TEST_PRESERVE_RUNTIME_ENV=1` and is not needed for normal checks.
+
 For local CLI testing:
 
 ```bash
@@ -21,6 +30,11 @@ npm link
 omx setup
 omx doctor
 ```
+
+If `omx doctor` reports a missing Codex config after a fresh install, record the resolved Codex home
+and whether `config.toml` exists before changing code. Setup fixes should create or update files in
+that resolved home instead of writing to a hard-coded path, and the PR should include the nearest
+focused test or documentation evidence for the path rule.
 
 ### Team/state coverage gate (issue #454)
 
@@ -48,30 +62,48 @@ If you were recently in a team worker session, clear team env vars first so test
 unset OMX_TEAM_WORKER OMX_TEAM_STATE_ROOT OMX_TEAM_LEADER_CWD OMX_TEAM_WORKER_CLI OMX_TEAM_WORKER_CLI_MAP OMX_TEAM_WORKER_LAUNCH_ARGS
 ```
 
+### Local pre-deploy verification
+
+For a clean local pre-deploy pass, run the checks in this order from the repository root:
+
+```bash
+npm ci
+npm run lint
+npm run check:no-unused
+npx tsc --noEmit
+```
+
+- `npm ci` gives you a clean dependency tree first.
+- `npm run lint` fails fast on formatting and syntax issues.
+- `npm run check:no-unused` checks source files for unused locals/parameters.
+- `npx tsc --noEmit` runs the broader TypeScript typecheck, including tests.
+
+If `node_modules` is already fresh and you are iterating locally, you can skip `npm ci`; for an actual pre-deploy run, keep it first.
+
 ## Project structure
 
 - `src/` -- TypeScript source (CLI, config, agents, MCP servers, hooks, modes, team, verification)
-- `prompts/` -- 30 agent prompt markdown files (installed to `~/.codex/prompts/`)
-- `skills/` -- 39 skill directories with `SKILL.md` (installed to `~/.codex/skills/`)
+- `prompts/` -- canonical role guidance and setup prompt assets; setup normally generates installable native TOMLs in both modes; `--disable-hooks` performs hook teardown and returns before normal asset installation and configuration in either mode. Legacy setup also installs prompt copies
+- `skills/` -- canonical skill directories; plugin mode discovers their generated plugin mirror, while legacy mode installs scoped skill copies
 - `templates/` -- `AGENTS.md` orchestration brain template
 
 ### Adding a new agent prompt
 
-1. Create `prompts/my-agent.md` with the agent's system prompt
-2. Run `omx setup --force` to install it to `~/.codex/prompts/`
-3. Use `/prompts:my-agent` in Codex CLI
+1. Create `prompts/my-agent.md` with the agent's system prompt.
+2. For an installable native role, add its definition/catalog entry and follow [Native agent SSOT](docs/plugin-bundle-ssot.md#native-agent-ssot), including `npm run verify:native-agents`.
+3. Test scoped setup in an isolated Codex home, preserving custom assets. Plugin mode installs native TOMLs, not `/prompts:` copies; use the exposed native role routing on the target Codex surface. Legacy mode also installs scoped prompt copies.
 
 ### Prompt guidance contract
 
 Before changing `AGENTS.md`, `templates/AGENTS.md`, `prompts/*.md`, or the generated `developer_instructions` text in `src/config/generator.ts`, read [`docs/prompt-guidance-contract.md`](./docs/prompt-guidance-contract.md).
 
-That document defines the GPT-5.4 behavior contract contributors should preserve across prompt surfaces and explains how it differs from posture-aware routing metadata.
+That document defines the GPT-5.6 behavior contract contributors should preserve across prompt surfaces and explains how it differs from posture-aware routing metadata.
 
 ### Adding a new skill
 
-1. Create `skills/my-skill/SKILL.md` with the skill workflow
-2. Run `omx setup --force` to install it to `~/.codex/skills/`
-3. Use `$my-skill` in Codex CLI
+1. Create `skills/my-skill/SKILL.md` with the skill workflow.
+2. Update both catalog manifests, then follow [Adding or changing a skill](docs/plugin-bundle-ssot.md#adding-or-changing-a-skill) to build, sync, and verify the plugin mirror.
+3. Test the selected setup/discovery mode in an isolated Codex home, then use `$my-skill` through that surface. Do not use `--force` against a personal installation merely to test a new skill.
 
 
 ### Document refresh warnings

@@ -1,4 +1,5 @@
 export const CODEX_HOOK_FEATURE_FLAGS = ["hooks", "codex_hooks"] as const;
+export const CODEX_PLUGIN_SCOPED_HOOKS_FEATURE_FLAG = "plugin_hooks";
 
 export type CodexHookFeatureFlag = (typeof CODEX_HOOK_FEATURE_FLAGS)[number];
 
@@ -52,6 +53,32 @@ export function isCodexCliVersionAtLeast(
     if (parsed[i] < minimum[i]) return false;
   }
   return true;
+}
+
+export type CodexPluginHookFeatureFlag = "hooks" | "plugin_hooks";
+
+export function resolveCodexPluginHookFeatureFlag(options: {
+  featuresListOutput?: string | null;
+} = {}): CodexPluginHookFeatureFlag | null {
+  const stages = new Map<string, string>();
+  for (const line of (options.featuresListOutput ?? "").split(/\r?\n/)) {
+    const match = line.trim().match(/^(\w+)\s+(.+?)\s+(?:true|false)$/);
+    if (match) stages.set(match[1], match[2]);
+  }
+  const pluginStage = stages.get(CODEX_PLUGIN_SCOPED_HOOKS_FEATURE_FLAG);
+  // Removed flags remain in `features list`, but cannot enable a capability.
+  // Codex consolidated plugin hooks into the canonical hooks feature.
+  if (pluginStage === "removed") {
+    const hooksStage = stages.get("hooks");
+    return hooksStage && hooksStage !== "removed" ? "hooks" : null;
+  }
+  return pluginStage ? CODEX_PLUGIN_SCOPED_HOOKS_FEATURE_FLAG : null;
+}
+
+export function supportsCodexPluginScopedHooks(options: {
+  featuresListOutput?: string | null;
+} = {}): boolean {
+  return resolveCodexPluginHookFeatureFlag(options) !== null;
 }
 
 export function resolveCodexHookFeatureFlag(options: {

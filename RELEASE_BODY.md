@@ -1,29 +1,25 @@
-# oh-my-codex 0.17.3
+# oh-my-codex v0.23.0
 
-`0.17.3` is a hotfix release after `0.17.2` that restores default `omx team` launch for Codex CLI-first/plugin configs while preserving the worker MCP isolation introduced in `0.17.1`.
+Original target date: 2026-12-16
 
 ## Highlights
 
-- **Default Team launch works again** — Codex team workers no longer synthesize `mcp_servers.<omx>` tables that are absent from `CODEX_HOME/config.toml`, avoiding Codex's `invalid transport` startup failure.
-- **Worker MCP isolation is preserved where valid** — legacy configs that explicitly declare first-party OMX MCP servers still get those servers disabled for Codex Team workers by default.
-- **Release-train hardening included** — AGENTS contract overwrite protection and plugin/question metadata alignment from the `dev` compare range are included in this patch.
+- Setup refresh, uninstall verification/removal, and read-only `omx guidance inspect` share one AGENTS.md ownership classifier and change-plan contract; versioned per-section ownership records replace the legacy v1 single-digest baseline, and inspect reports source `ownership` and `ownershipRecord` status plus diagnostics without writing (#4611).
+- AGENTS.md classification, user policy extraction, digest boundary lookup, and managed-block upsert ignore marker examples inside fenced Markdown code blocks, so documented marker examples no longer cause malformed/duplicate delimiter reports or target fenced examples (#4615).
+- HUD prompt-submit reconciliation scopes `hud-reconcile.lock` to the selected state root (`OMX_ROOT` / `OMX_STATE_ROOT` / `OMX_TEAM_STATE_ROOT`), keeping isolated state roots from contending and avoiding materializing an unselected project `.omx/state` directory (#4614).
+- Legacy AGENTS.md records remain compatible: single-digest `{version: 1, sha256}` guidance records written by `<= 0.22.73` are recognized at read/parse time, scoped to the owning path scope and matched against the managed-region digest with mismatch detection preserved; setup refresh rewrites them into the versioned per-section schema (#4618).
+- The shared AGENTS.md classifier masks marker examples in both fenced and indented Markdown code blocks (#4615, #4619), and HUD launch/reconcile forward all configured root overrides verbatim instead of selecting only one (#4620).
 
-## Fixes / compatibility
+## Compatibility
 
-- `OMX_TEAM_WORKER_MCP_COMPAT=1|true|on|compat` remains the explicit compatibility opt-in that suppresses worker MCP disable overrides.
-- CLI-first/plugin Codex configs without first-party OMX MCP tables now reach Team worker readiness normally.
-- Team readiness was not loosened; failed workers still fail instead of being reported as started.
+No manual migration steps. Existing legacy AGENTS.md baselines remain recognized. Run `omx update` to upgrade.
 
-## Validation
+## Verification
 
-- `npm run build`
-- `node --test dist/team/__tests__/tmux-session.test.js`
-- `npm run check:no-unused`
-- Default live Team smoke with bounded startup timeouts
-- Compatibility live Team smoke with `OMX_TEAM_WORKER_MCP_COMPAT=1`
+Dev CI passed for candidate `211525d79783e5fde6b42c1557891642a145d9f1`; `release/0.23.0` merges `dev` `211525d79783e5fde6b42c1557891642a145d9f1` (includes #4611, #4614, #4615, #4618, #4619, and #4620) for the eventual merge into `main` `2408b779dc88034d415df982346b93114d29b18c`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.23.0.md`.
 
 ## Contributors
 
-Thanks to everyone who tested the Team runtime after the `0.17.1` worker MCP isolation change and narrowed the regression to the default Codex worker launch path.
+Thanks to @Yeachan-Heo.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.17.2...v0.17.3
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.73...v0.23.0

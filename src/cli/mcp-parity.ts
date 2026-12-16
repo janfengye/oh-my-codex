@@ -10,9 +10,12 @@ type ToolHandlerResult = {
   isError?: boolean;
 };
 
-type ToolHandler = (request: {
-  params: { name: string; arguments?: Record<string, unknown> };
-}) => Promise<ToolHandlerResult>;
+type ToolHandler = (
+  request: {
+    params: { name: string; arguments?: Record<string, unknown> };
+  },
+  options?: Record<string, unknown>,
+) => Promise<ToolHandlerResult>;
 
 interface McpCliDescriptor {
   commandName: string;
@@ -20,6 +23,7 @@ interface McpCliDescriptor {
   tools: ToolSchema[];
   aliases?: Record<string, string>;
   handle: ToolHandler;
+  handleOptions?: Record<string, unknown>;
 }
 
 interface ParsedMcpCliArgs {
@@ -91,6 +95,7 @@ export function parseMcpCliArgs(args: string[]): ParsedMcpCliArgs {
   const [toolName, ...rest] = args;
   let input: Record<string, unknown> = {};
   let json = false;
+  let positionalId: string | undefined;
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
@@ -108,9 +113,14 @@ export function parseMcpCliArgs(args: string[]): ParsedMcpCliArgs {
     if (token === "--help" || token === "-h" || token === "help") {
       return { toolName: null, input: {}, json: false, help: true };
     }
+    if (toolName === "remove-directive" && !token.startsWith("-") && positionalId === undefined) {
+      positionalId = token; // omx project-memory remove-directive <id>
+      continue;
+    }
     throw new Error(`Unknown argument: ${token}`);
   }
 
+  if (positionalId !== undefined) input = { ...input, id: positionalId };
   return { toolName, input, json, help: false };
 }
 
@@ -147,12 +157,15 @@ async function executeDescriptorCommand(
     );
   }
 
-  const result = await descriptor.handle({
-    params: {
-      name: toolName,
-      arguments: parsed.input,
+  const result = await descriptor.handle(
+    {
+      params: {
+        name: toolName,
+        arguments: parsed.input,
+      },
     },
-  });
+    descriptor.handleOptions,
+  );
   const payload = extractPayload(result);
   return result.isError
     ? { ok: false, error: payload }
@@ -182,14 +195,17 @@ async function runDescriptorCommand(
 }
 
 async function loadStateDescriptor(): Promise<McpCliDescriptor> {
-  const { buildStateServerTools, handleStateToolCall } = await importWithAutoStartDisabled(
+  const { buildStateServerTools, buildStateServerWriterTools, handleStateToolCall } = await importWithAutoStartDisabled(
     "OMX_STATE_SERVER_DISABLE_AUTO_START",
     async () => await import("../mcp/state-server.js"),
   );
   return {
     commandName: "state",
     title: "JSON CLI surface for OMX state operations.",
-    tools: buildStateServerTools().map(({ name, description }) => ({ name, description })),
+    tools: [
+      ...buildStateServerTools().map(({ name, description }) => ({ name, description })),
+      ...buildStateServerWriterTools().map(({ name, description }) => ({ name, description })),
+    ],
     aliases: {
       read: "state_read",
       write: "state_write",
@@ -198,6 +214,7 @@ async function loadStateDescriptor(): Promise<McpCliDescriptor> {
       "get-status": "state_get_status",
     },
     handle: handleStateToolCall,
+    handleOptions: { allowWriterTools: true },
   };
 }
 
@@ -230,6 +247,8 @@ async function loadMemoryDescriptor(
         write: "project_memory_write",
         "add-note": "project_memory_add_note",
         "add-directive": "project_memory_add_directive",
+        "list-directives": "project_memory_list_directives",
+        "remove-directive": "project_memory_remove_directive",
       },
     handle: handleMemoryToolCall,
   };
@@ -266,7 +285,7 @@ async function loadCodeIntelDescriptor(): Promise<McpCliDescriptor> {
 }
 
 async function loadWikiDescriptor(): Promise<McpCliDescriptor> {
-  const { buildWikiServerTools, handleWikiToolCall } = await importWithAutoStartDisabled(
+  const { buildWikiServerTools, handleWikiCliToolCall } = await importWithAutoStartDisabled(
     "OMX_WIKI_SERVER_DISABLE_AUTO_START",
     async () => await import("../mcp/wiki-server.js"),
   );
@@ -284,7 +303,7 @@ async function loadWikiDescriptor(): Promise<McpCliDescriptor> {
       delete: "wiki_delete",
       refresh: "wiki_refresh",
     },
-    handle: handleWikiToolCall,
+    handle: handleWikiCliToolCall,
   };
 }
 

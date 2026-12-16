@@ -6,6 +6,7 @@ import {
   TEAM_NAME_SAFE_PATTERN,
   WORKER_NAME_SAFE_PATTERN,
   TASK_ID_SAFE_PATTERN,
+  parseValidatedTaskIdArray,
   TEAM_TASK_STATUSES,
   TEAM_EVENT_TYPES,
   TEAM_TASK_APPROVAL_STATUSES,
@@ -28,11 +29,13 @@ import {
   teamListDispatchRequests,
   teamMarkDispatchRequestNotified,
   teamMarkDispatchRequestDelivered,
+  teamWithTaskMembershipBarrier,
   teamCreateTask,
   teamReadTask,
   teamListTasks,
   teamUpdateTask,
   teamClaimTask,
+  teamRenewTaskClaim,
   teamTransitionTaskStatus,
   teamReleaseTaskClaim,
   teamCleanup,
@@ -107,6 +110,7 @@ export const TEAM_API_OPERATIONS = [
   'list-tasks',
   'update-task',
   'claim-task',
+  'renew-task-claim',
   'transition-task-status',
   'release-task-claim',
   'read-config',
@@ -146,24 +150,39 @@ async function markLatestMailboxDispatchDelivered(
   messageId: string,
   cwd: string,
 ): Promise<{ matched_request_id: string | null; dispatch_updated: boolean }> {
-  const requests = await teamListDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: worker });
-  const matching = requests
-    .filter((request) => request.message_id === messageId)
-    .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at));
+  const active = (await teamListDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: worker }))
+    .filter((request) => request.status === 'pending' || request.status === 'notified');
+  // Dispatch persistence is append-only. Keep the newest exact-message receipt
+  // when concurrent paths queued more than one wake in the same clock tick.
+  const matching = active.filter((request) => request.message_id === messageId).at(-1);
+  if (active.length === 0) return { matched_request_id: null, dispatch_updated: false };
 
-  const latest = matching[0];
-  if (!latest) {
-    return { matched_request_id: null, dispatch_updated: false };
+  const mailbox = await listMailboxMessages(teamName, worker, cwd);
+  if (!mailbox.some((message) => message.message_id === messageId && message.delivered_at)) {
+    return { matched_request_id: matching?.request_id ?? null, dispatch_updated: false };
+  }
+  if (mailbox.some((message) => !message.delivered_at)) {
+    return { matched_request_id: matching?.request_id ?? null, dispatch_updated: false };
   }
 
-  if (latest.status === 'pending') {
-    await teamMarkDispatchRequestNotified(teamName, latest.request_id, { message_id: messageId }, cwd);
+  const deliveredMessageIds = new Set(
+    mailbox.filter((message) => message.delivered_at).map((message) => message.message_id),
+  );
+  let allDelivered = true;
+  for (const request of active) {
+    if (!request.message_id || !deliveredMessageIds.has(request.message_id)) {
+      allDelivered = false;
+      continue;
+    }
+    if (request.status === 'pending') {
+      await teamMarkDispatchRequestNotified(teamName, request.request_id, { message_id: request.message_id }, cwd);
+    }
+    const delivered = await teamMarkDispatchRequestDelivered(teamName, request.request_id, { message_id: request.message_id }, cwd);
+    allDelivered &&= delivered?.status === 'delivered';
   }
-
-  const delivered = await teamMarkDispatchRequestDelivered(teamName, latest.request_id, { message_id: messageId }, cwd);
   return {
-    matched_request_id: latest.request_id,
-    dispatch_updated: delivered?.status === 'delivered',
+    matched_request_id: matching?.request_id ?? null,
+    dispatch_updated: allDelivered,
   };
 }
 
@@ -425,24 +444,6 @@ function buildStallState(
       recent_event_count: recentEvents.length,
     },
   };
-}
-
-function parseValidatedTaskIdArray(value: unknown, fieldName: string): string[] {
-  if (!Array.isArray(value)) {
-    throw new Error(`${fieldName} must be an array of task IDs (strings)`);
-  }
-  const taskIds: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string') {
-      throw new Error(`${fieldName} entries must be strings`);
-    }
-    const normalized = item.trim();
-    if (!TASK_ID_SAFE_PATTERN.test(normalized)) {
-      throw new Error(`${fieldName} contains invalid task ID: "${item}"`);
-    }
-    taskIds.push(normalized);
-  }
-  return taskIds;
 }
 
 function teamStateExists(teamName: string, candidateCwd: string): boolean {
@@ -716,8 +717,11 @@ export async function executeTeamApiOperation(
         if (!teamName || !worker || !messageId) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, worker, message_id are required' } };
         }
-        const updated = await markMessageDelivered(teamName, worker, messageId, cwd);
-        const dispatch = await markLatestMailboxDispatchDelivered(teamName, worker, messageId, cwd);
+        const { updated, dispatch } = await teamWithTaskMembershipBarrier(teamName, cwd, async () => {
+          const updated = await markMessageDelivered(teamName, worker, messageId, cwd);
+          const dispatch = await markLatestMailboxDispatchDelivered(teamName, worker, messageId, cwd);
+          return { updated, dispatch };
+        });
         await appendTeamDeliveryLogForCwd(cwd, {
           event: 'mark_delivered',
           source: 'team.api-interop',
@@ -757,8 +761,18 @@ export async function executeTeamApiOperation(
         if (!teamName || !subject || !description) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, subject, description are required' } };
         }
+        if (opArgs.requires_code_change !== undefined && typeof opArgs.requires_code_change !== 'boolean') {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'requires_code_change must be a boolean when provided' } };
+        }
+        let blockedBy: string[] | undefined;
+        if ('blocked_by' in args) {
+          try {
+            blockedBy = parseValidatedTaskIdArray(opArgs.blocked_by, 'blocked_by');
+          } catch (error) {
+            return { ok: false, operation, error: { code: 'invalid_input', message: (error as Error).message } };
+          }
+        }
         const owner = opArgs.owner as string | undefined;
-        const blockedBy = opArgs.blocked_by as string[] | undefined;
         const requiresCodeChange = opArgs.requires_code_change as boolean | undefined;
         const task = await teamCreateTask(teamName, {
           subject, description, status: 'pending', owner: owner || undefined, blocked_by: blockedBy, requires_code_change: requiresCodeChange,
@@ -876,7 +890,19 @@ export async function executeTeamApiOperation(
             result: typeof transitionResult === 'string' ? transitionResult : undefined,
             error: typeof transitionError === 'string' ? transitionError : undefined,
           },
+          fallbackCwd,
         );
+        return { ok: true, operation, data: result as unknown as Record<string, unknown> };
+      }
+      case 'renew-task-claim': {
+        const teamName = String(opArgs.team_name || '').trim();
+        const taskId = String(opArgs.task_id || '').trim();
+        const claimToken = String(opArgs.claim_token || '').trim();
+        const worker = String(opArgs.worker || '').trim();
+        if (!teamName || !taskId || !claimToken || !worker) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, task_id, claim_token, worker are required' } };
+        }
+        const result = await teamRenewTaskClaim(teamName, taskId, worker, claimToken, cwd);
         return { ok: true, operation, data: result as unknown as Record<string, unknown> };
       }
       case 'release-task-claim': {

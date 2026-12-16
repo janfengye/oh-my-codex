@@ -35,6 +35,9 @@ interface TeamSummarySnapshot {
 export interface TeamWorkerIntegrationState {
   last_seen_head?: string;
   last_integrated_head?: string;
+  delivery_leader_commit?: string;
+  pending_rebase_leader_head?: string;
+  rebase_error?: string;
   last_leader_head?: string;
   last_rebased_leader_head?: string;
   status?: TeamWorkerIntegrationStatus;
@@ -50,7 +53,7 @@ export interface TeamMonitorSnapshotState {
   workerTurnCountByName: Record<string, number>;
   workerTaskIdByName: Record<string, string>;
   mailboxNotifiedByMessageId: Record<string, string>;
-  completedEventTaskIds: Record<string, boolean>;
+  completedEventTaskIds?: Record<string, boolean>;
   integrationByWorker?: Record<string, TeamWorkerIntegrationState>;
   monitorTimings?: {
     list_tasks_ms: number;
@@ -67,6 +70,16 @@ export interface TeamPhaseState {
   current_fix_attempt: number;
   transitions: Array<{ from: string; to: string; at: string; reason?: string }>;
   updated_at: string;
+  terminal_epoch?: string;
+  terminal_reason?: string;
+  final_task_counts?: {
+    total: number;
+    pending: number;
+    blocked: number;
+    in_progress: number;
+    completed: number;
+    failed: number;
+  };
 }
 
 interface MonitorDeps {
@@ -97,6 +110,9 @@ function normalizeWorkerIntegrationState(value: unknown): TeamWorkerIntegrationS
     last_seen_head: typeof raw.last_seen_head === 'string' && raw.last_seen_head !== '' ? raw.last_seen_head : undefined,
     last_integrated_head:
       typeof raw.last_integrated_head === 'string' && raw.last_integrated_head !== '' ? raw.last_integrated_head : undefined,
+    delivery_leader_commit: typeof raw.delivery_leader_commit === 'string' ? raw.delivery_leader_commit : undefined,
+    pending_rebase_leader_head: typeof raw.pending_rebase_leader_head === 'string' ? raw.pending_rebase_leader_head : undefined,
+    rebase_error: typeof raw.rebase_error === 'string' ? raw.rebase_error : undefined,
     last_leader_head: typeof raw.last_leader_head === 'string' && raw.last_leader_head !== '' ? raw.last_leader_head : undefined,
     last_rebased_leader_head:
       typeof raw.last_rebased_leader_head === 'string' && raw.last_rebased_leader_head !== '' ? raw.last_rebased_leader_head : undefined,
@@ -233,14 +249,15 @@ export async function readMonitorSnapshot(
   teamName: string,
   cwd: string,
   monitorSnapshotPath: MonitorDeps['monitorSnapshotPath'],
+  { forUpdate = false }: { forUpdate?: boolean } = {},
 ): Promise<TeamMonitorSnapshotState | null> {
   const p = monitorSnapshotPath(teamName, cwd);
-  if (!existsSync(p)) return null;
-
   try {
     const raw = await readFile(p, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<TeamMonitorSnapshotState>;
-    if (!parsed || typeof parsed !== 'object') return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`invalid_monitor_snapshot:${teamName}`);
+    }
     const monitorTimings = (() => {
       const candidate = parsed.monitorTimings as TeamMonitorSnapshotState['monitorTimings'];
       if (!candidate || typeof candidate !== 'object') return undefined;
@@ -267,7 +284,8 @@ export async function readMonitorSnapshot(
       integrationByWorker: normalizeIntegrationByWorker(parsed.integrationByWorker),
       monitorTimings,
     };
-  } catch {
+  } catch (error) {
+    if (forUpdate && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return null;
   }
 }
@@ -291,12 +309,25 @@ export async function readTeamPhase(teamName: string, cwd: string, teamPhasePath
     const parsed = JSON.parse(raw) as Partial<TeamPhaseState>;
     if (!parsed || typeof parsed !== 'object') return null;
     const currentPhase = typeof parsed.current_phase === 'string' ? parsed.current_phase : 'team-exec';
+    const finalTaskCounts = parsed.final_task_counts;
     return {
       current_phase: currentPhase,
       max_fix_attempts: typeof parsed.max_fix_attempts === 'number' ? parsed.max_fix_attempts : 3,
       current_fix_attempt: typeof parsed.current_fix_attempt === 'number' ? parsed.current_fix_attempt : 0,
       transitions: Array.isArray(parsed.transitions) ? parsed.transitions : [],
       updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
+      terminal_epoch: typeof parsed.terminal_epoch === 'string' ? parsed.terminal_epoch : undefined,
+      terminal_reason: typeof parsed.terminal_reason === 'string' ? parsed.terminal_reason : undefined,
+      final_task_counts: finalTaskCounts && typeof finalTaskCounts === 'object'
+        ? {
+            total: typeof finalTaskCounts.total === 'number' ? finalTaskCounts.total : 0,
+            pending: typeof finalTaskCounts.pending === 'number' ? finalTaskCounts.pending : 0,
+            blocked: typeof finalTaskCounts.blocked === 'number' ? finalTaskCounts.blocked : 0,
+            in_progress: typeof finalTaskCounts.in_progress === 'number' ? finalTaskCounts.in_progress : 0,
+            completed: typeof finalTaskCounts.completed === 'number' ? finalTaskCounts.completed : 0,
+            failed: typeof finalTaskCounts.failed === 'number' ? finalTaskCounts.failed : 0,
+          }
+        : undefined,
     };
   } catch {
     return null;

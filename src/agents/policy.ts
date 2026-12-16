@@ -4,11 +4,15 @@ import type {
   CatalogManifest,
 } from "../catalog/schema.js";
 
+export const NATIVE_AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
 export const NON_NATIVE_AGENT_PROMPT_ASSETS = new Set([
   "explore-harness",
-  "sisyphus-lite",
   "team-orchestrator",
 ]);
+
+/** Native agent roles managed only when Team mode is enabled. */
+export const TEAM_MODE_NATIVE_AGENT_NAMES = new Set(["team-executor"]);
 
 export function isNativeAgentInstallableStatus(
   status: CatalogEntryStatus | string | undefined,
@@ -34,16 +38,6 @@ export function getInstallableNativeAgentNames(
   return new Set(
     manifest.agents
       .filter((agent) => isNativeAgentInstallableStatus(agent.status))
-      .map((agent) => agent.name),
-  );
-}
-
-export function getNonInstallableNativeAgentNames(
-  manifest: Pick<CatalogManifest, "agents">,
-): Set<string> {
-  return new Set(
-    manifest.agents
-      .filter((agent) => !isNativeAgentInstallableStatus(agent.status))
       .map((agent) => agent.name),
   );
 }

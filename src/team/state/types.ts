@@ -3,6 +3,11 @@ import type { TeamDispatchRequestStatus, TeamEventType, TeamTaskStatus } from '.
 import type { TeamReminderIntent } from '../reminder-intents.js';
 import type { WorktreeMode } from '../worktree.js';
 
+export interface StartupCleanupPane {
+  pane_id: string;
+  pid: number | null;
+}
+
 export interface TeamConfig {
   name: string;
   task: string;
@@ -13,6 +18,7 @@ export interface TeamConfig {
   max_workers: number;
   workers: WorkerInfo[];
   created_at: string;
+  team_instance_id?: string;
   tmux_session: string;
   next_task_id: number;
   leader_cwd?: string;
@@ -21,9 +27,11 @@ export interface TeamConfig {
   worktree_mode?: WorktreeMode;
   leader_pane_id: string | null;
   hud_pane_id: string | null;
+  tmux_pane_owner_id?: string;
   resize_hook_name: string | null;
   resize_hook_target: string | null;
   next_worker_index?: number;
+  startup_cleanup_panes?: StartupCleanupPane[];
 }
 
 export interface WorkerInfo {
@@ -53,6 +61,7 @@ export interface WorkerHeartbeat {
 export interface WorkerStatus {
   state: 'idle' | 'working' | 'blocked' | 'done' | 'failed' | 'draining' | 'unknown';
   current_task_id?: string;
+  current_claim_token?: string;
   reason?: string;
   updated_at: string;
 }
@@ -62,6 +71,30 @@ export type TeamTaskChildModelPolicy = 'standard' | 'fast' | 'inherit' | 'fronti
 
 export interface TeamTaskDelegationComplianceEvidence {
   status: 'spawned' | 'skipped';
+  source: 'terminal_result';
+  detail: string;
+  recorded_at: string;
+}
+
+export type TeamTaskCoordinationMode = 'lightweight' | 'coordinated';
+
+export type TeamTaskCoordinationMechanism =
+  | 'shared_mental_model'
+  | 'closed_loop_communication'
+  | 'mutual_performance_monitoring'
+  | 'backup_behavior'
+  | 'adaptability_checkpoint'
+  | 'team_orientation';
+
+export interface TeamTaskCoordinationPlan {
+  mode: TeamTaskCoordinationMode;
+  activation_reasons: string[];
+  required_mechanisms?: TeamTaskCoordinationMechanism[];
+  source?: 'explicit' | 'synthesized';
+}
+
+export interface TeamTaskCoordinationComplianceEvidence {
+  status: 'checked' | 'no_boundary_handoff';
   source: 'terminal_result';
   detail: string;
   recorded_at: string;
@@ -85,21 +118,30 @@ export interface TeamTask {
   description: string;
   status: TeamTaskStatus;
   requires_code_change?: boolean;
+  verified_head?: string; // Set only by validated code completion.
   role?: string;
   owner?: string;
   result?: string;
   error?: string;
   blocked_by?: string[];
   depends_on?: string[];
+  filePaths?: string[];
+  domains?: string[];
+  lane?: string;
+  allocation_reason?: string;
   version?: number;
+  terminal_version?: number;
   claim?: TeamTaskClaim;
   created_at: string;
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;
   delegation_compliance?: TeamTaskDelegationComplianceEvidence;
+  coordination?: TeamTaskCoordinationPlan;
+  coordination_compliance?: TeamTaskCoordinationComplianceEvidence;
 }
 
 export interface TeamTaskClaim {
+  claimed_at?: string;
   owner: string;
   token: string;
   leased_until: string;
@@ -151,6 +193,7 @@ export interface TeamDispatchRequest {
   inbox_correlation_key?: string;
   transport_preference: TeamDispatchTransportPreference;
   fallback_allowed: boolean;
+  creation_transport?: 'legacy-json';
   status: TeamDispatchRequestStatus;
   attempt_count: number;
   created_at: string;
@@ -196,12 +239,14 @@ export interface TeamManifestV2 {
   workers: WorkerInfo[];
   next_task_id: number;
   created_at: string;
+  team_instance_id?: string;
   leader_cwd?: string;
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: WorktreeMode;
   leader_pane_id: string | null;
   hud_pane_id: string | null;
+  tmux_pane_owner_id?: string;
   resize_hook_name: string | null;
   resize_hook_target: string | null;
   next_worker_index?: number;
@@ -265,9 +310,13 @@ export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
   | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found'; dependencies?: string[] };
 
+export type RenewTaskClaimResult =
+  | { ok: true; task: TeamTaskV2 }
+  | { ok: false; error: 'claim_conflict' | 'task_not_found' | 'already_terminal' | 'lease_expired' | 'worker_not_found' };
+
 export type TransitionTaskResult =
   | { ok: true; task: TeamTaskV2 }
-  | { ok: false; error: 'claim_conflict' | 'invalid_transition' | 'task_not_found' | 'already_terminal' | 'lease_expired' | 'missing_delegation_compliance_evidence' };
+  | { ok: false; error: 'claim_conflict' | 'invalid_transition' | 'task_not_found' | 'already_terminal' | 'lease_expired' | 'missing_delegation_compliance_evidence' | 'missing_coordination_compliance_evidence' | 'invalid_completion_evidence'; reason?: string };
 
 export type ReleaseTaskClaimResult =
   | { ok: true; task: TeamTaskV2 }
@@ -314,7 +363,7 @@ export interface TeamMonitorSnapshotState {
   workerTurnCountByName: Record<string, number>;
   workerTaskIdByName: Record<string, string>;
   mailboxNotifiedByMessageId: Record<string, string>;
-  completedEventTaskIds: Record<string, boolean>;
+  completedEventTaskIds?: Record<string, boolean>;
   monitorTimings?: {
     list_tasks_ms: number;
     worker_scan_ms: number;
@@ -330,6 +379,16 @@ export interface TeamPhaseState {
   current_fix_attempt: number;
   transitions: Array<{ from: string; to: string; at: string; reason?: string }>;
   updated_at: string;
+  terminal_epoch?: string;
+  terminal_reason?: string;
+  final_task_counts?: {
+    total: number;
+    pending: number;
+    blocked: number;
+    in_progress: number;
+    completed: number;
+    failed: number;
+  };
 }
 
 export const DEFAULT_MAX_WORKERS = 20;

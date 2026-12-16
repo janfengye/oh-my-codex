@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { spawn } from 'node:child_process';
 import { join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { buildLeaderMonitoringHints, parseTeamStartArgs, teamCommand } from '../team.js';
+import { buildLaunchPreflightLines, buildLeaderMonitoringHints, parseTeamStartArgs, teamCommand } from '../team.js';
 import { readModeState } from '../../modes/base.js';
 import { readApprovedExecutionLaunchHint } from '../../planning/artifacts.js';
 import { buildRepoAwareTeamExecutionPlan } from '../../team/repo-aware-decomposition.js';
@@ -21,11 +22,13 @@ import {
   initTeamState,
   readTeamConfig,
   saveTeamConfig,
+  teamEventLogPath,
   updateWorkerHeartbeat,
   writeMonitorSnapshot,
   writeTaskApproval,
   writeWorkerStatus,
 } from '../../team/state.js';
+import { readTeamEvents } from '../../team/state/events.js';
 import {
   buildApprovedTeamExecutionBinding,
   writePersistedApprovedTeamExecutionBinding,
@@ -166,6 +169,7 @@ async function runNodeCli(
   options: {
     cwd: string;
     env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
   },
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> {
   return await new Promise((resolve, reject) => {
@@ -174,6 +178,17 @@ async function runNodeCli(
       env: options.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    let hardKillTimer: NodeJS.Timeout | null = null;
+    const timeoutTimer = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+      ? setTimeout(() => {
+        child.kill('SIGTERM');
+        hardKillTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+        }, 1_000);
+        hardKillTimer.unref();
+      }, options.timeoutMs)
+      : null;
+    timeoutTimer?.unref();
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf-8');
@@ -184,8 +199,14 @@ async function runNodeCli(
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
-    child.on('error', reject);
+    child.on('error', (error) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
+      reject(error);
+    });
     child.on('close', (code, signal) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
       resolve({ code, signal, stdout, stderr });
     });
   });
@@ -1385,7 +1406,7 @@ describe('teamCommand shutdown --force parsing', () => {
       await mkdir(join(wd, '.omx', 'state'), { recursive: true });
       await writeFile(
         join(wd, '.omx', 'state', 'session.json'),
-        JSON.stringify({ session_id: 'sess-team-shutdown-state' }),
+        JSON.stringify({ session_id: 'sess-team-shutdown-state', cwd: wd, state_root: join(wd, '.omx', 'state') }),
       );
       await initTeamState(
         'team-shutdown-mode-state',
@@ -1394,6 +1415,11 @@ describe('teamCommand shutdown --force parsing', () => {
         1,
         wd,
       );
+      const config = await readTeamConfig('team-shutdown-mode-state', wd);
+      assert.ok(config);
+      if (!config) return;
+      config.tmux_session = '';
+      await saveTeamConfig(config, wd);
 
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
       console.warn = (...args: unknown[]) => warns.push(args.map(String).join(' '));
@@ -1449,6 +1475,11 @@ describe('teamCommand shutdown --force parsing', () => {
         1,
         wd,
       );
+      const config = await readTeamConfig(teamName, wd);
+      assert.ok(config);
+      if (!config) return;
+      config.tmux_session = '';
+      await saveTeamConfig(config, wd);
 
       await teamCommand(['shutdown', teamName, '--force']);
 
@@ -1496,6 +1527,11 @@ describe('teamCommand shutdown --force parsing', () => {
         1,
         wd,
       );
+      const config = await readTeamConfig(teamName, wd);
+      assert.ok(config);
+      if (!config) return;
+      config.tmux_session = '';
+      await saveTeamConfig(config, wd);
 
       await teamCommand(['shutdown', teamName, '--force']);
 
@@ -1548,6 +1584,11 @@ describe('teamCommand shutdown --force parsing', () => {
         1,
         wd,
       );
+      const config = await readTeamConfig(teamName, wd);
+      assert.ok(config);
+      if (!config) return;
+      config.tmux_session = '';
+      await saveTeamConfig(config, wd);
 
       await teamCommand(['shutdown', teamName, '--force']);
 
@@ -1574,6 +1615,8 @@ describe('teamCommand shutdown --force parsing', () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-shutdown-shared-cli-'));
     const binDir = join(wd, 'bin');
     const tmuxLogPath = join(wd, 'tmux.log');
+    const killedHudPanePath = join(wd, 'killed-hud-pane');
+    const restoredHudPanePath = join(wd, 'restored-hud-pane');
     const tmuxPath = join(binDir, 'tmux');
     const previousPath = process.env.PATH;
 
@@ -1590,15 +1633,27 @@ case "$1" in
     ;;
   list-panes)
     case "$*" in
+      "list-panes -a -F #{pane_id}\t#{pane_dead}\t#{pane_pid}")
+        printf "%%11\t0\t1111\n"
+        [ -f "${killedHudPanePath}" ] || printf "%%12\t0\t1212\n"
+        [ -f "${wd}/killed-pane-%13" ] || printf "%%13\t0\t1313\n"
+        [ -f "${wd}/killed-pane-%14" ] || printf "%%14\t0\t1414\n"
+        [ ! -f "${restoredHudPanePath}" ] || printf "%%44\t0\t4444\n"
+        exit 0
+        ;;
+
       *"-F #{pane_dead} #{pane_pid}"*)
         exit 1
         ;;
-      *"-t leader:0 -F #{pane_id}"*"#{pane_current_command}"*)
-        printf "%%11\\tzsh\\tzsh\\n%%12\\tnode\\tnode /tmp/bin/omx.js hud --watch\\n%%13\\tcodex\\tcodex\\n%%14\\tcodex\\tcodex\\n"
+      *"-F #{pane_id}\t#{pane_current_command}\t#{pane_start_command}"*)
+        printf "%%11\tzsh\tzsh\n%%12\tnode\tnode /tmp/bin/omx.js hud --watch\n%%13\tcodex\tenv OMX_TEAM_INTERNAL_WORKER=shared-shutdown-cli/worker-1 codex\n%%14\tcodex\tenv OMX_TEAM_INTERNAL_WORKER=shared-shutdown-cli/worker-2 codex\n"
+        if [ -f "${restoredHudPanePath}" ]; then
+          printf "%%44\tnode\tenv OMX_TMUX_HUD_OWNER=1 OMX_TMUX_HUD_LEADER_PANE=%%11 node /tmp/bin/omx.js hud --watch\n"
+        fi
         exit 0
         ;;
-      *"-t leader:0 -F #{pane_id}"*)
-        printf "%%11\\n%%12\\n%%13\\n%%14\\n"
+      *"-F #{pane_id}"*)
+        printf "%%11\n%%12\n%%13\n%%14\n"
         exit 0
         ;;
       *)
@@ -1607,10 +1662,38 @@ case "$1" in
     esac
     ;;
   split-window)
-    printf '%%44\\n'
+    : > "${restoredHudPanePath}"
+    printf '%%44\n'
+    exit 0
+    ;;
+  show-option)
+    case "$*" in
+      *"-p -t %11 @omx_team_pane_owner_id"*)
+        echo "team:shared-shutdown-cli"
+        ;;
+      *"-p -t %12 @omx_team_pane_owner_id"*)
+        echo "team:shared-shutdown-cli"
+        ;;
+      *"-p -t %13 @omx_team_pane_owner_id"*)
+        echo "team:shared-shutdown-cli"
+        ;;
+      *"-p -t %14 @omx_team_pane_owner_id"*)
+        echo "team:shared-shutdown-cli"
+        ;;
+      *"-p -t %44 @omx_team_pane_owner_id"*)
+        echo "team:shared-shutdown-cli"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
     exit 0
     ;;
   kill-pane)
+    case "$3" in
+      %12) : > "${killedHudPanePath}" ;;
+      %13|%14) : > "${wd}/killed-pane-$3" ;;
+    esac
     # Shared-session runtime coverage should validate pane-targeted teardown
     # only. Detached leader-wrapper signal behavior is covered separately in
     # cli/index detached-session tests.
@@ -1634,9 +1717,14 @@ esac
       if (!config) return;
       config.tmux_session = 'leader:0';
       config.leader_pane_id = '%11';
+      config.leader_pane_pid = 1111;
       config.hud_pane_id = '%12';
+      config.hud_pane_pid = 1212;
+      config.tmux_pane_owner_id = 'team:shared-shutdown-cli';
       config.workers[0]!.pane_id = '%13';
+      config.workers[0]!.pid = 1313;
       config.workers[1]!.pane_id = '%14';
+      config.workers[1]!.pid = 1414;
       await saveTeamConfig(config, wd);
 
       const result = await runNodeCli(['team', 'shutdown', 'shared-shutdown-cli', '--force'], {
@@ -1658,6 +1746,28 @@ esac
       assert.match(tmuxLog, /kill-pane -t %13/);
       assert.match(tmuxLog, /kill-pane -t %14/);
       assert.doesNotMatch(tmuxLog, /kill-pane -t %11/);
+      const tmuxCommands = tmuxLog.trim().split('\n').filter(Boolean);
+      const exactGlobalPaneProof = /^list-panes -a -F #\{pane_id\}\t#\{pane_dead\}\t#\{pane_pid\}$/;
+      for (const paneId of ['%12', '%13', '%14']) {
+        const killIndex = tmuxCommands.indexOf(`kill-pane -t ${paneId}`);
+        assert.ok(killIndex > 2, `expected teardown for ${paneId}`);
+        assert.match(
+          tmuxCommands[killIndex - 3] ?? '',
+          exactGlobalPaneProof,
+          `${paneId} teardown must begin with a fresh exact global proof`,
+        );
+        assert.equal(
+          tmuxCommands[killIndex - 2],
+          `show-option -qv -p -t ${paneId} @omx_team_pane_owner_id`,
+          `${paneId} teardown must include adjacent owner authorization`,
+        );
+        assert.match(
+          tmuxCommands[killIndex - 1] ?? '',
+          exactGlobalPaneProof,
+          `${paneId} teardown must end with a final exact global PID proof`,
+        );
+      }
+      assert.doesNotMatch(tmuxLog, /list-panes -t %(12|13|14)\b/, 'explicit teardown panes must not use target-scoped fallback proof');
     } finally {
       if (typeof previousPath === 'string') process.env.PATH = previousPath;
       else delete process.env.PATH;
@@ -1673,9 +1783,29 @@ esac
       await withTempTmuxSession(async (fixture) => {
         const teamName = 'shared-shutdown-in-pane';
         const teamStateRoot = join(wd, '.omx', 'state');
+        const runtimeDir = join(teamStateRoot, 'team', teamName, 'runtime');
+        const workerPaneOneScript = join(runtimeDir, 'worker-1-startup.sh');
+        const workerPaneTwoScript = join(runtimeDir, 'worker-2-startup.sh');
+        await mkdir(runtimeDir, { recursive: true });
+        await writeFile(workerPaneOneScript, '#!/bin/sh\nexec sleep 300\n');
+        await writeFile(workerPaneTwoScript, '#!/bin/sh\nexec sleep 300\n');
+        await chmod(workerPaneOneScript, 0o755);
+        await chmod(workerPaneTwoScript, 0o755);
         const hudPaneId = runFixtureTmux(fixture, ['split-window', '-d', '-P', '-F', '#{pane_id}', '-t', fixture.windowTarget, 'sleep 300']);
-        const workerPaneOne = runFixtureTmux(fixture, ['split-window', '-d', '-P', '-F', '#{pane_id}', '-t', fixture.windowTarget, 'sleep 300']);
-        const workerPaneTwo = runFixtureTmux(fixture, ['split-window', '-d', '-P', '-F', '#{pane_id}', '-t', fixture.windowTarget, 'sleep 300']);
+        const workerPaneOne = runFixtureTmux(fixture, ['split-window', '-d', '-P', '-F', '#{pane_id}', '-t', fixture.windowTarget, workerPaneOneScript]);
+        const workerPaneTwo = runFixtureTmux(fixture, ['split-window', '-d', '-P', '-F', '#{pane_id}', '-t', fixture.windowTarget, workerPaneTwoScript]);
+        const leaderPanePid = Number(runFixtureTmux(fixture, ['display-message', '-p', '-t', fixture.leaderPaneId, '#{pane_pid}']));
+        const hudPanePid = Number(runFixtureTmux(fixture, ['display-message', '-p', '-t', hudPaneId, '#{pane_pid}']));
+        const workerPaneOnePid = Number(runFixtureTmux(fixture, ['display-message', '-p', '-t', workerPaneOne, '#{pane_pid}']));
+        const workerPaneTwoPid = Number(runFixtureTmux(fixture, ['display-message', '-p', '-t', workerPaneTwo, '#{pane_pid}']));
+        assert.ok(leaderPanePid > 0);
+        assert.ok(hudPanePid > 0);
+        assert.ok(workerPaneOnePid > 0);
+        assert.ok(workerPaneTwoPid > 0);
+        const paneOwnerId = 'team:shared-shutdown-in-pane';
+        for (const paneId of [fixture.leaderPaneId, hudPaneId, workerPaneOne, workerPaneTwo]) {
+          runFixtureTmux(fixture, ['set-option', '-p', '-t', paneId, '@omx_team_pane_owner_id', paneOwnerId]);
+        }
 
         await initTeamState(teamName, 'shared shutdown in-pane test', 'executor', 2, wd);
         const config = await readTeamConfig(teamName, wd);
@@ -1683,9 +1813,14 @@ esac
         if (!config) return;
         config.tmux_session = fixture.windowTarget;
         config.leader_pane_id = fixture.leaderPaneId;
+        config.leader_pane_pid = leaderPanePid;
         config.hud_pane_id = hudPaneId;
+        config.hud_pane_pid = hudPanePid;
+        config.tmux_pane_owner_id = paneOwnerId;
         config.workers[0]!.pane_id = workerPaneOne;
+        config.workers[0]!.pid = workerPaneOnePid;
         config.workers[1]!.pane_id = workerPaneTwo;
+        config.workers[1]!.pid = workerPaneTwoPid;
         await saveTeamConfig(config, wd);
 
         const result = await runNodeCli(['team', 'shutdown', teamName, '--force'], {
@@ -1697,6 +1832,7 @@ esac
             TMUX: fixture.env.TMUX,
             TMUX_PANE: fixture.leaderPaneId,
           },
+          timeoutMs: 12_000,
         });
 
         assert.equal(result.signal, null, `shutdown CLI received signal ${result.signal ?? 'none'}\n${result.stderr}`);
@@ -2195,6 +2331,15 @@ describe('teamCommand api', () => {
       assert.equal(typeof claimToken, 'string');
 
       await teamCommand([
+        'api', 'renew-task-claim', '--input',
+        JSON.stringify({ team_name: 'lifecycle-team', task_id: taskId, worker: 'worker-1', claim_token: claimToken }),
+        '--json',
+      ]);
+      const renewed = JSON.parse(logs.at(-1) ?? '{}') as { ok?: boolean; data?: { ok?: boolean } };
+      assert.equal(renewed.ok, true);
+      assert.equal(renewed.data?.ok, true);
+
+      await teamCommand([
         'api',
         'transition-task-status',
         '--input',
@@ -2269,6 +2414,7 @@ describe('teamCommand status', () => {
   it('prints pane ids and raw inspect hints when tmux panes are recorded', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-status-panes-'));
     const previousCwd = process.cwd();
+    const previousPath = process.env.PATH;
     const logs: string[] = [];
     const originalLog = console.log;
     try {
@@ -2392,6 +2538,20 @@ describe('teamCommand status', () => {
         manifestPath,
         `${JSON.stringify(manifest, null, 2)}\n`,
       );
+      const tmuxPath = join(wd, 'tmux');
+      await writeFile(tmuxPath, `#!/bin/sh
+if [ "$1" = "display-message" ]; then
+  case "$4" in
+    %21) printf '%%21\\t1\\t101\\t${config.tmux_pane_owner_id}\\n' ;;
+    %22) printf '%%22\\t1\\t102\\t${config.tmux_pane_owner_id}\\n' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
+`);
+      await chmod(tmuxPath, 0o755);
+      process.env.PATH = `${wd}:${previousPath ?? ''}`;
 
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'pane-team']));
@@ -2404,7 +2564,7 @@ describe('teamCommand status', () => {
       assert.match(output, /inspect_hud: tmux capture-pane -p -t %11 -S -400/);
       assert.match(output, /inspect_worker-1: tmux capture-pane -p -t %21 -S -400/);
       assert.match(output, /inspect_worker-2: tmux capture-pane -p -t %22 -S -400/);
-      assert.match(output, /inspect_summary: .*command=tmux capture-pane -p -t %21 -S -400/);
+      assert.match(output, /inspect_summary: [\s\S]*command=tmux capture-pane -p -t %21 -S -400/);
       assert.doesNotMatch(output
         .split('\n')
         .filter((line) => !line.includes('--model-inspect'))
@@ -2413,8 +2573,10 @@ describe('teamCommand status', () => {
       logs.length = 0;
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'pane-team', '--model-inspect']));
       const modelInspectOutput = logs.join('\n');
-      assert.match(modelInspectOutput, /inspect_summary: .*command=omx sparkshell --tmux-pane %21 --tail-lines 400/);
+      assert.match(modelInspectOutput, /inspect_summary: [\s\S]*command=omx sparkshell --tmux-pane %21 --tail-lines 400/);
     } finally {
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
       console.log = originalLog;
       process.chdir(previousCwd);
       await rm(wd, { recursive: true, force: true });
@@ -2425,10 +2587,12 @@ describe('teamCommand status', () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-status-json-'));
     const previousCwd = process.cwd();
     const previousTeamStateRoot = process.env.OMX_TEAM_STATE_ROOT;
+    const previousPath = process.env.PATH;
     const logs: string[] = [];
     const originalLog = console.log;
     try {
       delete process.env.OMX_TEAM_STATE_ROOT;
+      process.env.PATH = wd;
       process.chdir(wd);
       const config = await withoutTeamTestWorkerEnv(() => initTeamState('pane-json-team', 'inspect worker panes', 'executor', 1, wd));
       await withoutTeamTestWorkerEnv(() => createTask('pane-json-team', {
@@ -2505,6 +2669,15 @@ describe('teamCommand status', () => {
         manifestPath,
         `${JSON.stringify(manifest, null, 2)}\n`,
       );
+      const tmuxPath = join(wd, 'tmux');
+      await writeFile(tmuxPath, `#!/bin/sh
+if [ "$1" = "display-message" ] && [ "$4" = "%41" ]; then
+  printf '%%41\\t1\\t201\\t${config.tmux_pane_owner_id}\\n'
+  exit 0
+fi
+exit 1
+`);
+      await chmod(tmuxPath, 0o755);
 
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'pane-json-team', '--json']));
@@ -2816,6 +2989,8 @@ describe('teamCommand status', () => {
     } finally {
       if (typeof previousTeamStateRoot === 'string') process.env.OMX_TEAM_STATE_ROOT = previousTeamStateRoot;
       else delete process.env.OMX_TEAM_STATE_ROOT;
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
       console.log = originalLog;
       process.chdir(previousCwd);
       await rm(wd, { recursive: true, force: true });
@@ -2908,6 +3083,20 @@ describe('teamCommand status', () => {
       await writeFile(testSpecPath, '# Ultragoal JSON status test spec\n');
       const hint = readApprovedExecutionLaunchHint(wd, 'team', { prdPath, task });
       assert.ok(hint);
+      await mkdir(join(wd, '.omx', 'ultragoal'), { recursive: true });
+      await writeFile(
+        join(wd, '.omx', 'ultragoal', 'goals.json'),
+        `${JSON.stringify({
+          version: 1,
+          activeGoalId: 'G001-team-runtime-bridge',
+          codexGoalMode: 'aggregate',
+          goals: [{
+            id: 'G001-team-runtime-bridge',
+            title: 'Team runtime bridge',
+            status: 'in_progress',
+          }],
+        })}\n`,
+      );
       await writePersistedApprovedTeamExecutionBinding(
         'ultragoal-json-team',
         wd,
@@ -3012,6 +3201,20 @@ describe('teamCommand status', () => {
       await writeFile(testSpecPath, '# Ultragoal text status test spec\n');
       const hint = readApprovedExecutionLaunchHint(wd, 'team', { prdPath, task });
       assert.ok(hint);
+      await mkdir(join(wd, '.omx', 'ultragoal'), { recursive: true });
+      await writeFile(
+        join(wd, '.omx', 'ultragoal', 'goals.json'),
+        `${JSON.stringify({
+          version: 1,
+          activeGoalId: 'G001-team-runtime-bridge',
+          codexGoalMode: 'aggregate',
+          goals: [{
+            id: 'G001-team-runtime-bridge',
+            title: 'Team runtime bridge',
+            status: 'in_progress',
+          }],
+        })}\n`,
+      );
       await writePersistedApprovedTeamExecutionBinding(
         'ultragoal-text-team',
         wd,
@@ -3072,7 +3275,68 @@ describe('teamCommand status', () => {
     }
   });
 
-  it('records leader runtime activity when team status is read', async () => {
+  for (const command of ['status-json', 'status-text', 'shutdown'] as const) {
+    it(`reports the selected state path for ${command} and ignores aliases from unselected roots`, async () => {
+      const wd = await mkdtemp(join(tmpdir(), 'omx-team-selected-root-'));
+      const previousCwd = process.cwd();
+      const envKeys = ['OMX_ROOT', 'OMX_STATE_ROOT', 'OMX_TEAM_STATE_ROOT', 'OMX_SESSION_ID'] as const;
+      const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+      const originalLog = console.log;
+      const logs: string[] = [];
+      const teamName = 'selected-root-team';
+      const intendedRoot = join(wd, '.omx', 'state');
+      const selectedRoot = join(wd, 'inherited-root', '.omx', 'state');
+      const selectedPath = join(selectedRoot, 'team', teamName);
+      try {
+        process.chdir(wd);
+        delete process.env.OMX_ROOT;
+        delete process.env.OMX_STATE_ROOT;
+        delete process.env.OMX_SESSION_ID;
+        process.env.OMX_TEAM_STATE_ROOT = intendedRoot;
+        await initTeamState(teamName, 'selected root diagnostics', 'executor', 1, wd);
+        const configPath = join(intendedRoot, 'team', teamName, 'config.json');
+        const originalConfig = await readFile(configPath, 'utf8');
+        delete process.env.OMX_TEAM_STATE_ROOT;
+        process.env.OMX_STATE_ROOT = join(wd, 'inherited-root');
+        // An alias team in the unselected cwd root must not rename or mask the
+        // team addressed through the selected canonical state root.
+        const decoyDir = join(wd, '.omx', 'state', 'team', 'alias-team');
+        await mkdir(decoyDir, { recursive: true });
+        await writeFile(join(decoyDir, 'manifest.v2.json'), JSON.stringify({
+          leader: {},
+          requested_name: 'selected-root-team',
+          display_name: 'selected-root-team',
+        }));
+        console.log = (message?: unknown) => { logs.push(String(message ?? '')); };
+
+        await teamCommand(command === 'shutdown'
+          ? ['shutdown', teamName, '--force']
+          : ['status', teamName, ...(command === 'status-json' ? ['--json'] : [])]);
+
+        assert.equal(await readFile(configPath, 'utf8'), originalConfig);
+        if (command === 'status-json') {
+          const payload = JSON.parse(logs[0]) as Record<string, unknown>;
+          assert.equal(payload.status, 'missing');
+          assert.equal(payload.state_root, selectedRoot);
+          assert.equal(payload.state_path, selectedPath);
+        } else {
+          assert.ok(logs.some((line) => line.includes(selectedPath)), logs.join('\n'));
+          assert.ok(logs.some((line) => line.includes('No team state found')), logs.join('\n'));
+          assert.ok(!logs.some((line) => line.includes('Team shutdown complete')));
+        }
+      } finally {
+        console.log = originalLog;
+        process.chdir(previousCwd);
+        for (const key of envKeys) {
+          if (previousEnv[key] === undefined) delete process.env[key];
+          else process.env[key] = previousEnv[key];
+        }
+        await rm(wd, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('keeps team status read-only', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-status-activity-'));
     const previousCwd = process.cwd();
     const logs: string[] = [];
@@ -3082,18 +3346,13 @@ describe('teamCommand status', () => {
       await withoutTeamTestWorkerEnv(() => initTeamState('activity-team', 'inspect activity', 'executor', 1, wd));
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
 
+      const activityPath = join(wd, '.omx', 'state', 'leader-runtime-activity.json');
+      await writeFile(activityPath, JSON.stringify({ last_activity_at: '2026-03-21T04:11:12.000Z' }));
+      const before = await readFile(activityPath, 'utf-8');
+
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'activity-team', '--json']));
 
-      const activity = JSON.parse(await readFile(join(wd, '.omx', 'state', 'leader-runtime-activity.json'), 'utf-8')) as {
-        last_activity_at?: string;
-        last_team_status_at?: string;
-        last_source?: string;
-        last_team_name?: string;
-      };
-      assert.equal(activity.last_source, 'team_status');
-      assert.equal(activity.last_team_name, 'activity-team');
-      assert.ok(typeof activity.last_activity_at === 'string' && activity.last_activity_at.length > 0);
-      assert.ok(typeof activity.last_team_status_at === 'string' && activity.last_team_status_at.length > 0);
+      assert.equal(await readFile(activityPath, 'utf-8'), before);
     } finally {
       console.log = originalLog;
       process.chdir(previousCwd);
@@ -3104,12 +3363,14 @@ describe('teamCommand status', () => {
   it('supports custom tail lines for generated raw inspect commands', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-status-tail-lines-'));
     const previousCwd = process.cwd();
+    const previousPath = process.env.PATH;
     const logs: string[] = [];
     const originalLog = console.log;
     try {
       process.chdir(wd);
       const config = await withoutTeamTestWorkerEnv(() => initTeamState('pane-tail-team', 'inspect worker panes', 'executor', 1, wd));
       config.workers[0]!.pane_id = '%51';
+      config.workers[0]!.pid = process.pid;
       const manifestPath = join(wd, '.omx', 'state', 'team', 'pane-tail-team', 'manifest.v2.json');
       const manifest = JSON.parse(await readFile(manifestPath, 'utf-8')) as {
         workers?: Array<{ pane_id?: string }>;
@@ -3126,10 +3387,24 @@ describe('teamCommand status', () => {
         manifestPath,
         `${JSON.stringify(manifest, null, 2)}\n`,
       );
+      const tmuxPath = join(wd, 'tmux');
+      await writeFile(tmuxPath, `#!/bin/sh
+if [ "$1" = "display-message" ] && [ "$4" = "%51" ]; then
+  printf '%%51\\t0\\t${process.pid}\\t${config.tmux_pane_owner_id}\\n'
+  exit 0
+fi
+exit 1
+`);
+      await chmod(tmuxPath, 0o755);
+      process.env.PATH = `${wd}:${previousPath ?? ''}`;
 
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'pane-tail-team', '--tail-lines', '600']));
       assert.match(logs.join('\n'), /inspect_worker-1: tmux capture-pane -p -t %51 -S -600/);
+
+      logs.length = 0;
+      await withoutTeamTestWorkerEnv(() => teamCommand(['status', '--model-inspect', 'pane-tail-team', '--tail-lines', '600']));
+      assert.match(logs.join('\n'), /inspect_worker-1: omx sparkshell --tmux-pane %51 --tail-lines 600/);
 
       logs.length = 0;
       await withoutTeamTestWorkerEnv(() => teamCommand(['status', 'pane-tail-team', '--model-inspect', '--tail-lines', '600']));
@@ -3144,6 +3419,8 @@ describe('teamCommand status', () => {
       assert.equal(payload.tail_lines, 550);
       assert.equal(payload.panes?.sparkshell_commands?.['worker-1'], 'omx sparkshell --tmux-pane %51 --tail-lines 550');
     } finally {
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
       console.log = originalLog;
       process.chdir(previousCwd);
       await rm(wd, { recursive: true, force: true });
@@ -3232,7 +3509,11 @@ process.on('SIGTERM', () => process.exit(0));
       }
 
       assert.ok(captured, 'worker argv capture file should be written');
-      assert.equal(captured!.codexHome, join(process.cwd(), '.codex'));
+      // Issue #3629: prompt-mode workers no longer receive a project-derived
+      // CODEX_HOME export; the codex child resolves credentials and config
+      // from the caller's own home exactly like a plain `codex` run. The
+      // xhigh reasoning override still applies (asserted below).
+      assert.equal(captured!.codexHome, null);
       assert.match(captured!.argv.join(' '), /model_reasoning_effort="xhigh"/);
       assert.match(logs.join('\n'), /architect x1 .*xhigh reasoning/);
     } finally {
@@ -3261,7 +3542,7 @@ process.on('SIGTERM', () => process.exit(0));
     }
   });
 
-  it('returns next canonical event for a team in JSON mode', async () => {
+  it('returns the next canonical event after an explicit cursor in JSON mode', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-team-await-'));
     const previousCwd = process.cwd();
     const logs: string[] = [];
@@ -3271,16 +3552,21 @@ process.on('SIGTERM', () => process.exit(0));
       await initTeamState('await-team', 'await test', 'executor', 1, wd);
       console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
 
-      const waitPromise = teamCommand(['await', 'await-team', '--json', '--timeout-ms', '500']);
-      setTimeout(() => {
-        void appendTeamEvent('await-team', {
-          type: 'worker_state_changed',
-          worker: 'worker-1',
-          state: 'blocked',
-          prev_state: 'working',
-          reason: 'needs_follow_up',
-        }, wd);
-      }, 50);
+      // An implicit cursor is captured during command startup. A timer can
+      // publish before that capture, making its event the baseline instead.
+      const baseline = await appendTeamEvent('await-team', {
+        type: 'worker_state_changed', worker: 'worker-1', state: 'working', prev_state: 'idle',
+      }, wd);
+      const waitPromise = teamCommand([
+        'await', 'await-team', '--json', '--timeout-ms', '500', '--after-event-id', baseline.event_id,
+      ]);
+      const nextEvent = await appendTeamEvent('await-team', {
+        type: 'worker_state_changed',
+        worker: 'worker-1',
+        state: 'blocked',
+        prev_state: 'working',
+        reason: 'needs_follow_up',
+      }, wd);
       await waitPromise;
 
       const payload = JSON.parse(logs.at(-1) ?? '{}') as {
@@ -3291,13 +3577,67 @@ process.on('SIGTERM', () => process.exit(0));
       };
       assert.equal(payload.team_name, 'await-team');
       assert.equal(payload.status, 'event');
-      assert.equal(typeof payload.cursor, 'string');
+      assert.equal(payload.cursor, nextEvent.event_id);
       assert.equal(payload.event?.type, 'worker_state_changed');
       assert.equal(payload.event?.state, 'blocked');
       assert.equal(payload.event?.prev_state, 'working');
       assert.equal(payload.event?.reason, 'needs_follow_up');
     } finally {
       console.log = originalLog;
+      process.chdir(previousCwd);
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('returns the first event appended between the immediate read and polling', async (t) => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-team-await-first-event-'));
+    const previousCwd = process.cwd();
+    const team = 'await-first-event';
+    const logs: string[] = [];
+    try {
+      process.chdir(wd);
+      const cwd = process.cwd();
+      await initTeamState(team, 'await test', 'executor', 1, cwd);
+      const eventLog = teamEventLogPath(team, cwd);
+      await writeFile(eventLog, '');
+
+      let logReads = 0;
+      let firstWrite: ReturnType<typeof appendTeamEvent> | undefined;
+      const readFromDisk = fsPromises.readFile;
+      t.mock.method(fsPromises, 'readFile', async (...args: Parameters<typeof readFromDisk>) => {
+        const content = await readFromDisk(...args);
+        // The first read captures the baseline. Return the second read's empty
+        // snapshot only after the event is on disk for the upcoming poll.
+        if (args[0] === eventLog && ++logReads === 2 && content === '') {
+          firstWrite = appendTeamEvent(team, {
+            type: 'worker_state_changed', worker: 'worker-1', state: 'working', prev_state: 'idle',
+          }, cwd);
+          await firstWrite;
+        }
+        return content;
+      });
+      syncBuiltinESMExports();
+      t.mock.method(console, 'log', (line: string) => logs.push(line));
+
+      await teamCommand(['await', team, '--json', '--timeout-ms', '500']);
+      assert.ok(firstWrite, 'the immediate read should have captured the empty event log');
+      const first = await firstWrite;
+      const logged = await readTeamEvents(team, cwd, { wakeableOnly: true });
+      assert.deepEqual(logged.map((event) => event.event_id), [first.event_id]);
+      const response = JSON.parse(logs.at(-1) ?? '{}');
+      assert.deepEqual(response, { team_name: team, status: 'event', cursor: first.event_id, event: first });
+
+      const next = await appendTeamEvent(team, {
+        type: 'worker_state_changed', worker: 'worker-1', state: 'blocked', prev_state: 'working',
+        reason: 'needs_follow_up',
+      }, cwd);
+      await teamCommand(['await', team, '--json', '--timeout-ms', '500', '--after-event-id', response.cursor]);
+      assert.deepEqual(JSON.parse(logs.at(-1) ?? '{}'), {
+        team_name: team, status: 'event', cursor: next.event_id, event: next,
+      });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
       process.chdir(previousCwd);
       await rm(wd, { recursive: true, force: true });
     }
@@ -3317,14 +3657,19 @@ process.on('SIGTERM', () => process.exit(0));
     const originalLog = console.log;
     const originalStderrWrite = process.stderr.write.bind(process.stderr);
     const teamTask = 'issue 662 prompt dead worker smoke';
+    const promptPath = join(wd, 'first-prompt');
     const teamName = parseTeamStartArgs(['1:executor', teamTask]).parsed.teamName;
 
     await mkdir(binDir, { recursive: true });
     await writeFile(
       fakeCodexPath,
       `#!/usr/bin/env node
-setTimeout(() => process.exit(0), 0);
-process.stdin.resume();
+// Wait for the leader's initial dispatch before closing stdin.
+process.stdin.once('data', chunk => {
+  require('node:fs').writeFileSync(${JSON.stringify(promptPath)}, chunk);
+  process.exit(0);
+});
+setTimeout(() => process.exit(1), 5000);
 process.on('SIGTERM', () => process.exit(0));
 `,
     );
@@ -3358,6 +3703,7 @@ process.on('SIGTERM', () => process.exit(0));
       }
       assert.match(statusOutput, /phase=failed/);
       assert.doesNotMatch(stderr.join('\n'), /ESRCH/);
+      assert.ok((await readFile(promptPath)).length > 0);
 
       logs.length = 0;
       await withoutTeamTestWorkerEnv(() => teamCommand(['await', runtimeTeamName, '--json', '--timeout-ms', '250']));
@@ -3522,4 +3868,53 @@ process.on('SIGTERM', () => process.exit(0));
     );
   });
 
+});
+
+describe('buildLaunchPreflightLines', () => {
+  const legacy: { decomposition_source: string; fallback_reason?: string } = { decomposition_source: 'legacy_text', fallback_reason: 'dag_handoff_not_approved_for_invocation' };
+  const task = 'Work on TASK-1, TASK-2';
+  const warns = (cwd: string, t: string, meta = legacy) =>
+    (buildLaunchPreflightLines(cwd, t, meta).at(-1) ?? '').startsWith('warning: ');
+
+  it('prints cwd, decomposition source and fallback reason', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'omx-preflight-'));
+    try {
+      assert.deepEqual(buildLaunchPreflightLines(dir, 'refactor things', legacy), [
+        `cwd: ${dir}`,
+        'decomposition_source: legacy_text',
+        'fallback_reason: dag_handoff_not_approved_for_invocation',
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('warns outside a git repo for TASK-N and #NNN ids, and words the message hedges on (UTF-8)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'omx-preflight-'));
+    try {
+      assert.equal(warns(dir, task), true);
+      assert.equal(warns(dir, 'Fix #4225'), true);
+      assert.equal(warns(dir, '#123 first'), true);
+      assert.equal(warns(dir, 'refactor things'), false);
+      assert.equal(warns(dir, 'Fix #123abc'), false);
+      assert.equal(warns(dir, task, { decomposition_source: 'dag_sidecar' }), false);
+      assert.match(buildLaunchPreflightLines(dir, 'support UTF-8', legacy).at(-1) ?? '', /looks like it names/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not warn inside a git repo and treats a bare repo as outside', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'omx-preflight-'));
+    try {
+      const work = join(dir, 'work');
+      const bare = join(dir, 'bare.git');
+      execFileSync('git', ['init', '-q', work]);
+      execFileSync('git', ['init', '-q', '--bare', bare]);
+      assert.equal(warns(work, task), false);
+      assert.equal(warns(bare, task), true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

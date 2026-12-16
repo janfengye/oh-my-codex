@@ -19,6 +19,9 @@ export type {
   TeamTask,
   TeamTaskV2,
   TeamTaskClaim,
+  TeamTaskCoordinationPlan,
+  TeamTaskCoordinationMode,
+  TeamTaskCoordinationMechanism,
   TeamManifestV2,
   TeamLeader,
   TeamPolicy,
@@ -35,6 +38,7 @@ export type {
   TeamDispatchTransportPreference,
   TaskReadiness,
   ClaimTaskResult,
+  RenewTaskClaimResult,
   TransitionTaskResult,
   ReleaseTaskClaimResult,
   ReclaimTaskResult,
@@ -53,10 +57,13 @@ export { DEFAULT_MAX_WORKERS, ABSOLUTE_MAX_WORKERS } from './state.js';
 // === Team lifecycle ===
 export { initTeamState as teamInit } from './state.js';
 export { readTeamConfig as teamReadConfig } from './state.js';
+export { readTeamConfigSnapshot as teamReadConfigSnapshot } from './state.js';
 export { readTeamManifestV2 as teamReadManifest } from './state.js';
+export { readTeamManifestV2Snapshot as teamReadManifestSnapshot } from './state.js';
 export { writeTeamManifestV2 as teamWriteManifest } from './state.js';
 export { saveTeamConfig as teamSaveConfig } from './state.js';
 export { cleanupTeamState as teamCleanup } from './state.js';
+export { removeDurableFile as teamRemoveDurableFile } from './state.js';
 export { migrateV1ToV2 as teamMigrateV1ToV2 } from './state.js';
 export { normalizeTeamPolicy as teamNormalizePolicy } from './state.js';
 export { normalizeTeamGovernance as teamNormalizeGovernance } from './state.js';
@@ -72,8 +79,10 @@ export { writeWorkerInbox as teamWriteWorkerInbox } from './state.js';
 export { createTask as teamCreateTask } from './state.js';
 export { readTask as teamReadTask } from './state.js';
 export { listTasks as teamListTasks } from './state.js';
+export { listTasksSnapshot as teamListTasksSnapshot } from './state.js';
 export { updateTask as teamUpdateTask } from './state.js';
 export { claimTask as teamClaimTask } from './state.js';
+export { renewTaskClaim as teamRenewTaskClaim } from './state.js';
 export { releaseTaskClaim as teamReleaseTaskClaim } from './state.js';
 export { reclaimExpiredTaskClaim as teamReclaimExpiredTaskClaim } from './state.js';
 export { transitionTaskStatus as teamTransitionTaskStatus } from './state.js';
@@ -85,12 +94,15 @@ export { broadcastMessage as teamBroadcast } from './state.js';
 export { listMailboxMessages as teamListMailbox } from './state.js';
 export { markMessageDelivered as teamMarkMessageDelivered } from './state.js';
 export { markMessageNotified as teamMarkMessageNotified } from './state.js';
+export { retireTeamMailboxMessages as teamRetireMailboxMessages } from './state.js';
 export { enqueueDispatchRequest as teamEnqueueDispatchRequest } from './state.js';
 export { listDispatchRequests as teamListDispatchRequests } from './state.js';
 export { readDispatchRequest as teamReadDispatchRequest } from './state.js';
 export { transitionDispatchRequest as teamTransitionDispatchRequest } from './state.js';
 export { markDispatchRequestNotified as teamMarkDispatchRequestNotified } from './state.js';
 export { markDispatchRequestDelivered as teamMarkDispatchRequestDelivered } from './state.js';
+export { markDispatchRequestFailed as teamMarkDispatchRequestFailed } from './state.js';
+export { removeDispatchRequestsForWorkers as teamRemoveDispatchRequestsForWorkers } from './state.js';
 
 // === Events ===
 export { appendTeamEvent as teamAppendEvent } from './state.js';
@@ -121,6 +133,13 @@ export { writeWorkerStatus as teamWriteWorkerStatus } from './state.js';
 
 // === Scaling lock ===
 export { withScalingLock as teamWithScalingLock } from './state.js';
+export { withTeamTaskBarrier as teamWithTaskMembershipBarrier } from './state.js';
+export {
+  recoverTeamMembershipTaskTransaction,
+  commitTeamMembershipTaskTransaction,
+  finalizeTeamMembershipTaskTransaction,
+} from './state.js';
+export type { TeamMembershipTaskTransaction } from './state.js';
 
 // === Dispatch lock helpers ===
 export { resolveDispatchLockTimeoutMs } from './state.js';

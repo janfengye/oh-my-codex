@@ -25,12 +25,34 @@ import {
   omxLogsDir,
   packageRoot,
   canonicalizeComparablePath,
+  sameFilePath,
   OMX_ENTRY_PATH_ENV,
   OMX_STARTUP_CWD_ENV,
   rememberOmxLaunchContext,
   resolveOmxCliEntryPath,
   resolveOmxEntryPath,
 } from "../paths.js";
+
+describe("comparable paths", () => {
+  it("leaves ordinary paths under a canonical root unchanged", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "omx-comparable-path-")));
+    try {
+      const missingChild = join(root, "missing", "child.json");
+      assert.equal(canonicalizeComparablePath(missingChild), missingChild);
+      assert.equal(sameFilePath(missingChild, missingChild), true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats the macOS /var alias as the same path for missing descendants", {
+    skip: process.platform !== "darwin",
+  }, () => {
+    const aliasPath = join("/var", "tmp", "omx-comparable-missing", "state.json");
+    const canonicalPath = join("/private", "var", "tmp", "omx-comparable-missing", "state.json");
+    assert.equal(sameFilePath(aliasPath, canonicalPath), true);
+  });
+});
 
 describe("codexHome", () => {
   let originalCodexHome: string | undefined;
@@ -388,6 +410,15 @@ describe("omxStateDir", () => {
     assert.equal(omxPlansDir("/ignored/project"), "/tmp/omx-box/.omx/plans");
     assert.equal(omxLogsDir("/ignored/project"), "/tmp/omx-box/.omx/logs");
   });
+
+  it("uses OMX_STATE_ROOT when OMX_ROOT is unset and prefers OMX_ROOT when both are set", () => {
+    delete process.env.OMX_ROOT;
+    process.env.OMX_STATE_ROOT = "/tmp/omx-state-root";
+    assert.equal(omxLogsDir("/ignored/project"), "/tmp/omx-state-root/.omx/logs");
+
+    process.env.OMX_ROOT = "/tmp/omx-root";
+    assert.equal(omxLogsDir("/ignored/project"), "/tmp/omx-root/.omx/logs");
+  });
 });
 
 describe("omxProjectMemoryPath", () => {
@@ -598,6 +629,56 @@ describe("OMX launcher path resolution", () => {
       });
 
       assert.equal(resolved, canonicalizeComparablePath(launcherPath));
+    } finally {
+      await rm(startupCwd, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves ambient OMX_ENTRY_PATH relative to the recorded startup cwd", async () => {
+    const startupCwd = await mkdtemp(join(tmpdir(), "omx-launcher-env-start-"));
+    const laterCwd = await mkdtemp(join(tmpdir(), "omx-launcher-env-later-"));
+    try {
+      const launcherDir = join(startupCwd, "dist", "cli");
+      const launcherPath = join(launcherDir, "omx.js");
+      await mkdir(launcherDir, { recursive: true });
+      await writeFile(launcherPath, "#!/usr/bin/env node\n", "utf-8");
+
+      const resolved = resolveOmxEntryPath({
+        cwd: laterCwd,
+        env: {
+          ...process.env,
+          [OMX_ENTRY_PATH_ENV]: "dist/cli/omx.js",
+          [OMX_STARTUP_CWD_ENV]: startupCwd,
+        },
+      });
+
+      assert.equal(resolved, canonicalizeComparablePath(launcherPath));
+    } finally {
+      await rm(startupCwd, { recursive: true, force: true });
+      await rm(laterCwd, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces stale ambient OMX_ENTRY_PATH when recording an explicit launcher argv1", async () => {
+    const startupCwd = await mkdtemp(join(tmpdir(), "omx-launcher-explicit-record-"));
+    const env: NodeJS.ProcessEnv = {
+      [OMX_ENTRY_PATH_ENV]: "/opt/homebrew/lib/node_modules/oh-my-codex/dist/cli/omx.js",
+      [OMX_STARTUP_CWD_ENV]: startupCwd,
+    };
+    try {
+      const launcherDir = join(startupCwd, "dist", "cli");
+      const launcherPath = join(launcherDir, "omx.js");
+      await mkdir(launcherDir, { recursive: true });
+      await writeFile(launcherPath, "#!/usr/bin/env node\n", "utf-8");
+
+      rememberOmxLaunchContext({
+        argv1: "dist/cli/omx.js",
+        cwd: startupCwd,
+        env,
+      });
+
+      assert.equal(env[OMX_ENTRY_PATH_ENV], canonicalizeComparablePath(launcherPath));
+      assert.equal(env[OMX_STARTUP_CWD_ENV], startupCwd);
     } finally {
       await rm(startupCwd, { recursive: true, force: true });
     }

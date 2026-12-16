@@ -16,7 +16,7 @@ import {
   hermesSubmitQuestionAnswer,
   hermesStartSession,
 } from "../hermes-bridge.js";
-import { createQuestionRecord, markQuestionPrompting } from "../../question/state.js";
+import { createQuestionRecord, markQuestionPrompting, readQuestionRecord } from "../../question/state.js";
 
 const originalRoots = process.env.OMX_MCP_WORKDIR_ROOTS;
 const originalOmxRoot = process.env.OMX_ROOT;
@@ -75,6 +75,25 @@ describe("Hermes MCP bridge core", () => {
       assert.equal(result.ok, true);
       assert.deepEqual(result.data?.sessions, [
         { session_id: "sess-a", active: false, source: "session_state_dir", modes: ["ralph"] },
+      ]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes derived run-state.json while listing genuine session modes", async () => {
+    const cwd = await tempWorkspace("omx-hermes-derived-run-state-");
+    try {
+      const sessionDir = join(cwd, ".omx", "state", "sessions", "sess-derived");
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(join(sessionDir, "run-state.json"), JSON.stringify({ active: true, mode: "run" }));
+      await writeFile(join(sessionDir, "ralph-state.json"), JSON.stringify({ active: true, mode: "ralph" }));
+
+      const result = await hermesListSessions({ workingDirectory: cwd });
+
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.data?.sessions, [
+        { session_id: "sess-derived", active: false, source: "session_state_dir", modes: ["ralph"] },
       ]);
     } finally {
       await rm(cwd, { recursive: true, force: true });
@@ -183,7 +202,7 @@ describe("Hermes MCP bridge core", () => {
     assert.equal(result.code, "mutation_not_allowed");
   });
 
-  it("lists question events and submits bounded answers with safe leader-pane resume injection", async () => {
+  it("lists question events and returns structured answers without sending them to legacy return-pane metadata", async () => {
     const cwd = await tempWorkspace("omx-hermes-questions-");
     try {
       const { record, recordPath } = await createQuestionRecord(cwd, {
@@ -225,7 +244,6 @@ describe("Hermes MCP bridge core", () => {
       assert.equal(missingMutation.ok, false);
       assert.equal(missingMutation.code, "mutation_not_allowed");
 
-      const injected: Array<{ paneId: string; value: string | string[] }> = [];
       const submitted = await hermesSubmitQuestionAnswer(
         {
           workingDirectory: cwd,
@@ -234,17 +252,13 @@ describe("Hermes MCP bridge core", () => {
           answer: { kind: "option", value: "a", selected_labels: ["A"], selected_values: ["a"] },
           allow_mutation: true,
         },
-        {
-          injectAnswersToPane: (paneId, answers) => {
-            injected.push({ paneId, value: answers[0]!.answer.value });
-            return true;
-          },
-        },
       );
       assert.equal(submitted.ok, true);
       assert.equal(submitted.data?.question.status, "answered");
       assert.equal(submitted.data?.answers[0]?.answer.value, "a");
-      assert.deepEqual(injected, [{ paneId: "%11", value: "a" }]);
+      assert.equal(submitted.data?.answers.length, 1);
+      const persisted = await readQuestionRecord(recordPath);
+      assert.deepEqual(persisted?.answers, submitted.data?.answers);
       const answeredEvents = await hermesListQuestionEvents({ workingDirectory: cwd });
       assert.equal(answeredEvents.data?.events.find((event) => event.type === "question-answered")?.run_id, "run-q");
 
@@ -257,6 +271,8 @@ describe("Hermes MCP bridge core", () => {
       });
       assert.equal(duplicate.ok, false);
       assert.equal(duplicate.code, "question_not_open");
+      const eventsAfterDuplicate = await hermesListQuestionEvents({ workingDirectory: cwd });
+      assert.equal(eventsAfterDuplicate.data?.events.filter((event) => event.type === "question-answered").length, 1);
 
       const unknown = await hermesSubmitQuestionAnswer({
         workingDirectory: cwd,
@@ -267,6 +283,222 @@ describe("Hermes MCP bridge core", () => {
       });
       assert.equal(unknown.ok, false);
       assert.equal(unknown.code, "question_unknown");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("routes selected prompts to a bound tmux session when no active exec queue accepts input", async () => {
+    const cwd = await tempWorkspace("omx-hermes-tmux-prompt-");
+    try {
+      await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+      await writeFile(join(cwd, ".omx", "state", "session.json"), JSON.stringify({
+        session_id: "sess-tmux",
+        native_session_id: "native-tmux",
+        started_at: "2026-05-11T00:00:00.000Z",
+        cwd,
+        pid: 12345,
+        tmux_session_name: "omx-detached-demo",
+        tmux_pane_id: "%42",
+      }));
+      const tmuxCalls: string[][] = [];
+
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "native-tmux", prompt: "continue\nwith care", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+          execTmuxFileSync: (args) => {
+            tmuxCalls.push(args);
+            if (args[0] === "show-options") return "sess-tmux\n";
+            if (args[0] === "display-message") return "omx-detached-demo\n";
+            return "";
+          },
+        },
+      );
+
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.data, {
+        session_id: "sess-tmux",
+        tmux_session_name: "omx-detached-demo",
+        target: "%42",
+        transport: "tmux_send_keys",
+      });
+      assert.deepEqual(tmuxCalls, [
+        ["has-session", "-t", "omx-detached-demo"],
+        ["show-options", "-qv", "-t", "omx-detached-demo", "@omx_instance_id"],
+        ["display-message", "-p", "-t", "%42", "#{session_name}"],
+        ["send-keys", "-t", "%42", "-l", "--", "continue with care"],
+        ["send-keys", "-t", "%42", "C-m"],
+        ["send-keys", "-t", "%42", "C-m"],
+      ]);
+      assert.equal(tmuxCalls.some((args) => args.includes("attach-session")), false);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("returns prompt_not_accepted when tmux pane delivery fails", async () => {
+    const cwd = await tempWorkspace("omx-hermes-tmux-prompt-fail-");
+    try {
+      await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+      await writeFile(join(cwd, ".omx", "state", "session.json"), JSON.stringify({
+        session_id: "sess-tmux",
+        started_at: "2026-05-11T00:00:00.000Z",
+        cwd,
+        pid: 12345,
+        tmux_session_name: "omx-detached-demo",
+        tmux_pane_id: "%42",
+      }));
+
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "sess-tmux", prompt: "continue", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+          execTmuxFileSync: (args) => {
+            if (args[0] === "show-options") return "sess-tmux\n";
+            if (args[0] === "display-message") return "omx-detached-demo\n";
+            if (args[0] === "send-keys") throw new Error("pane closed");
+            return "";
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "prompt_not_accepted");
+      assert.match(result.error ?? "", /unsupported_session_kind:tmux_prompt_delivery_failed:omx-detached-demo:%42:tmux_send_failed/);
+      assert.doesNotMatch(result.error ?? "", /pane closed/);
+      assert.doesNotMatch(result.error ?? "", /continue/);
+      assert.doesNotMatch(result.error ?? "", /invalid_input/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tmux prompt delivery when the stored target is not a pane id", async () => {
+    const cwd = await tempWorkspace("omx-hermes-tmux-invalid-pane-");
+    try {
+      await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+      await writeFile(join(cwd, ".omx", "state", "session.json"), JSON.stringify({
+        session_id: "sess-tmux",
+        started_at: "2026-05-11T00:00:00.000Z",
+        cwd,
+        pid: 12345,
+        tmux_session_name: "omx-detached-demo",
+        tmux_pane_id: "omx-detached-demo",
+      }));
+      const tmuxCalls: string[][] = [];
+
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "sess-tmux", prompt: "continue", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+          execTmuxFileSync: (args) => {
+            tmuxCalls.push(args);
+            return "";
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "prompt_not_accepted");
+      assert.match(result.error ?? "", /unsupported_session_kind:invalid_tmux_pane_binding:omx-detached-demo/);
+      assert.deepEqual(tmuxCalls, []);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tmux prompt delivery when the stored pane is not in the bound session", async () => {
+    const cwd = await tempWorkspace("omx-hermes-tmux-pane-mismatch-");
+    try {
+      await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+      await writeFile(join(cwd, ".omx", "state", "session.json"), JSON.stringify({
+        session_id: "sess-tmux",
+        started_at: "2026-05-11T00:00:00.000Z",
+        cwd,
+        pid: 12345,
+        tmux_session_name: "omx-detached-demo",
+        tmux_pane_id: "%42",
+      }));
+
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "sess-tmux", prompt: "continue", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+          execTmuxFileSync: (args) => {
+            if (args[0] === "show-options") return "sess-tmux\n";
+            if (args[0] === "display-message") return "other-session\n";
+            return "";
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "prompt_not_accepted");
+      assert.match(result.error ?? "", /unsupported_session_kind:tmux_prompt_delivery_failed:omx-detached-demo:%42:pane_session_mismatch:%42:other-session/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects tmux prompt delivery when the tmux instance tag does not match session state", async () => {
+    const cwd = await tempWorkspace("omx-hermes-tmux-instance-mismatch-");
+    try {
+      await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+      await writeFile(join(cwd, ".omx", "state", "session.json"), JSON.stringify({
+        session_id: "sess-tmux",
+        started_at: "2026-05-11T00:00:00.000Z",
+        cwd,
+        pid: 12345,
+        tmux_session_name: "omx-detached-demo",
+        tmux_pane_id: "%42",
+      }));
+
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "sess-tmux", prompt: "continue", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+          execTmuxFileSync: (args) => {
+            if (args[0] === "show-options") return "other-session\n";
+            return "";
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "prompt_not_accepted");
+      assert.match(result.error ?? "", /unsupported_session_kind:tmux_prompt_delivery_failed:omx-detached-demo:%42:tmux_instance_mismatch:omx-detached-demo:other-session/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a clear unsupported-session-kind diagnostic when no exec or tmux binding can accept prompts", async () => {
+    const cwd = await tempWorkspace("omx-hermes-no-prompt-binding-");
+    try {
+      const result = await hermesSendPrompt(
+        { workingDirectory: cwd, session_id: "sess-missing", prompt: "continue", allow_mutation: true },
+        {
+          injectExecFollowup: async () => {
+            throw new Error("job_not_input_accepting:no_active_exec_session");
+          },
+        },
+      );
+
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "prompt_not_accepted");
+      assert.match(result.error ?? "", /unsupported_session_kind:no_active_exec_session_or_tmux_binding:sess-missing/);
+      assert.doesNotMatch(result.error ?? "", /job_not_input_accepting:no_active_exec_session/);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -300,24 +532,25 @@ describe("Hermes MCP bridge core", () => {
   it("starts sessions in tmux worktree mode and requires mutation opt-in", async () => {
     const cwd = await tempWorkspace("omx-hermes-start-");
     try {
-      let observed: { command: string; args: string[]; cwd?: string } | null = null;
+      const observed: Array<{ command: string; args: string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = [];
       const result = await hermesStartSession(
         { workingDirectory: cwd, prompt: "$ralph fix it", worktreeName: "pkg/demo", allow_mutation: true },
         {
           resolveOmxCliEntryPath: () => "/opt/omx/dist/cli/omx.js",
-          spawnProcess: ((command: string, args: string[], options: { cwd?: string }) => {
-            observed = { command, args, cwd: options.cwd };
+          spawnProcess: ((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+            observed.push({ command, args, cwd: options.cwd, env: options.env });
             return { pid: 4242, unref() {} };
           }) as never,
         },
       );
 
       assert.equal(result.ok, true);
-      assert.deepEqual(observed, {
-        command: "/opt/omx/dist/cli/omx.js",
-        args: ["--tmux", "--worktree=pkg/demo", "$ralph fix it"],
-        cwd,
-      });
+      assert.equal(observed[0]?.command, "/opt/omx/dist/cli/omx.js");
+      assert.deepEqual(observed[0]?.args, ["--tmux", "--worktree=pkg/demo", "$ralph fix it"]);
+      assert.equal(observed[0]?.cwd, cwd);
+      assert.equal(observed[0]?.env?.OMX_HERMES_MCP_BRIDGE, "1");
+      assert.equal(observed[0]?.env?.TMUX, undefined);
+      assert.equal(observed[0]?.env?.TMUX_PANE, undefined);
       assert.equal(result.data?.pid, 4242);
     } finally {
       await rm(cwd, { recursive: true, force: true });

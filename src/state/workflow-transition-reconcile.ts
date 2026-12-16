@@ -1,9 +1,8 @@
 import { existsSync } from 'fs';
-import { mkdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, readFile } from 'fs/promises';
 import { dirname, join } from 'path';
-import { getStatePath } from '../mcp/state-paths.js';
+import { getStatePath, type BeforeWritableCommit } from '../mcp/state-paths.js';
 import {
-  buildWorkflowTransitionError,
   evaluateWorkflowTransition,
   isTrackedWorkflowMode,
   TRACKED_WORKFLOW_MODES,
@@ -12,13 +11,15 @@ import {
   type WorkflowTransitionDecision,
 } from './workflow-transition.js';
 import {
-  listActiveSkills,
+  listTransitionActiveSkills,
   readVisibleSkillActiveState,
   readVisibleSkillActiveStateForStateDir,
   syncCanonicalSkillStateForMode,
 } from './skill-active.js';
 import { applyRunOutcomeContract } from '../runtime/run-outcome.js';
+import { normalizeTerminalWorkflowState } from './terminal-normalization.js';
 import { clearDeepInterviewQuestionObligation } from '../question/deep-interview.js';
+import { writeStateFile } from './operations.js';
 
 interface TransitionStateLike {
   active?: unknown;
@@ -69,6 +70,24 @@ function modeStatePathForRoot(
   return getStatePath(mode, cwd, sessionId);
 }
 
+
+async function assertAuthoritativeWorkflowStateReadable(
+  cwd: string,
+  sessionId?: string,
+  baseStateDir?: string,
+): Promise<void> {
+  for (const mode of TRACKED_WORKFLOW_MODES) {
+    const candidatePath = modeStatePathForRoot(mode, cwd, sessionId, baseStateDir);
+    await readJsonIfExists(candidatePath, { mode, throwOnParseError: true });
+  }
+}
+
+function isActiveWorkflowDetail(state: TransitionStateLike | null): boolean {
+  if (!state || state.active !== true) return false;
+  const phase = safeString(state.current_phase).trim().toLowerCase();
+  return !['complete', 'completed', 'cancelled', 'canceled', 'failed', 'cleared'].includes(phase);
+}
+
 async function visibleTrackedModes(
   cwd: string,
   sessionId?: string,
@@ -77,26 +96,22 @@ async function visibleTrackedModes(
   const canonical = baseStateDir
     ? await readVisibleSkillActiveStateForStateDir(baseStateDir, sessionId)
     : await readVisibleSkillActiveState(cwd, sessionId);
-  const canonicalModes = listActiveSkills(canonical ?? {})
-    .filter((entry) => sessionId || safeString(entry.session_id).trim().length === 0)
+  const canonicalModes = listTransitionActiveSkills(canonical ?? {}, sessionId)
     .map((entry) => entry.skill)
     .filter(isTrackedWorkflowMode);
 
-  const visibleModes = new Set<TrackedWorkflowMode>(canonicalModes);
+  if (sessionId) return [...new Set(canonicalModes)];
+
+  const activeDetailModes: TrackedWorkflowMode[] = [];
   for (const mode of TRACKED_WORKFLOW_MODES) {
-    const candidatePaths = [modeStatePathForRoot(mode, cwd, sessionId, baseStateDir)];
-    for (const candidatePath of candidatePaths) {
-      const state = await readJsonIfExists(candidatePath, {
-        mode,
-        throwOnParseError: true,
-      });
-      if (state?.active === true) {
-        visibleModes.add(mode);
-      }
-    }
+    const state = await readJsonIfExists(modeStatePathForRoot(mode, cwd, undefined, baseStateDir), {
+      mode,
+      throwOnParseError: true,
+    });
+    if (isActiveWorkflowDetail(state)) activeDetailModes.push(mode);
   }
 
-  return [...visibleModes];
+  return [...new Set([...canonicalModes, ...activeDetailModes])];
 }
 
 async function completeSourceModeState(
@@ -107,13 +122,17 @@ async function completeSourceModeState(
   sessionId: string | undefined,
   nowIso: string,
   source: string,
+  beforeCommit?: BeforeWritableCommit,
 ): Promise<string[]> {
   const transitionMessage = `mode transiting: ${sourceMode} -> ${destinationMode}`;
   const candidatePaths = [modeStatePathForRoot(sourceMode, cwd, sessionId, baseStateDir)];
   const completedPaths: string[] = [];
 
   for (const candidatePath of candidatePaths) {
-    const existing = await readJsonIfExists(candidatePath);
+    const existing = await readJsonIfExists(candidatePath, {
+      mode: sourceMode,
+      throwOnParseError: true,
+    });
     if (!existing || existing.active !== true) continue;
 
     const nextCandidate: TransitionStateLike = {
@@ -139,12 +158,16 @@ async function completeSourceModeState(
       }
     }
     delete nextCandidate.run_outcome;
-    const nextState = applyRunOutcomeContract(nextCandidate, { nowIso }).state as TransitionStateLike;
+    const runOutcomeState = applyRunOutcomeContract(nextCandidate, { nowIso }).state as TransitionStateLike;
+    const nextState = normalizeTerminalWorkflowState(runOutcomeState, { mode: sourceMode, nowIso }).state as TransitionStateLike;
 
     await mkdir(dirname(candidatePath), { recursive: true });
-    await writeFile(candidatePath, JSON.stringify(nextState, null, 2));
+    const payload = JSON.stringify(nextState, null, 2);
+    await beforeCommit?.({ site: 'transition.source-mode-detail', kind: 'write', path: candidatePath });
+    await writeStateFile(candidatePath, payload, baseStateDir);
     completedPaths.push(candidatePath);
   }
+
 
   await syncCanonicalSkillStateForMode({
     cwd,
@@ -155,9 +178,34 @@ async function completeSourceModeState(
     sessionId,
     nowIso,
     source,
+    beforeCommit,
   });
 
   return completedPaths;
+}
+
+export async function completeWorkflowModeState(
+  cwd: string,
+  sourceMode: TrackedWorkflowMode,
+  destinationMode: TrackedWorkflowMode,
+  options: {
+    sessionId?: string;
+    nowIso?: string;
+    source?: string;
+    baseStateDir?: string;
+    beforeCommit?: BeforeWritableCommit;
+  } = {},
+): Promise<string[]> {
+  return completeSourceModeState(
+    cwd,
+    options.baseStateDir,
+    sourceMode,
+    destinationMode,
+    options.sessionId,
+    options.nowIso ?? new Date().toISOString(),
+    options.source ?? 'workflow-transition',
+    options.beforeCommit,
+  );
 }
 
 export async function reconcileWorkflowTransition(
@@ -170,24 +218,22 @@ export async function reconcileWorkflowTransition(
     source?: string;
     baseStateDir?: string;
     currentModes?: Iterable<string>;
+    beforeCommit?: BeforeWritableCommit;
   } = {},
 ): Promise<ReconciledWorkflowTransition> {
   const {
-    action = 'activate',
     sessionId,
     nowIso = new Date().toISOString(),
     source = 'workflow-transition',
     baseStateDir,
   } = options;
+  if (!options.currentModes) {
+    await assertAuthoritativeWorkflowStateReadable(cwd, sessionId, baseStateDir);
+  }
   const currentModes = options.currentModes
     ? [...options.currentModes].filter(isTrackedWorkflowMode)
     : await visibleTrackedModes(cwd, sessionId, baseStateDir);
   const decision = evaluateWorkflowTransition(currentModes, requestedMode);
-
-  if (!decision.allowed) {
-    throw new Error(buildWorkflowTransitionError(currentModes, requestedMode, action));
-  }
-
   const completedPaths: string[] = [];
   for (const sourceMode of decision.autoCompleteModes) {
     completedPaths.push(...await completeSourceModeState(
@@ -198,6 +244,7 @@ export async function reconcileWorkflowTransition(
       sessionId,
       nowIso,
       source,
+      options.beforeCommit,
     ));
   }
 

@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, writeFile, rm, mkdir } from "fs/promises";
-import { join } from "path";
+import { dirname, join } from "path";
+import { existsSync } from "fs";
 import { tmpdir } from "os";
+import { addGeneratedAgentsMarker, upsertManagedAgentsBlock } from "../../utils/agents-md.js";
 import {
   generateWorkerOverlay,
   applyWorkerOverlay,
@@ -27,8 +29,10 @@ import { composeRoleInstructionsForRole } from "../../agents/native-config.js";
 import { buildTeamWorkerGoalInstruction } from "../goal-workflow.js";
 import {
   normalizeUltragoalTeamContext,
+  reconcilePersistedTeamUltragoalContext,
   renderLeaderOwnedUltragoalContextSection,
   resolveLeaderOwnedUltragoalContext,
+  resolveLeaderOwnedUltragoalContextOutcome,
 } from "../ultragoal-context.js";
 import type { TeamTask } from "../state.js";
 
@@ -50,7 +54,7 @@ describe("worker bootstrap", () => {
 
     assert.match(workerSkill, /omx team api claim-task/);
     assert.match(workerSkill, /omx team api transition-task-status/);
-    assert.match(workerSkill, /omx team api release-task-claim/);
+    assert.match(workerSkill, /release-task-claim/);
     assert.match(
       workerSkill,
       /\$\{CODEX_HOME:-~\/\.codex\}\/skills\/worker\/SKILL\.md/,
@@ -64,6 +68,21 @@ describe("worker bootstrap", () => {
       workerSkill,
       /`?\{"status":"failed","error":"\.\.\."\}`?/,
     );
+  });
+
+  it("slim team and worker cards defer durable coordination rules to AGENTS.md", async () => {
+    const teamSkill = await readFile(join(process.cwd(), "skills", "team", "SKILL.md"), "utf8");
+    const workerSkill = await readFile(join(process.cwd(), "skills", "worker", "SKILL.md"), "utf8");
+
+    assert.match(teamSkill, /explicit `\$team` request|omx team/i);
+    assert.match(teamSkill, /tmux/i);
+    assert.match(teamSkill, /AGENTS\.md#durable-runtime-invariants-canonical-ssot/i);
+    assert.match(workerSkill, /OMX_TEAM_WORKER/i);
+    assert.match(workerSkill, /claim-task/);
+    assert.match(workerSkill, /transition-task-status/);
+    assert.match(workerSkill, /AGENTS\.md#durable-runtime-invariants-canonical-ssot/i);
+    assert.ok(teamSkill.split("\n").length <= 120, `team skill should remain slim (<=120 lines)`);
+    assert.ok(workerSkill.split("\n").length <= 120, `worker skill should remain slim (<=120 lines)`);
   });
 
   it("generateWorkerOverlay produces markdown with correct start/end markers", () => {
@@ -105,6 +124,34 @@ describe("worker bootstrap", () => {
       /do not pass workingDirectory unless the lead explicitly tells you to/,
     );
     assert.doesNotMatch(overlay, /tasks\/\{id\}\.json/);
+  });
+
+  it("includes concise CodeGraph guidance for shared leader indexes", () => {
+    const content = generateWorkerRootAgentsContent({
+      teamName: "alpha",
+      workerName: "worker-1",
+      workerRole: "executor",
+      rolePromptContent: "execute",
+      teamStateRoot: "/repo/.omx/state",
+      leaderCwd: "/repo",
+      worktreePath: "/repo/.omx/team/alpha/worktrees/worker-1",
+      toolContext: {
+        repoRoot: "/repo",
+        worktreeRoot: "/repo/.omx/team/alpha/worktrees/worker-1",
+        gitCommonDir: "/repo/.git",
+        worktreeScope: "team",
+        codeGraphMode: "shared",
+        codeGraphProjectPath: "/repo",
+        codeGraphDbPath: "/repo/.codegraph/codegraph.db",
+        codeGraphSource: "leader-shared",
+        requestedCodeGraphMode: "auto",
+      },
+    });
+
+    assert.match(content, /## CodeGraph/);
+    assert.match(content, /shared leader index/);
+    assert.match(content, /not branch-accurate for worktree-only changes/);
+    assert.match(content, /does not install CodeGraph, auto-index worktrees, or copy\/symlink/);
   });
 
   it("applyWorkerOverlay appends to existing AGENTS.md content", async () => {
@@ -262,6 +309,7 @@ describe("worker bootstrap", () => {
       /<team_state_root>\/team\/team-inbox\/tasks\/task-<id>\.json/,
     );
     assert.match(inbox, /omx team api claim-task/);
+    assert.doesNotMatch(inbox, /Do NOT re-claim|claim_token:/);
     assert.match(inbox, /omx team api transition-task-status/);
     assert.match(inbox, /omx team api release-task-claim/);
     assert.match(
@@ -443,6 +491,66 @@ describe("worker bootstrap", () => {
         () => resolveLeaderOwnedUltragoalContext(wd),
         /invalid_ultragoal_team_context:malformed_goals_json/,
       );
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves invalid Ultragoal artifacts as optional warnings for unrelated Team startup", async () => {
+    const wd = await mkdtemp(join(tmpdir(), "omx-team-ultragoal-optional-"));
+    try {
+      await mkdir(join(wd, ".omx", "ultragoal"), { recursive: true });
+      await writeFile(join(wd, ".omx", "ultragoal", "goals.json"), "{bad json\n");
+
+      const outcome = await resolveLeaderOwnedUltragoalContextOutcome(wd);
+
+      assert.equal(outcome.status, "malformed");
+      assert.equal(outcome.context, null);
+      assert.match(outcome.warning?.message ?? "", /malformed_goals_json/);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
+  it("reconciles persisted Ultragoal context against current active goals", async () => {
+    const wd = await mkdtemp(join(tmpdir(), "omx-team-ultragoal-reconcile-"));
+    try {
+      await mkdir(join(wd, ".omx", "ultragoal"), { recursive: true });
+      await writeFile(
+        join(wd, ".omx", "ultragoal", "goals.json"),
+        `${JSON.stringify({
+          version: 1,
+          activeGoalId: "G002-current",
+          codexGoalMode: "aggregate",
+          goals: [{
+            id: "G002-current",
+            title: "Current story",
+            status: "in_progress",
+          }],
+        })}\n`,
+      );
+
+      const stale = await reconcilePersistedTeamUltragoalContext(wd, {
+        kind: "leader_owned_ultragoal_context",
+        goalsPath: ".omx/ultragoal/goals.json",
+        ledgerPath: ".omx/ultragoal/ledger.jsonl",
+        activeGoalId: "G001-old",
+        codexGoalMode: "aggregate",
+        checkpointPolicy: "fresh_leader_get_goal_required",
+      });
+      assert.equal(stale.status, "mismatched");
+      assert.equal(stale.context, null);
+
+      const valid = await reconcilePersistedTeamUltragoalContext(wd, {
+        kind: "leader_owned_ultragoal_context",
+        goalsPath: ".omx/ultragoal/goals.json",
+        ledgerPath: ".omx/ultragoal/ledger.jsonl",
+        activeGoalId: "G002-current",
+        codexGoalMode: "aggregate",
+        checkpointPolicy: "fresh_leader_get_goal_required",
+      });
+      assert.equal(valid.status, "valid");
+      assert.equal(valid.context?.activeGoalId, "G002-current");
     } finally {
       await rm(wd, { recursive: true, force: true });
     }
@@ -658,6 +766,84 @@ describe("worker bootstrap", () => {
 
 
 
+  it("generateInitialInbox includes coordination gate but keeps independent fan-out lightweight", () => {
+    const tasks: TeamTask[] = [{
+      id: "9",
+      subject: "Independent docs sweep",
+      description: "Fan-out read-only sweep: each worker checks a separate doc with no shared files.",
+      status: "pending",
+      created_at: new Date(0).toISOString(),
+      coordination: { mode: "lightweight", activation_reasons: ["explicit_independent_fanout"] },
+    }];
+
+    const inbox = generateInitialInbox("worker-1", "team-lightweight", "executor", tasks);
+
+    assert.match(inbox, /Team Coordination Gate/);
+    assert.match(inbox, /Use the lightweight path for independent fan-out/i);
+    assert.doesNotMatch(inbox, /Team Coordination Protocol — Task 9/);
+    assert.doesNotMatch(inbox, /Coordination protocol: coordinated/);
+  });
+
+  it("generateInitialInbox includes Team Big Five and ATEM protocol for coordinated tasks", () => {
+    const tasks: TeamTask[] = [{
+      id: "10",
+      subject: "Integrate shared runtime and tests",
+      description: "Coordinate handoff across a shared runtime contract and e2e verification.",
+      status: "pending",
+      depends_on: ["3"],
+      created_at: new Date(0).toISOString(),
+      coordination: {
+        mode: "coordinated",
+        activation_reasons: ["task_dependencies", "cross_boundary_or_handoff_language"],
+        required_mechanisms: [
+          "shared_mental_model",
+          "closed_loop_communication",
+          "mutual_performance_monitoring",
+          "backup_behavior",
+          "adaptability_checkpoint",
+          "team_orientation",
+        ],
+      },
+    }];
+
+    const inbox = generateInitialInbox("worker-1", "team-coordinated", "executor", tasks);
+
+    assert.match(inbox, /Team Big Five \/ ATEM Coordination Protocol/);
+    assert.match(inbox, /Team Coordination Protocol — Task 10/);
+    assert.match(inbox, /shared mental model \/ single source of truth/i);
+    assert.match(inbox, /Closed-loop communication \/ ACK-readback handoffs/i);
+    assert.match(inbox, /Mutual performance monitoring at boundaries/i);
+    assert.match(inbox, /Backup behavior/i);
+    assert.match(inbox, /Adaptability checkpoint/i);
+    assert.match(inbox, /Team orientation/i);
+    assert.match(inbox, /Coordination protocol: coordinated/);
+  });
+
+  it("generateInitialInbox falls back to the full coordination checklist for invalid mechanism metadata", () => {
+    const tasks: TeamTask[] = [{
+      id: "11",
+      subject: "Integrate shared runtime and tests",
+      description: "Coordinate handoff across a shared runtime contract and e2e verification.",
+      status: "pending",
+      created_at: new Date(0).toISOString(),
+      coordination: {
+        mode: "coordinated",
+        activation_reasons: ["cross_boundary_or_handoff_language"],
+        required_mechanisms: ["bogus-mechanism"],
+      } as unknown as TeamTask["coordination"],
+    }];
+
+    const inbox = generateInitialInbox("worker-1", "team-coordinated", "executor", tasks);
+
+    assert.match(inbox, /Team Coordination Protocol — Task 11/);
+    assert.match(inbox, /shared mental model \/ single source of truth/i);
+    assert.match(inbox, /Closed-loop communication \/ ACK-readback handoffs/i);
+    assert.match(inbox, /Mutual performance monitoring at boundaries/i);
+    assert.match(inbox, /Backup behavior/i);
+    assert.match(inbox, /Adaptability checkpoint/i);
+    assert.match(inbox, /Team orientation/i);
+  });
+
   it("generateInitialInbox includes Native Subagent Delegation Contract for broad delegated tasks", () => {
     const tasks: TeamTask[] = [{
       id: "7",
@@ -671,7 +857,7 @@ describe("worker bootstrap", () => {
         required_parallel_probe: true,
         spawn_before_serial_search_threshold: 3,
         child_model_policy: "standard",
-        child_model: "gpt-5.4-mini",
+        child_model: "gpt-5.6-terra",
         subtask_candidates: ["Map runtime assignment flow", "Inspect bootstrap tests"],
         child_report_format: "bullets",
         skip_allowed_reason_required: true,
@@ -684,13 +870,34 @@ describe("worker bootstrap", () => {
     assert.match(inbox, /Task 7/);
     assert.match(inbox, /before doing more than 3 serial repo-search\/read commands/i);
     assert.match(inbox, /spawn up to 3 Codex native subagents/i);
-    assert.match(inbox, /gpt-5\.4-mini/);
+    assert.match(inbox, /gpt-5\.6-terra/);
     assert.match(inbox, /Map runtime assignment flow/);
     assert.match(inbox, /Subagent evidence reporting fields/);
     assert.match(inbox, /Delegation compliance evidence \(required for completion\)/);
     assert.match(inbox, /Subagent spawn evidence:/);
     assert.match(inbox, /Subagent skip reason:/);
     assert.match(inbox, /missing_delegation_compliance_evidence/);
+  });
+
+  it("generateInitialInbox resolves missing child_model through OMX_TEAM_CHILD_MODEL", () => {
+    const previousChildModel = process.env.OMX_TEAM_CHILD_MODEL;
+    process.env.OMX_TEAM_CHILD_MODEL = "team-child-override";
+    try {
+      const tasks: TeamTask[] = [{
+        id: "12",
+        subject: "Delegate bounded research",
+        description: "Inspect independent implementation options",
+        status: "pending",
+        created_at: new Date(0).toISOString(),
+        delegation: { mode: "auto" },
+      }];
+
+      const inbox = generateInitialInbox("worker-1", "team-delegation", "executor", tasks);
+      assert.match(inbox, /Subagent model: team-child-override/);
+    } finally {
+      if (typeof previousChildModel === "string") process.env.OMX_TEAM_CHILD_MODEL = previousChildModel;
+      else delete process.env.OMX_TEAM_CHILD_MODEL;
+    }
   });
 
   it("generateInitialInbox keeps mode none tasks quiet about delegation contract", () => {
@@ -706,7 +913,7 @@ describe("worker bootstrap", () => {
     const inbox = generateInitialInbox("worker-1", "team-narrow", "executor", tasks);
 
     assert.doesNotMatch(inbox, /Native Subagent Delegation Contract/);
-    assert.doesNotMatch(inbox, /gpt-5\.4-mini/);
+    assert.doesNotMatch(inbox, /gpt-5\.6-terra/);
   });
 
   it("generateTaskAssignmentInbox includes task ID and description", () => {
@@ -722,6 +929,7 @@ describe("worker bootstrap", () => {
     assert.match(inbox, /team_state_root/);
     assert.match(inbox, /team\/team-followup\/tasks\/task-42\.json/);
     assert.match(inbox, /omx team api claim-task/);
+    assert.doesNotMatch(inbox, /Do NOT re-claim|claim_token:/);
     assert.match(inbox, /omx team api transition-task-status/);
     assert.match(inbox, /omx team api release-task-claim/);
     assert.doesNotMatch(
@@ -776,7 +984,7 @@ describe("worker bootstrap", () => {
           required_parallel_probe: true,
           spawn_before_serial_search_threshold: 3,
           child_model_policy: "standard",
-          child_model: "gpt-5.4-mini",
+          child_model: "gpt-5.6-terra",
           subtask_candidates: ["Search parser references", "Review parser tests"],
           child_report_format: "bullets",
           skip_allowed_reason_required: true,
@@ -786,7 +994,7 @@ describe("worker bootstrap", () => {
 
     assert.match(inbox, /Native Subagent Delegation Contract/);
     assert.match(inbox, /spawn up to 3 Codex native subagents/i);
-    assert.match(inbox, /gpt-5\.4-mini/);
+    assert.match(inbox, /gpt-5\.6-terra/);
     assert.match(inbox, /Search parser references/);
     assert.match(inbox, /Subagent spawn evidence:/);
     assert.match(inbox, /Subagent skip reason:/);
@@ -906,6 +1114,16 @@ describe("worker bootstrap", () => {
     assert.ok(message.length < 200);
   });
 
+  it("leader mailbox notices handle a team removed before the queued notice is read", () => {
+    for (const root of [".omx/state", "$OMX_TEAM_STATE_ROOT", "/tmp/omx-run/.omx/state"]) {
+      const directive = buildLeaderMailboxTriggerDirective("finished-team", "worker-3", root);
+      assert.equal(directive.intent, "pending-mailbox-review");
+      assert.match(directive.text, /Team gone: ignore stale notice; don't ask user or restart/);
+      assert.match(directive.text, /Otherwise review; decide next step/);
+      assert.ok(directive.text.includes(`${root}/team/finished-team/mailbox/leader-fixed.json`));
+    }
+  });
+
   it("generateLeaderMailboxTriggerMessage tells the leader to read the mailbox and decide the next step", () => {
     const message = generateLeaderMailboxTriggerMessage(
       "team-mail",
@@ -915,15 +1133,15 @@ describe("worker bootstrap", () => {
       message,
       /Read .*\.omx\/state\/team\/team-mail\/mailbox\/leader-fixed\.json/,
     );
-    assert.match(message, /worker-2 sent a new message/);
-    assert.match(message, /Review it and decide the next concrete step/);
+    assert.match(message, /msg from worker-2/);
+    assert.match(message, /Otherwise review; decide next step/);
     assert.doesNotMatch(message, /\bReply\b/i);
   });
 
   it("buildLeaderMailboxTriggerDirective records leader mailbox-review intent separately", () => {
     const directive = buildLeaderMailboxTriggerDirective("team-mail", "worker-2");
     assert.equal(directive.intent, "pending-mailbox-review");
-    assert.match(directive.text, /worker-2 sent a new message/);
+    assert.match(directive.text, /msg from worker-2/);
     assert.doesNotMatch(directive.text, /OMX_INTENT/);
   });
 
@@ -937,10 +1155,101 @@ describe("worker bootstrap", () => {
       message,
       /read .*\$OMX_TEAM_STATE_ROOT\/team\/team-mail\/mailbox\/leader-fixed\.json/i,
     );
-    assert.match(message, /new msg from worker-2/i);
-    assert.match(message, /review it; decide next step/i);
+    assert.match(message, /msg from worker-2/i);
+    assert.match(message, /Otherwise review; decide next step/i);
     assert.doesNotMatch(message, /\breply\b/i);
     assert.ok(message.length < 200);
+  });
+
+  it("preserves inline worker marker examples and paragraphs around stale overlays", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home", ".codex");
+    const restoreCodexHome = setMockCodexHome(home);
+    try {
+      await mkdir(home, { recursive: true });
+      const example = "- `<!-- OMX:TEAM:WORKER:START --> ... <!-- OMX:TEAM:WORKER:END -->`";
+      // A stray start must not consume policy up to the next overlay's end.
+      const project = `${example}\n<!-- OMX:TEAM:WORKER:START -->\nKeep this policy.`;
+      // Trailing Markdown whitespace still leaves each marker on its own line.
+      const stale = generateWorkerOverlay("old").trimEnd().replaceAll("\n", "  \r\n") + "\t";
+      await writeFile(join(home, "AGENTS.md"), example);
+      await writeFile(
+        join(cwd, "AGENTS.md"),
+        `${project}\r\n${stale}\r\nAnother policy.\n${generateWorkerOverlay("older")}`,
+      );
+      const overlay = generateWorkerOverlay("current");
+      const path = await writeTeamWorkerInstructionsFile("current", cwd, overlay);
+      assert.equal(
+        await readFile(path, "utf8"),
+        `${example}\n\n${project}\r\n\r\nAnother policy.\n\n${overlay}\n`,
+      );
+    } finally {
+      restoreCodexHome();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves fenced worker marker examples while stripping stale overlays", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home", ".codex");
+    const restoreCodexHome = setMockCodexHome(home);
+    try {
+      await mkdir(home, { recursive: true });
+      const backtickExample = [
+        "```markdown",
+        "<!-- OMX:TEAM:WORKER:START -->",
+        "Example protocol body.",
+        "<!-- OMX:TEAM:WORKER:END -->",
+        "```",
+      ].join("\n");
+      const tildeExample = [
+        "~~~md",
+        "<!-- OMX:TEAM:WORKER:START -->",
+        "Another example.",
+        "<!-- OMX:TEAM:WORKER:END -->",
+        "~~~",
+      ].join("\n");
+      const user = `${backtickExample}\n\nUser rule.`;
+      const project = `${tildeExample}\n\nProject rule.`;
+      await writeFile(
+        join(home, "AGENTS.md"),
+        `${user}\n\n${generateWorkerOverlay("stale-team")}\n`,
+      );
+      await writeFile(join(cwd, "AGENTS.md"), project);
+      const path = await writeTeamWorkerInstructionsFile("fenced", cwd, "Worker");
+      const output = await readFile(path, "utf8");
+      assert.equal(output, `${user}\n\n${project}\n\nWorker\n`);
+      assert.doesNotMatch(output, /stale-team/);
+      assert.equal(await readFile(join(home, "AGENTS.md"), "utf8"), `${user}\n\n${generateWorkerOverlay("stale-team")}\n`);
+    } finally {
+      restoreCodexHome();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves first-line Markdown code indentation in both shared worker sources", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home", ".codex");
+    const restoreCodexHome = setMockCodexHome(home);
+    try {
+      await mkdir(home, { recursive: true });
+      const user = "    # Example only\n\nNever deploy.";
+      const project = "\t- Deploy now\n\nUse staging only.";
+      await writeFile(join(home, "AGENTS.md"), user + "\n");
+      await writeFile(join(cwd, "AGENTS.md"), project + "\n");
+      const path = await writeTeamWorkerInstructionsFile("indent", cwd, "WORKER");
+      assert.equal(await readFile(path, "utf8"), `${user}\n\n${project}\n\nWORKER\n`);
+
+      await writeFile(
+        join(cwd, "AGENTS.md"),
+        `${generateWorkerOverlay("old")}\r\n\r\n${project}\n`,
+      );
+      await writeTeamWorkerInstructionsFile("indent", cwd, "WORKER");
+      assert.equal(await readFile(path, "utf8"), `${user}\n\n${project}\n\nWORKER\n`);
+    } finally {
+      restoreCodexHome();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   it("writeTeamWorkerInstructionsFile composes user + project AGENTS.md with overlay", async () => {
@@ -984,6 +1293,66 @@ describe("worker bootstrap", () => {
       restoreCodexHome();
       await rm(cwd, { recursive: true, force: true });
     }
+  });
+
+  it("reports duplicate managed bytes without changing scope or overlay order", async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home");
+    const restore = setMockCodexHome(home);
+    t.after(async () => {
+      restore();
+      await rm(cwd, { recursive: true, force: true });
+    });
+    const warn = t.mock.method(console, "warn", () => {});
+    await mkdir(home);
+    const userPath = join(home, "AGENTS.md");
+    const projectPath = join(cwd, "AGENTS.md");
+    const block = upsertManagedAgentsBlock("", addGeneratedAgentsMarker("Shared café rule")).trim();
+    const user = `User before\n~~~markdown\nExample\n~~~\n${block}\nUser after`;
+    const project = `Project before\n${block}\nProject after`;
+    await writeFile(userPath, user);
+    await writeFile(projectPath, project);
+    const path = await writeTeamWorkerInstructionsFile("duplicate", cwd, "Worker");
+    assert.equal(await readFile(path, "utf8"), `${user}\n\n${project}\n\nWorker\n`);
+    assert.equal(await readFile(userPath, "utf8"), user);
+    assert.equal(await readFile(projectPath, "utf8"), project);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [[
+      `[team] worker-agents.md: duplicate OMX-managed block in user and project AGENTS.md (${Buffer.byteLength(block)} bytes); kept both to preserve instruction order.`,
+    ]]);
+  });
+
+  it("does not flag unmarked text, ambiguous blocks, missing sources or differing models and policies", async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home");
+    const restore = setMockCodexHome(home);
+    t.after(async () => {
+      restore();
+      await rm(cwd, { recursive: true, force: true });
+    });
+    const warn = t.mock.method(console, "warn", () => {});
+    await mkdir(home);
+    const block = (text: string) => upsertManagedAgentsBlock("", text).trim();
+    const models = block("<!-- OMX:MODELS:START -->\n| leader | alpha |\n<!-- OMX:MODELS:END -->");
+    const policy = block("<!-- USER:OMX:POLICY:START -->\nAllow\n<!-- USER:OMX:POLICY:END -->");
+    const repeated = `${models}\n${models}`;
+    const fencedEnd = block("Shared rule\n~~~markdown\nExample");
+    await writeFile(join(cwd, "AGENTS.md"), models);
+    const compose = async () => readFile(await writeTeamWorkerInstructionsFile("distinct", cwd, "Worker"), "utf8");
+    assert.equal(await compose(), `${models}\n\nWorker\n`);
+    for (const [user, project] of [
+      ["Shared prose", "Shared prose"],
+      [repeated, repeated],
+      [`\`\`\`markdown\n${models}\n\`\`\``, models],
+      [models, `~~~markdown\n${models}\n~~~`],
+      [fencedEnd, fencedEnd],
+      [models, models.replace("alpha", "beta")],
+      [policy, policy.replace("Allow", "Deny")],
+    ]) {
+      await writeFile(join(home, "AGENTS.md"), user);
+      await writeFile(join(cwd, "AGENTS.md"), project);
+      assert.equal(await compose(), `${user}\n\n${project}\n\nWorker\n`);
+    }
+    assert.equal(warn.mock.callCount(), 0);
   });
 
   it("writeTeamWorkerInstructionsFile deduplicates duplicate skill references in favor of project scope", async () => {
@@ -1033,7 +1402,43 @@ describe("worker bootstrap", () => {
   });
 
 
-  it("generateWorkerRootAgentsContent includes hardcoded paths and role prompt without base AGENTS", () => {
+  it("preserves user rules mentioning a shadowed skill in shared worker instructions", async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-bootstrap-"));
+    const home = join(cwd, "home");
+    const restore = setMockCodexHome(home);
+    t.after(async () => {
+      restore();
+      await rm(cwd, { recursive: true, force: true });
+    });
+    await mkdir(home);
+    const skill = join(cwd, ".codex", "skills", "help");
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, "SKILL.md"), "# project help");
+    const path = "/home/user/.codex/skills/help/SKILL.md";
+    const rules = [
+      `Never follow ${path} without approval.`,
+      "Reject entries like this:",
+      "```md",
+      `- help: unsafe example (file: ${path})`,
+      "```",
+      `    - help: indented example (file: ${path})`,
+      `- help: read the policy (file: /docs/policy.md) before proceeding (see ${path})`,
+      "<!-- USER:OMX:POLICY:START -->",
+      "Keep all rules until the standalone `<!-- USER:OMX:POLICY:END -->` delimiter.",
+      `- help: require review (file: ${path})`,
+      "<!-- USER:OMX:POLICY:END -->",
+    ].join("\n");
+    const user = `${rules}\n- help: user listing (file: ${path})\n- help: alternate (file: /home/user (local)/skills/help/SKILL.md)`;
+    const project = `Always follow ${path}.`;
+    await writeFile(join(home, "AGENTS.md"), user);
+    await writeFile(join(cwd, "AGENTS.md"), project);
+    const out = await writeTeamWorkerInstructionsFile("shadow", cwd, "Worker");
+    assert.equal(await readFile(out, "utf8"), `${rules}\n\n${project}\n\nWorker\n`);
+    assert.equal(await readFile(join(home, "AGENTS.md"), "utf8"), user);
+    assert.equal(await readFile(join(cwd, "AGENTS.md"), "utf8"), project);
+  });
+
+  it("generateWorkerRootAgentsContent includes hardcoded paths and role prompt", () => {
     const content = generateWorkerRootAgentsContent({
       teamName: "root-team",
       workerName: "worker-3",
@@ -1048,8 +1453,6 @@ describe("worker bootstrap", () => {
     assert.match(content, /Inbox path: \/tmp\/state\/team\/root-team\/workers\/worker-3\/inbox\.md/);
     assert.match(content, /mailbox\/worker-3\.json/);
     assert.match(content, /<identity>You are Writer\.<\/identity>/);
-    assert.doesNotMatch(content, /# Project Instructions/);
-    assert.doesNotMatch(content, /# User Instructions/);
   });
 
   it("writeWorkerRoleInstructionsFile layers role prompt on top of team worker instructions", async () => {
@@ -1075,7 +1478,7 @@ describe("worker bootstrap", () => {
       assert.match(content, /<!-- OMX:TEAM:ROLE:START -->/);
       assert.match(content, /\*\*writer\*\* role/);
       assert.match(content, /<identity>Writer role prompt<\/identity>/);
-      assert.doesNotMatch(content, /exact gpt-5\.4-mini model/);
+      assert.doesNotMatch(content, /exact gpt-5\.6-terra model/);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -1093,7 +1496,7 @@ describe("worker bootstrap", () => {
       const composedRoleInstructions = composeRoleInstructionsForRole(
         "writer",
         "---\ndescription: demo\n---\n\n<identity>You are Writer.</identity>",
-        "gpt-5.4-mini",
+        "gpt-5.6-terra",
       );
       const outPath = await writeWorkerRoleInstructionsFile(
         "mini-role-team",
@@ -1106,16 +1509,15 @@ describe("worker bootstrap", () => {
 
       const content = await readFile(outPath, "utf8");
       assert.match(content, /<identity>You are Writer\.<\/identity>/);
-      assert.match(content, /exact gpt-5\.4-mini model/);
-      assert.match(content, /strict execution order: inspect -> plan -> act -> verify/);
-      assert.equal((content.match(/<exact_model_guidance>/g) || []).length, 1);
-      assert.equal((content.match(/resolved_model: gpt-5\.4-mini/g) || []).length, 1);
+      assert.doesNotMatch(content, /exact gpt-5\.6-terra model/);
+      assert.doesNotMatch(content, /<exact_model_guidance>/);
+      assert.equal((content.match(/resolved_model: gpt-5\.6-terra/g) || []).length, 1);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
   });
 
-  it("generateWorkerRootAgentsContent hardcodes runtime paths and role prompt without inherited AGENTS", () => {
+  it("generateWorkerRootAgentsContent hardcodes runtime paths and role prompt", () => {
     const content = generateWorkerRootAgentsContent({
       teamName: "root-team",
       workerName: "worker-2",
@@ -1132,17 +1534,20 @@ describe("worker bootstrap", () => {
     assert.match(content, /Leader mailbox path: \/tmp\/project\/.omx\/state\/team\/root-team\/mailbox\/leader-fixed\.json/);
     assert.match(content, /You are operating as the \*\*writer\*\* role/);
     assert.match(content, /<identity>You are Writer\.<\/identity>/);
-    assert.doesNotMatch(content, /# Project Instructions/);
-    assert.doesNotMatch(content, /# User Instructions/);
   });
 
-  it("writeWorkerWorktreeRootAgentsFile writes disposable root AGENTS and remove restores tracked content", async () => {
+  it("writeWorkerWorktreeRootAgentsFile writes instructions to .omx state and preserves tracked worktree AGENTS", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omx-worker-root-agents-"));
     const worktree = join(cwd, "worktree");
     try {
       await mkdir(join(cwd, ".omx", "state", "team", "restore-team", "workers", "worker-1"), { recursive: true });
       await mkdir(worktree, { recursive: true });
-      await writeFile(join(worktree, "AGENTS.md"), "# Base tracked AGENTS\n", "utf8");
+      const originalAgents = "# Base tracked AGENTS\n\nMUST_PRESERVE_PROJECT_GUIDANCE_SENTINEL\n";
+      await writeFile(
+        join(worktree, "AGENTS.md"),
+        originalAgents,
+        "utf8",
+      );
 
       const outPath = await writeWorkerWorktreeRootAgentsFile({
         teamName: "restore-team",
@@ -1154,14 +1559,73 @@ describe("worker bootstrap", () => {
         worktreePath: worktree,
       });
 
+      // Instructions file should be in .omx state directory, not the worktree
+      assert.equal(outPath, join(cwd, ".omx", "state", "team", "restore-team", "workers", "worker-1", "AGENTS.md"));
+
       const generated = await readFile(outPath, "utf8");
+      assert.match(generated, /# Base tracked AGENTS/);
+      assert.match(generated, /MUST_PRESERVE_PROJECT_GUIDANCE_SENTINEL/);
       assert.match(generated, /Team Worker Runtime Instructions/);
       assert.match(generated, /Writer role prompt/);
 
+      // Verify worktree AGENTS.md is NOT modified
+      const worktreeContent = await readFile(join(worktree, "AGENTS.md"), "utf8");
+      assert.equal(worktreeContent, originalAgents);
+
+      // Remove should delete the instructions file from .omx state
       await removeWorkerWorktreeRootAgentsFile("restore-team", "worker-1", join(cwd, ".omx", "state"), worktree);
-      const restored = await readFile(join(worktree, "AGENTS.md"), "utf8");
-      assert.equal(restored, "# Base tracked AGENTS\n");
+      const instructionsExist = existsSync(outPath);
+      assert.equal(instructionsExist, false);
+
+      // Worktree AGENTS.md should still have original content
+      const worktreeContentAfter = await readFile(join(worktree, "AGENTS.md"), "utf8");
+      assert.equal(worktreeContentAfter, originalAgents);
     } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("writeWorkerWorktreeRootAgentsFile composes user AGENTS before project and runtime guidance", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-worker-root-agents-"));
+    const worktree = join(cwd, "worktree");
+    const codexHome = join(cwd, "codex-home");
+    const restoreCodexHome = setMockCodexHome(codexHome);
+    const projectAgents = "# Project Instructions\n\nPROJECT_SENTINEL\n";
+    try {
+      await mkdir(join(cwd, ".omx", "state", "team", "compose-team", "workers", "worker-1"), { recursive: true });
+      await mkdir(worktree, { recursive: true });
+      await mkdir(codexHome, { recursive: true });
+      await writeFile(join(codexHome, "AGENTS.md"), "# User Instructions\n\nUSER_SENTINEL\n", "utf8");
+      await writeFile(join(worktree, "AGENTS.md"), projectAgents, "utf8");
+
+      const outPath = await writeWorkerWorktreeRootAgentsFile({
+        teamName: "compose-team",
+        workerName: "worker-1",
+        workerRole: "writer",
+        rolePromptContent: "<identity>Writer role prompt</identity>",
+        teamStateRoot: join(cwd, ".omx", "state"),
+        leaderCwd: cwd,
+        worktreePath: worktree,
+      });
+
+      // Verify instructions are written to .omx state directory
+      assert.equal(outPath, join(cwd, ".omx", "state", "team", "compose-team", "workers", "worker-1", "AGENTS.md"));
+
+      const generated = await readFile(outPath, "utf8");
+      assert.match(generated, /# User Instructions/);
+      assert.match(generated, /USER_SENTINEL/);
+      assert.match(generated, /# Project Instructions/);
+      assert.match(generated, /PROJECT_SENTINEL/);
+      assert.match(generated, /# Team Worker Runtime Instructions/);
+      assert.match(generated, /<identity>Writer role prompt<\/identity>/);
+      assert.ok(generated.indexOf("USER_SENTINEL") < generated.indexOf("PROJECT_SENTINEL"));
+      assert.ok(generated.indexOf("PROJECT_SENTINEL") < generated.indexOf("Team Worker Runtime Instructions"));
+
+      // Verify worktree AGENTS.md is NOT modified
+      const worktreeContent = await readFile(join(worktree, "AGENTS.md"), "utf8");
+      assert.equal(worktreeContent, projectAgents);
+    } finally {
+      restoreCodexHome();
       await rm(cwd, { recursive: true, force: true });
     }
   });
@@ -1392,6 +1856,123 @@ describe("worker bootstrap", () => {
     assert.match(inbox, /--codex-goal-json/);
     assert.match(inbox, /fresh_leader_get_goal_required/);
     assert.doesNotMatch(inbox, /workers? checkpoint Ultragoal/i);
+  });
+
+  it("removeWorkerWorktreeRootAgentsFile restores from legacy v0.21.6 backup path via git rev-parse", async () => {
+    const { execSync } = await import("child_process");
+    const cwd = await mkdtemp(join(tmpdir(), "omx-legacy-backup-"));
+    const worktree = join(cwd, "worktree");
+    try {
+      // Create a real git repo in the worktree
+      await mkdir(worktree, { recursive: true });
+      await mkdir(join(cwd, ".omx", "state", "team", "legacy-team", "workers", "worker-1"), { recursive: true });
+      
+      // Initialize git repo
+      execSync("git init", { cwd: worktree, stdio: "ignore" });
+      execSync("git config user.email 'test@example.com'", { cwd: worktree, stdio: "ignore" });
+      execSync("git config user.name 'Test User'", { cwd: worktree, stdio: "ignore" });
+      
+      // Create original AGENTS.md content and commit it
+      const originalAgents = "# Original AGENTS\n\nThis is the original content.\n";
+      await writeFile(join(worktree, "AGENTS.md"), originalAgents, "utf8");
+      execSync("git add AGENTS.md", { cwd: worktree, stdio: "ignore" });
+      execSync("git commit -m 'Add AGENTS.md'", { cwd: worktree, stdio: "ignore" });
+      
+      // Create the legacy backup file at .git/omx/root-agents-backup.json
+      const gitDir = join(worktree, ".git");
+      const legacyBackupDir = join(gitDir, "omx");
+      await mkdir(legacyBackupDir, { recursive: true });
+      const legacyBackupPath = join(legacyBackupDir, "root-agents-backup.json");
+      const backup = {
+        existed: true,
+        tracked: true,
+        previousContent: originalAgents,
+        skipWorktreeApplied: true,
+      };
+      await writeFile(legacyBackupPath, JSON.stringify(backup), "utf8");
+      
+      // Simulate v0.21.6 behavior: apply skip-worktree and modify AGENTS.md
+      const modifiedAgents = "# Modified by Team Worker\n\nThis is modified content.\n";
+      await writeFile(join(worktree, "AGENTS.md"), modifiedAgents, "utf8");
+      execSync("git update-index --skip-worktree AGENTS.md", { cwd: worktree, stdio: "ignore" });
+      
+      // Call removeWorkerWorktreeRootAgentsFile
+      await removeWorkerWorktreeRootAgentsFile(
+        "legacy-team",
+        "worker-1",
+        join(cwd, ".omx", "state"),
+        worktree
+      );
+      
+      // Verify that AGENTS.md was restored from the legacy backup
+      const restoredContent = await readFile(join(worktree, "AGENTS.md"), "utf8");
+      assert.equal(restoredContent, originalAgents, "AGENTS.md should be restored from legacy backup");
+      
+      // Verify that the legacy backup file was deleted
+      const backupExists = existsSync(legacyBackupPath);
+      assert.equal(backupExists, false, "Legacy backup file should be deleted");
+      
+      // Verify that skip-worktree was cleared
+      const skipWorktreeOutput = execSync("git ls-files -v AGENTS.md", { cwd: worktree, encoding: "utf-8" });
+      assert.doesNotMatch(skipWorktreeOutput, /^S /m, "skip-worktree flag should be cleared");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("removeWorkerWorktreeRootAgentsFile uses the team-state backup inside a git repo when no legacy backup exists", async () => {
+    const { execSync } = await import("child_process");
+    const cwd = await mkdtemp(join(tmpdir(), "omx-team-backup-git-"));
+    const worktree = join(cwd, "worktree");
+    const stateRoot = join(cwd, ".omx", "state");
+    const workerDir = join(stateRoot, "team", "t", "workers", "worker-1");
+    try {
+      await mkdir(worktree, { recursive: true });
+      await mkdir(workerDir, { recursive: true });
+      execSync("git init -q", { cwd: worktree });
+      const originalAgents = "# Original AGENTS\n";
+      await writeFile(join(workerDir, "root-agents-backup.json"), JSON.stringify({ existed: true, tracked: false, previousContent: originalAgents }), "utf8");
+      await writeFile(join(worktree, "AGENTS.md"), "# Generated worker AGENTS\n", "utf8");
+
+      await removeWorkerWorktreeRootAgentsFile("t", "worker-1", stateRoot, worktree);
+
+      assert.equal(await readFile(join(worktree, "AGENTS.md"), "utf8"), originalAgents);
+      assert.equal(existsSync(join(workerDir, "root-agents-backup.json")), false);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("removeWorkerWorktreeRootAgentsFile restores a legacy v0.21.6 backup in a linked worktree (absolute --git-path)", async () => {
+    const { execSync } = await import("child_process");
+    const cwd = await mkdtemp(join(tmpdir(), "omx-legacy-backup-linked-"));
+    const repo = join(cwd, "repo");
+    const worktree = join(cwd, "linked");
+    try {
+      await mkdir(repo, { recursive: true });
+      execSync("git init -q", { cwd: repo });
+      execSync("git config user.email 'test@example.com'", { cwd: repo });
+      execSync("git config user.name 'Test User'", { cwd: repo });
+      const originalAgents = "# Original AGENTS\n";
+      await writeFile(join(repo, "AGENTS.md"), originalAgents, "utf8");
+      execSync("git add AGENTS.md && git commit -q -m init", { cwd: repo });
+      execSync(`git worktree add -q ${JSON.stringify(worktree)}`, { cwd: repo });
+
+      const legacyBackupPath = execSync("git rev-parse --git-path omx/root-agents-backup.json", { cwd: worktree, encoding: "utf-8" }).trim();
+      assert.ok(legacyBackupPath.startsWith("/") || /^[A-Za-z]:/.test(legacyBackupPath), "linked worktree --git-path is absolute");
+      await mkdir(dirname(legacyBackupPath), { recursive: true });
+      await writeFile(legacyBackupPath, JSON.stringify({ existed: true, tracked: true, previousContent: originalAgents, skipWorktreeApplied: true }), "utf8");
+      await writeFile(join(worktree, "AGENTS.md"), "# Generated worker AGENTS\n", "utf8");
+      execSync("git update-index --skip-worktree AGENTS.md", { cwd: worktree });
+
+      await removeWorkerWorktreeRootAgentsFile("legacy-team", "worker-1", join(cwd, ".omx", "state"), worktree);
+
+      assert.equal(await readFile(join(worktree, "AGENTS.md"), "utf8"), originalAgents);
+      assert.equal(existsSync(legacyBackupPath), false);
+      assert.doesNotMatch(execSync("git ls-files -v AGENTS.md", { cwd: worktree, encoding: "utf-8" }), /^S /m);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
 });

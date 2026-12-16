@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { existsSync } from 'fs';
+import { existsSync, watch as watchDirectory, type FSWatcher } from 'fs';
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'fs/promises';
-import { spawnSync } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import { dirname, join, resolve } from 'path';
 import { homedir } from 'os';
 import { StringDecoder } from 'string_decoder';
@@ -19,15 +19,13 @@ import {
 import {
   readScopedJsonIfExists,
 } from './notify-hook/state-io.js';
-import { checkPaneReadyForTeamSendKeys } from './notify-hook/team-tmux-guard.js';
 import {
   checkWorkerPanesAlive,
   isLeaderStale,
   maybeNudgeTeamLeader,
   resolveLeaderStalenessThresholdMs,
 } from './notify-hook/team-leader-nudge.js';
-import { resolveManagedPaneFromAnchor, resolveManagedSessionPane } from './notify-hook/managed-tmux.js';
-import { DEFAULT_MARKER } from './tmux-hook-engine.js';
+import { DEFAULT_MARKER, isPaneRunningShell } from './tmux-hook-engine.js';
 import { isTerminalPhase } from './notify-hook/utils.js';
 import { isSessionStale, isSessionStateAuthoritativeForCwd, readSessionState } from '../hooks/session.js';
 import {
@@ -36,9 +34,18 @@ import {
 } from '../subagents/tracker.js';
 import { listNotifyCanonicalActiveTeams } from './notify-hook/active-team.js';
 import { sameFilePath } from '../utils/paths.js';
-import { validateSessionId } from '../mcp/state-paths.js';
+import { getBaseStateDir, validateSessionId } from '../mcp/state-paths.js';
 import { TEAM_NAME_SAFE_PATTERN } from '../team/contracts.js';
 import { shouldContinueRun } from '../runtime/run-loop.js';
+import { deliverNotifyFallback, compactNotifyFallbackDeliveries, NOTIFY_FALLBACK_LEASE_MS } from './notify-fallback-delivery.js';
+import { OMX_RALPH_PANE_OWNER_OPTION } from '../state/mode-state-context.js';
+import { readProcessStartIdentity } from '../state/process-identity.js';
+import {
+  publishWatcherPidFile,
+  removeWatcherPidFileIfUnchanged,
+  watcherProcessMatches,
+  type WatcherPidRecord,
+} from '../state/watcher-pid.js';
 
 function argValue(name: string, fallback = ''): string {
   const idx = process.argv.indexOf(name);
@@ -71,8 +78,12 @@ function normalizeValidTeamName(value: unknown): string {
 }
 
 function parsePositivePid(value: unknown): number | null {
-  const pid = Math.trunc(asNumber(value as string | number | undefined, 0));
-  return pid > 0 ? pid : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) return null;
+  const pid = Number(trimmed);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
 }
 
 function parseIsoMillis(value: string | null | undefined): number | null {
@@ -128,26 +139,43 @@ const idleMaxPollMs = Math.max(
   pollMs,
   asNumber(argValue('--idle-max-poll-ms', process.env.OMX_NOTIFY_FALLBACK_IDLE_MAX_POLL_MS || '1000'), 1000),
 );
+// Directory events are primary; this repairs missed events and date-directory changes.
+const rolloutDiscoveryIntervalMs = Math.max(
+  pollMs,
+  asNumber(argValue('--discovery-interval-ms', '60000'), 60_000),
+);
+const rolloutDiscoveryNamedEventCooldownMs = 250;
+const rolloutDiscoveryFilenameLessEventCooldownMs = 5_000;
+const trackedFileFilenameLessEventCooldownMs = 1_000;
+// File events are also primary; this catches changes if the OS watcher drops one.
+const trackedFileReconcileIntervalMs = 30_000;
+const rolloutWatcherRetryIntervalMs = 5_000;
 const parentPid = Math.trunc(asNumber(argValue('--parent-pid', String(process.ppid || 0)), process.ppid || 0));
 const startedAt = Date.now();
 const fileWindowMs = runOnce ? 15000 : 30000;
 const defaultMaxLifetimeMs = 6 * 60 * 60 * 1000;
-const maxLifetimeMs = runOnce
-  ? 0
-  : Math.max(
-    pollMs,
-    asNumber(
-      argValue('--max-lifetime-ms', process.env.OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS || String(defaultMaxLifetimeMs)),
-      defaultMaxLifetimeMs
-    )
-  );
+const requestedMaxLifetimeMs = asNumber(
+  argValue('--max-lifetime-ms', process.env.OMX_NOTIFY_FALLBACK_MAX_LIFETIME_MS || String(defaultMaxLifetimeMs)),
+  defaultMaxLifetimeMs,
+);
+const configuredMaxLifetimeMs = Number.isSafeInteger(requestedMaxLifetimeMs) && requestedMaxLifetimeMs > 0
+  ? requestedMaxLifetimeMs
+  : defaultMaxLifetimeMs;
+const maxLifetimeMs = runOnce ? 0 : Math.max(pollMs, configuredMaxLifetimeMs);
+const authorityLifetimeMs = runOnce
+  ? NOTIFY_FALLBACK_LEASE_MS
+  : Math.min(Math.max(pollMs, configuredMaxLifetimeMs), 24 * 60 * 60 * 1000);
+const authorityDeadlineAtMs = startedAt + authorityLifetimeMs;
 
 const runtimeRoot = resolve(process.env.OMX_ROOT || process.env.OMX_STATE_ROOT || cwd);
 const omxDir = join(runtimeRoot, '.omx');
 const logsDir = join(omxDir, 'logs');
 const stateDir = join(omxDir, 'state');
-const statePath = join(stateDir, 'notify-fallback-state.json');
-const pidFilePath = resolve(argValue('--pid-file', join(stateDir, 'notify-fallback.pid')));
+const watcherStateDir = getBaseStateDir(cwd);
+const statePath = join(watcherStateDir, 'notify-fallback-state.json');
+const pidFilePath = resolve(argValue('--pid-file', join(watcherStateDir, 'notify-fallback.pid')));
+const launcherManagedPidFile = process.argv.includes('--launcher-managed-pid-file');
+let standalonePidRecord: string | undefined;
 const logPath = join(logsDir, `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
 const logRotatePath = `${logPath}.1`;
 const logLockPath = `${logPath}.lock`;
@@ -187,6 +215,7 @@ interface RalphContinueSteerState {
   state_path: string;
   pane_id: string;
   pane_current_command: string;
+  pane_start_command: string;
   current_phase: string;
   subagent_session_id: string;
   active_subagent_thread_ids: string[];
@@ -195,11 +224,9 @@ interface RalphContinueSteerState {
   singleton_lock_path: string;
 }
 
-interface PidFileRecord {
-  pid: number;
+interface PidFileRecord extends WatcherPidRecord {
   parent_pid?: number;
   cwd?: string;
-  started_at?: string;
   max_lifetime_ms?: number;
   owner_token?: string;
 }
@@ -282,8 +309,47 @@ interface CycleActivitySummary {
 
 const fileState = new Map<string, WatcherFileMeta>();
 const seenTurnKeys = new Set<string>();
+let rolloutDiscoveryScanCount = 0;
+let lastRolloutDiscoveryAt: string | null = null;
+let lastRolloutDiscoveryAtMs = 0;
+let rolloutDiscoveryPending = true;
+let rolloutDiscoveryPendingAtMs = 0;
+let includeRecentRolloutEventsOnNextDiscovery = false;
+let lastTrackedFileReconcileAtMs = startedAt;
+let trackedFileCheckCount = 0;
+let rolloutDirectoryFilenameLessEventCount = 0;
+let lastFilenameLessFileCheckAtMs = 0;
+const dirtyTrackedFiles = new Set<string>();
+const knownRolloutPaths = new Set<string>();
+const newRolloutPaths = new Set<string>();
+const filenameLessDirtyDirectories = new Set<string>();
+const rolloutDirectoryWatchers = new Map<string, FSWatcher>();
+const rolloutDirectoryWatchErrors = new Map<string, string>();
+let rolloutDirectoryWatcherRetryAtMs = 0;
 let stopping = false;
 let shutdownPromise: Promise<void> | null = null;
+let activeNotifyHookChild: ChildProcess | null = null;
+let activeNotifyHookClose: Promise<{ status: number | null; signal: string | null }> | null = null;
+let activeNotifyHookTermination: Promise<boolean> | null = null;
+let activeDeliveryPromise: Promise<unknown> | null = null;
+async function terminateActiveNotifyHookChild(): Promise<boolean> {
+  if (activeNotifyHookTermination) return activeNotifyHookTermination;
+  const child = activeNotifyHookChild;
+  const close = activeNotifyHookClose;
+  if (!child || !close) return true;
+  activeNotifyHookTermination = (async () => {
+    child.kill('SIGTERM');
+    const termResult = await Promise.race([close.then(() => true), sleep(1_000).then(() => false)]);
+    if (termResult) return true;
+    child.kill('SIGKILL');
+    return Promise.race([close.then(() => true), sleep(2_000).then(() => false)]);
+  })();
+  try {
+    return await activeNotifyHookTermination;
+  } finally {
+    activeNotifyHookTermination = null;
+  }
+}
 const dispatchTickMax = Math.max(1, asNumber(argValue('--dispatch-max-per-tick', '5'), 5));
 let dispatchDrainRuns = 0;
 let lastDispatchDrain: DispatchDrainState = {
@@ -314,6 +380,7 @@ let lastRalphContinueSteer: RalphContinueSteerState = {
   state_path: '',
   pane_id: '',
   pane_current_command: '',
+  pane_start_command: '',
   current_phase: '',
   subagent_session_id: '',
   active_subagent_thread_ids: [],
@@ -338,6 +405,9 @@ const AUTO_NUDGE_STALL_MS = Math.max(
   pollMs,
   asNumber(process.env.OMX_NOTIFY_FALLBACK_AUTO_NUDGE_STALL_MS || '5000', 5000),
 );
+// A declined turn is re-checked after this long: pane readiness and nudge TTL are transient.
+const AUTO_NUDGE_TURN_RECHECK_MS = 60_000;
+let evaluatedAutoNudgeTurn: { key: string; reason: string; at: number } | null = null;
 let lastFallbackAutoNudge: FallbackAutoNudgeState = {
   enabled: true,
   stall_ms: AUTO_NUDGE_STALL_MS,
@@ -478,6 +548,7 @@ function normalizeRalphContinueSteerState(raw: Record<string, unknown> | null | 
     state_path: safeString(raw.state_path),
     pane_id: safeString(raw.pane_id),
     pane_current_command: safeString(raw.pane_current_command),
+    pane_start_command: safeString(raw.pane_start_command),
     current_phase: safeString(raw.current_phase),
     subagent_session_id: safeString(raw.subagent_session_id),
     active_subagent_thread_ids: Array.isArray(raw.active_subagent_thread_ids)
@@ -745,25 +816,64 @@ async function resolveActiveTeamState(): Promise<ActiveTeamResult> {
   };
 }
 
-async function emitRalphContinueSteer(paneId: string, message: string): Promise<void> {
+interface RalphContinuePaneBinding {
+  paneId: string;
+  panePid: number;
+  sessionName: string;
+  sessionId: string;
+  windowId: string;
+  paneOwnerId: string;
+  paneCurrentCommand: string;
+  paneStartCommand: string;
+}
+
+function isSafeRalphAuthorityValue(value: string): boolean {
+  return /^[A-Za-z0-9_./:+@%=-]+(?: [A-Za-z0-9_./:+@%=-]+)*$/.test(value);
+}
+
+function parseRalphContinuePaneBinding(state: Record<string, unknown> | null): RalphContinuePaneBinding | null {
+  const paneId = safeString(state?.tmux_pane_id).trim();
+  const panePid = parsePositivePid(state?.tmux_pane_pid);
+  const sessionName = safeString(state?.tmux_session_name).trim();
+  const sessionId = safeString(state?.tmux_session_id).trim();
+  const windowId = safeString(state?.tmux_window_id).trim();
+  const paneOwnerId = safeString(state?.tmux_pane_owner_id).trim();
+  const paneCurrentCommand = safeString(state?.tmux_pane_current_command).trim();
+  const paneStartCommand = safeString(state?.tmux_pane_start_command).trim();
+  if (!/^%[0-9]+$/.test(paneId) || panePid === null || !sessionName || !/^\$[0-9]+$/.test(sessionId)
+    || !/^@[0-9]+$/.test(windowId) || !paneOwnerId) return null;
+  if (!isSafeRalphAuthorityValue(sessionName) || !isSafeRalphAuthorityValue(paneOwnerId)
+    || !isSafeRalphAuthorityValue(paneCurrentCommand) || !isSafeRalphAuthorityValue(paneStartCommand)
+    || isPaneRunningShell(paneCurrentCommand)) return null;
+  if (paneOwnerId.startsWith('team:')) return null;
+  return { paneId, panePid, sessionName, sessionId, windowId, paneOwnerId, paneCurrentCommand, paneStartCommand };
+}
+
+function ralphInputAuthorityCondition(binding: RalphContinuePaneBinding): string {
+  return `#{&&:#{==:#{pane_id},${binding.paneId}},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},${binding.panePid}},#{&&:#{==:#{session_name},${binding.sessionName}},#{&&:#{==:#{session_id},${binding.sessionId}},#{&&:#{==:#{window_id},${binding.windowId}},#{&&:#{==:#{${OMX_RALPH_PANE_OWNER_OPTION}},${binding.paneOwnerId}},#{&&:#{==:#{pane_current_command},${binding.paneCurrentCommand}},#{==:#{pane_start_command},${binding.paneStartCommand}}}}}}}}}`;
+}
+
+async function emitRalphContinueSteer(binding: RalphContinuePaneBinding, message: string): Promise<void> {
   const markedText = `${message} ${DEFAULT_MARKER}`;
-  await new Promise<void>((resolve) => {
-    const { result: typed } = spawnPlatformCommandSync('tmux', ['send-keys', '-t', paneId, '-l', markedText], { encoding: 'utf-8' });
-    if (typed.error) throw new Error(typed.error.message);
-    if (typed.status !== 0) throw new Error((typed.stderr || typed.stdout || '').trim() || 'tmux send-keys failed');
-    setTimeout(resolve, 100);
-  });
-  await new Promise<void>((resolve) => {
-    const { result: submitA } = spawnPlatformCommandSync('tmux', ['send-keys', '-t', paneId, 'C-m'], { encoding: 'utf-8' });
-    if (submitA.error) throw new Error(submitA.error.message);
-    if (submitA.status !== 0) throw new Error((submitA.stderr || submitA.stdout || '').trim() || 'tmux send-keys C-m failed');
-    setTimeout(resolve, 100);
-  });
-  const { result: submitB } = spawnPlatformCommandSync('tmux', ['send-keys', '-t', paneId, 'C-m'], { encoding: 'utf-8' });
-  if (submitB.error) throw new Error(submitB.error.message);
-  if (submitB.status !== 0) {
-    throw new Error((submitB.stderr || submitB.stdout || '').trim() || 'tmux send-keys C-m failed');
-  }
+  const sendKeys = (args: string[], failure: string): void => {
+    const receipt = `__omx_ralph_input_${Math.random().toString(36).slice(2)}__`;
+    const success = `${args.map((arg) => `'${arg.replace(/'/g, "'\\\"'\\\"'")}'`).join(' ')} \\; display-message -p ${receipt}`;
+    const denied = 'display-message -p __omx_ralph_input_denied__';
+    const { result } = spawnPlatformCommandSync(
+      'tmux',
+      ['if-shell', '-F', '-t', binding.paneId, ralphInputAuthorityCondition(binding), success, denied],
+      { encoding: 'utf-8' },
+    );
+    if (result.error) throw new Error(result.error.message);
+    if (result.status !== 0 || safeString(result.stdout).trim() !== receipt) {
+      throw new Error((result.stderr || result.stdout || '').trim() || failure);
+    }
+  };
+  sendKeys(['send-keys', '-t', binding.paneId, '-l', markedText], 'tmux send-keys failed');
+  await sleep(100);
+  sendKeys(['send-keys', '-t', binding.paneId, 'C-m'], 'tmux send-keys C-m failed');
+  await sleep(100);
+  sendKeys(['send-keys', '-t', binding.paneId, 'C-m'], 'tmux send-keys C-m failed');
 }
 
 async function readRalphSteerTimestamp(): Promise<string> {
@@ -912,8 +1022,7 @@ function shouldSkipRalphContinue(now: number, candidateIso: string): { skip: boo
   };
 }
 
-async function readPidFileRecord(path: string): Promise<PidFileRecord | null> {
-  const raw = await readFile(path, 'utf-8').catch(() => '');
+function parsePidFileRecord(raw: string): PidFileRecord | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
@@ -925,6 +1034,8 @@ async function readPidFileRecord(path: string): Promise<PidFileRecord | null> {
       parent_pid: parsePositivePid(parsed.parent_pid) ?? undefined,
       cwd: safeString(parsed.cwd) || undefined,
       started_at: safeString(parsed.started_at) || undefined,
+      launch_lineage_token: safeString(parsed.launch_lineage_token) || undefined,
+      process_start_identity: safeString(parsed.process_start_identity) || undefined,
       max_lifetime_ms: asNumber(parsed.max_lifetime_ms as string | number | undefined, 0) || undefined,
       owner_token: safeString(parsed.owner_token) || undefined,
     };
@@ -932,6 +1043,10 @@ async function readPidFileRecord(path: string): Promise<PidFileRecord | null> {
     const pid = parsePositivePid(trimmed);
     return pid === null ? null : { pid };
   }
+}
+
+async function readPidFileRecord(path: string): Promise<PidFileRecord | null> {
+  return parsePidFileRecord(await readFile(path, 'utf-8').catch(() => ''));
 }
 
 function createAuthorityBackoffState(
@@ -1036,102 +1151,6 @@ async function resolveAuthorityPrimaryWatcherHealth(now = Date.now()): Promise<A
   };
 }
 
-async function writePidFileRecord(): Promise<void> {
-  const nextRecord: PidFileRecord = {
-    pid: process.pid,
-    parent_pid: parentPid,
-    cwd,
-    started_at: new Date(startedAt).toISOString(),
-    max_lifetime_ms: maxLifetimeMs,
-    owner_token: watcherOwnerToken,
-  };
-  await writeFile(pidFilePath, JSON.stringify(nextRecord, null, 2)).catch(() => {});
-}
-
-async function buildWatcherManagedPayload(): Promise<Record<string, string> | null> {
-  const session = await readSessionState(cwd).catch(() => null);
-  const sessionId = safeString(session?.session_id).trim();
-  if (!sessionId || !session || isSessionStale(session)) return null;
-  return { session_id: sessionId };
-}
-
-async function persistReboundRalphPaneState(
-  statePath: string,
-  state: Record<string, unknown> | null,
-  paneId: string,
-  nowIso: string,
-): Promise<Record<string, unknown>> {
-  const latestState = await readFile(statePath, 'utf-8')
-    .then((content) => JSON.parse(content) as Record<string, unknown>)
-    .catch(() => null);
-  const nextState = {
-    ...((latestState && typeof latestState === 'object') ? latestState : (state || {})),
-    tmux_pane_id: paneId,
-    tmux_pane_set_at: nowIso,
-  };
-  const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
-  await writeFile(tmpPath, JSON.stringify(nextState, null, 2));
-  try {
-    await rename(tmpPath, statePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => {});
-    throw error;
-  }
-  return nextState;
-}
-
-async function resolveRalphContinuePaneTarget(
-  activeRalph: ActiveModeResult,
-  nowIso: string,
-): Promise<{ paneId: string; state: Record<string, unknown> | null; reboundFrom: string }> {
-  const currentState = activeRalph.state && typeof activeRalph.state === 'object'
-    ? activeRalph.state as Record<string, unknown>
-    : null;
-  const anchorPaneId = safeString(currentState?.tmux_pane_id).trim();
-  if (!anchorPaneId) {
-    return {
-      paneId: '',
-      state: currentState,
-      reboundFrom: '',
-    };
-  }
-
-  const managedPayload = await buildWatcherManagedPayload();
-  if (!managedPayload) {
-    return {
-      paneId: anchorPaneId,
-      state: currentState,
-      reboundFrom: '',
-    };
-  }
-
-  let resolvedPaneId = await resolveManagedPaneFromAnchor(anchorPaneId, cwd, managedPayload, { allowTeamWorker: false });
-  if (!resolvedPaneId) {
-    resolvedPaneId = await resolveManagedSessionPane(cwd, managedPayload);
-  }
-  if (!resolvedPaneId) {
-    return {
-      paneId: '',
-      state: currentState,
-      reboundFrom: '',
-    };
-  }
-  if (resolvedPaneId === anchorPaneId) {
-    return {
-      paneId: resolvedPaneId,
-      state: currentState,
-      reboundFrom: '',
-    };
-  }
-
-  const updatedState = await persistReboundRalphPaneState(activeRalph.path, currentState, resolvedPaneId, nowIso);
-  return {
-    paneId: resolvedPaneId,
-    state: updatedState,
-    reboundFrom: anchorPaneId,
-  };
-}
-
 async function runRalphContinueSteerTick(): Promise<void> {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
@@ -1147,6 +1166,7 @@ async function runRalphContinueSteerTick(): Promise<void> {
     state_path: activeRalph.path,
     pane_id: activePaneId,
     pane_current_command: '',
+    pane_start_command: '',
     subagent_session_id: safeString(activeRalph.state?.owner_codex_session_id).trim(),
     active_subagent_thread_ids: [],
     shared_timestamp_path: ralphSteerTimestampPath,
@@ -1191,24 +1211,16 @@ async function runRalphContinueSteerTick(): Promise<void> {
       return { sent: false, skipped: true };
     }
 
-    const resolvedPane = await resolveRalphContinuePaneTarget(activeRalph, nowIso);
-    activeRalph.state = resolvedPane.state;
-    const paneId = resolvedPane.paneId;
-    if (!paneId) {
-      lastRalphContinueSteer.last_reason = 'pane_missing';
+    const binding = parseRalphContinuePaneBinding(activeRalph.state);
+    if (!binding) {
+      lastRalphContinueSteer.last_reason = 'pane_binding_missing';
       lastRalphContinueSteer.pane_id = '';
       return { sent: false, skipped: true };
     }
-
-    const paneGuard = await checkPaneReadyForTeamSendKeys(paneId);
-    lastRalphContinueSteer.pane_id = paneId;
-    lastRalphContinueSteer.pane_current_command = paneGuard.paneCurrentCommand || '';
-    if (!paneGuard.ok) {
-      lastRalphContinueSteer.last_reason = paneGuard.reason || 'pane_guard_blocked';
-      return { sent: false, skipped: true };
-    }
-
-    await emitRalphContinueSteer(paneId, RALPH_CONTINUE_TEXT);
+    lastRalphContinueSteer.pane_id = binding.paneId;
+    lastRalphContinueSteer.pane_current_command = binding.paneCurrentCommand;
+    lastRalphContinueSteer.pane_start_command = binding.paneStartCommand;
+    await emitRalphContinueSteer(binding, RALPH_CONTINUE_TEXT);
     await writeRalphSteerTimestamp(nowIso);
     lastRalphContinueSteer.last_sent_at = nowIso;
     lastRalphContinueSteer.shared_last_sent_at = nowIso;
@@ -1217,8 +1229,7 @@ async function runRalphContinueSteerTick(): Promise<void> {
     await eventLog({
       type: 'ralph_continue_steer',
       reason: 'sent',
-      pane_id: paneId,
-      rebound_from: resolvedPane.reboundFrom || null,
+      pane_id: binding.paneId,
       state_path: activeRalph.path,
       current_phase: safeString(activeRalph.state?.current_phase) || null,
       cadence_ms: RALPH_CONTINUE_CADENCE_MS,
@@ -1254,18 +1265,27 @@ async function runRalphWatcherBehaviorTick(): Promise<void> {
   }
 }
 
-async function registerPidFile(): Promise<void> {
-  if (runOnce) return;
+async function registerPidFile(): Promise<boolean> {
+  // The launcher publishes and removes the record for a bound watcher.
+  if (runOnce || launcherManagedPidFile) return true;
   await mkdir(dirname(pidFilePath), { recursive: true }).catch(() => {});
 
-  const existingRecord = await readPidFileRecord(pidFilePath).catch(() => null);
-  const existingPid = existingRecord?.pid ?? null;
-  if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+  const previous = await readFile(pidFilePath, 'utf-8').catch(() => null);
+  const existingRecord = parsePidFileRecord(previous ?? '');
+  const observedBirth = existingRecord?.process_start_identity
+    ? await readProcessStartIdentity(existingRecord.pid)
+    : null;
+  const matchesBirth = observedBirth !== null && observedBirth === existingRecord?.process_start_identity;
+  if (existingRecord?.launch_lineage_token) {
+    // Standalone launches leave live or unobservable bound watchers to their owner.
+    if (matchesBirth || (observedBirth === null && isPidAlive(existingRecord.pid))) return false;
+  } else if (existingRecord && existingRecord.pid !== process.pid && matchesBirth) {
+    const existingPid = existingRecord.pid;
     try {
       process.kill(existingPid, 'SIGTERM');
       const exitedGracefully = await waitForPidExit(existingPid);
       let forced = false;
-      if (!exitedGracefully && isPidAlive(existingPid)) {
+      if (!exitedGracefully && await watcherProcessMatches(existingRecord)) {
         forced = true;
         process.kill(existingPid, 'SIGKILL');
         await waitForPidExit(existingPid, 1000, 25);
@@ -1286,15 +1306,34 @@ async function registerPidFile(): Promise<void> {
     }
   }
 
-  await writePidFileRecord();
+  const record: PidFileRecord = {
+    pid: process.pid,
+    parent_pid: parentPid,
+    cwd,
+    started_at: new Date(startedAt).toISOString(),
+    max_lifetime_ms: maxLifetimeMs,
+    owner_token: watcherOwnerToken,
+    process_start_identity: await readProcessStartIdentity(process.pid),
+  };
+  const bytes = JSON.stringify(record, null, 2);
+  try {
+    if (!publishWatcherPidFile(pidFilePath, bytes, previous)) return false;
+    standalonePidRecord = bytes;
+  } catch (error) {
+    await eventLog({ type: 'watcher_error', reason: 'pid_file_write_failed', error: String(error) });
+  }
+  return true;
 }
 
 async function removePidFileIfOwned(): Promise<void> {
-  if (runOnce) return;
-  const existingRecord = await readPidFileRecord(pidFilePath).catch(() => null);
-  if (existingRecord?.pid !== process.pid) return;
-  if (existingRecord.owner_token && existingRecord.owner_token !== watcherOwnerToken) return;
-  await unlink(pidFilePath).catch(() => {});
+  if (!standalonePidRecord) return;
+  try {
+    removeWatcherPidFileIfUnchanged(pidFilePath, standalonePidRecord);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      await eventLog({ type: 'watcher_error', reason: 'pid_file_remove_failed', error: String(error) });
+    }
+  }
 }
 
 function parentIsGone(): boolean {
@@ -1304,7 +1343,7 @@ function parentIsGone(): boolean {
 }
 
 async function writeState(extra: Record<string, unknown> = {}): Promise<void> {
-  await mkdir(stateDir, { recursive: true }).catch(() => {});
+  await mkdir(watcherStateDir, { recursive: true }).catch(() => {});
   const state = {
     pid: process.pid,
     parent_pid: parentPid,
@@ -1318,7 +1357,18 @@ async function writeState(extra: Record<string, unknown> = {}): Promise<void> {
     pid_file: runOnce ? null : pidFilePath,
     max_lifetime_ms: maxLifetimeMs,
     tracked_files: fileState.size,
+    tracked_file_checks: trackedFileCheckCount,
+    tracked_file_reconcile_interval_ms: trackedFileReconcileIntervalMs,
     seen_turns: seenTurnKeys.size,
+    rollout_discovery: {
+      interval_ms: rolloutDiscoveryIntervalMs,
+      scan_count: rolloutDiscoveryScanCount,
+      last_scan_at: lastRolloutDiscoveryAt,
+      watching_directories: rolloutDirectoryWatchers.size,
+      filename_less_events: rolloutDirectoryFilenameLessEventCount,
+      watcher_retry_interval_ms: rolloutWatcherRetryIntervalMs,
+      watcher_errors: Array.from(rolloutDirectoryWatchErrors, ([directory, error]) => ({ directory, error })),
+    },
     dispatch_drain: {
       enabled: true,
       max_per_tick: dispatchTickMax,
@@ -1417,6 +1467,17 @@ async function runFallbackAutoNudgeTick(): Promise<void> {
     return;
   }
 
+  // maybeAutoNudge probes tmux/git via ~10 child processes; re-check an unchanged hud turn at most once a minute.
+  const turnKey = `${turnCount}|${lastTurnAt}`;
+  if (
+    evaluatedAutoNudgeTurn?.key === turnKey
+    && (evaluatedAutoNudgeTurn.reason === 'already_nudged_for_signature'
+      || Date.now() - evaluatedAutoNudgeTurn.at < AUTO_NUDGE_TURN_RECHECK_MS)
+  ) {
+    lastFallbackAutoNudge.last_reason = evaluatedAutoNudgeTurn.reason;
+    return;
+  }
+
   const signature = await resolveAutoNudgeSignature(stateDir, {
     type: 'agent-turn-complete',
     cwd,
@@ -1448,6 +1509,7 @@ async function runFallbackAutoNudgeTick(): Promise<void> {
   }
 
   const beforeCount = await readAutoNudgeCount();
+  evaluatedAutoNudgeTurn = { key: turnKey, reason: 'eligible_but_not_sent', at: Date.now() };
   await maybeAutoNudge({
     cwd,
     stateDir,
@@ -1465,6 +1527,7 @@ async function runFallbackAutoNudgeTick(): Promise<void> {
   const afterCount = await readAutoNudgeCount();
 
   if (afterCount > beforeCount) {
+    evaluatedAutoNudgeTurn = { key: turnKey, reason: 'already_nudged_for_signature', at: Date.now() };
     lastFallbackAutoNudge.last_nudged_signature = signature;
     lastFallbackAutoNudge.last_nudged_at = nowIso;
     lastFallbackAutoNudge.last_reason = 'sent';
@@ -1484,7 +1547,10 @@ async function runFallbackAutoNudgeTick(): Promise<void> {
 async function requestShutdown(reason: string, signal: string | null = null): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   stopping = true;
+  closeRolloutDirectoryWatchers();
   shutdownPromise = (async () => {
+    await terminateActiveNotifyHookChild();
+    await activeDeliveryPromise?.catch(() => undefined);
     await writeState({ stop_reason: reason, stop_signal: signal, stopping: true });
     await eventLog({
       type: 'watcher_stop',
@@ -1591,13 +1657,122 @@ function sessionDirs(): string[] {
   return Array.from(new Set([today, yesterday]));
 }
 
+function markTrackedFilesInDirectoryDirty(dir: string): void {
+  for (const path of fileState.keys()) {
+    if (dirname(path) === dir) dirtyTrackedFiles.add(path);
+  }
+}
+
+function requestRolloutDiscoveryAfter(delayMs: number): void {
+  const requestedAtMs = Date.now() + delayMs;
+  if (!rolloutDiscoveryPending || rolloutDiscoveryPendingAtMs === 0) {
+    rolloutDiscoveryPendingAtMs = requestedAtMs;
+  } else {
+    rolloutDiscoveryPendingAtMs = Math.min(rolloutDiscoveryPendingAtMs, requestedAtMs);
+  }
+  rolloutDiscoveryPending = true;
+}
+
+function flushFilenameLessDirtyDirectories(now: number): boolean {
+  if (filenameLessDirtyDirectories.size === 0
+    || now - lastFilenameLessFileCheckAtMs < trackedFileFilenameLessEventCooldownMs) return false;
+  for (const dir of filenameLessDirtyDirectories) markTrackedFilesInDirectoryDirty(dir);
+  filenameLessDirtyDirectories.clear();
+  lastFilenameLessFileCheckAtMs = now;
+  return true;
+}
+
+function handleRolloutDirectoryEvent(dir: string, filename: string | Buffer | null): void {
+  const name = filename?.toString();
+  if (!name) {
+    rolloutDirectoryFilenameLessEventCount += 1;
+    includeRecentRolloutEventsOnNextDiscovery = true;
+    filenameLessDirtyDirectories.add(dir);
+    const now = Date.now();
+    flushFilenameLessDirtyDirectories(now);
+    requestRolloutDiscoveryAfter(rolloutDiscoveryFilenameLessEventCooldownMs);
+    return;
+  }
+  if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) return;
+
+  const path = join(dir, name);
+  if (fileState.has(path)) {
+    dirtyTrackedFiles.add(path);
+    return;
+  }
+  if (knownRolloutPaths.has(path)) return;
+  newRolloutPaths.add(path);
+  requestRolloutDiscoveryAfter(rolloutDiscoveryNamedEventCooldownMs);
+}
+
+function recordRolloutDirectoryWatchError(dir: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : safeString(error);
+  rolloutDirectoryWatchErrors.set(dir, (message || 'unknown watch error').slice(0, 240));
+  rolloutDirectoryWatcherRetryAtMs = Date.now() + rolloutWatcherRetryIntervalMs;
+  includeRecentRolloutEventsOnNextDiscovery = true;
+}
+
+function refreshRolloutDirectoryWatchers(): void {
+  const isInitialDiscovery = rolloutDiscoveryScanCount === 0;
+  const wantedDirs = new Set(sessionDirs());
+  const existingDirs = new Set(Array.from(wantedDirs).filter((dir) => existsSync(dir)));
+  for (const [dir, watcher] of rolloutDirectoryWatchers) {
+    if (existingDirs.has(dir)) continue;
+    watcher.close();
+    rolloutDirectoryWatchers.delete(dir);
+  }
+  for (const dir of rolloutDirectoryWatchErrors.keys()) {
+    if (!existingDirs.has(dir)) rolloutDirectoryWatchErrors.delete(dir);
+  }
+  if (rolloutDirectoryWatchErrors.size === 0) rolloutDirectoryWatcherRetryAtMs = 0;
+
+  for (const dir of existingDirs) {
+    if (rolloutDirectoryWatchers.has(dir)) continue;
+    const recovering = rolloutDirectoryWatchErrors.has(dir);
+    try {
+      const watcher = watchDirectory(dir, { persistent: false }, (_eventType, filename) => {
+        handleRolloutDirectoryEvent(dir, filename);
+      });
+      watcher.on('error', (error) => {
+        if (rolloutDirectoryWatchers.get(dir) !== watcher) return;
+        rolloutDirectoryWatchers.delete(dir);
+        watcher.close();
+        recordRolloutDirectoryWatchError(dir, error);
+        requestRolloutDiscoveryAfter(0);
+        lastTrackedFileReconcileAtMs = 0;
+      });
+      rolloutDirectoryWatchers.set(dir, watcher);
+      rolloutDirectoryWatchErrors.delete(dir);
+      if (!isInitialDiscovery) includeRecentRolloutEventsOnNextDiscovery = true;
+      if (recovering) {
+        requestRolloutDiscoveryAfter(0);
+        lastTrackedFileReconcileAtMs = 0;
+      }
+    } catch (error) {
+      recordRolloutDirectoryWatchError(dir, error);
+    }
+  }
+  if (rolloutDirectoryWatchErrors.size === 0) rolloutDirectoryWatcherRetryAtMs = 0;
+}
+
+function retryFailedRolloutDirectoryWatchersIfDue(now: number): void {
+  if (rolloutDirectoryWatchErrors.size === 0 || now < rolloutDirectoryWatcherRetryAtMs) return;
+  rolloutDirectoryWatcherRetryAtMs = now + rolloutWatcherRetryIntervalMs;
+  refreshRolloutDirectoryWatchers();
+}
+
+function closeRolloutDirectoryWatchers(): void {
+  for (const watcher of rolloutDirectoryWatchers.values()) watcher.close();
+  rolloutDirectoryWatchers.clear();
+}
+
 async function readFirstLine(path: string): Promise<string> {
   const content = await readFile(path, 'utf-8');
   const idx = content.indexOf('\n');
   return idx >= 0 ? content.slice(0, idx) : content;
 }
 
-function shouldTrackSessionMeta(line: string): string | null {
+function parseSessionMeta(line: string): { threadId: string; cwd: string } | null {
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(line) as Record<string, unknown>;
@@ -1606,12 +1781,14 @@ function shouldTrackSessionMeta(line: string): string | null {
   }
   if (!parsed || parsed.type !== 'session_meta' || !parsed.payload) return null;
   const payload = parsed.payload as Record<string, unknown>;
-  if (safeString(payload.cwd) !== cwd) return null;
   const threadId = safeString(payload.id);
-  return threadId || null;
+  if (!threadId) return null;
+  return { threadId, cwd: safeString(payload.cwd) };
 }
 
 async function discoverRolloutFiles(): Promise<string[]> {
+  rolloutDiscoveryScanCount += 1;
+  lastRolloutDiscoveryAt = new Date().toISOString();
   const discovered: string[] = [];
   for (const dir of sessionDirs()) {
     if (!existsSync(dir)) continue;
@@ -1633,10 +1810,13 @@ function turnKey(threadId: string, turnId: string): string {
   return `${threadId || 'no-thread'}|${turnId || 'no-turn'}`;
 }
 
-function buildNotifyPayload(threadId: string, turnId: string, lastMessage: string): Record<string, unknown> {
+async function buildNotifyPayload(threadId: string, turnId: string, lastMessage: string): Promise<Record<string, unknown>> {
+  const session = await readSessionState(cwd).catch(() => null);
+  const payloadSessionId = normalizeValidSessionId(session?.session_id) || threadId;
   return {
     type: 'agent-turn-complete',
     cwd,
+    session_id: payloadSessionId,
     'thread-id': threadId,
     'turn-id': turnId,
     'input-messages': ['[notify-fallback] synthesized from rollout task_complete'],
@@ -1645,25 +1825,48 @@ function buildNotifyPayload(threadId: string, turnId: string, lastMessage: strin
   };
 }
 
-async function invokeNotifyHook(payload: Record<string, unknown>, filePath: string): Promise<void> {
-  const result = spawnSync(process.execPath, [notifyScript, JSON.stringify(payload)], {
-    cwd,
-    encoding: 'utf-8',
-    env: {
-      ...process.env,
-      OMX_NOTIFY_HOOK_TRUSTED_MANAGED_CWD: cwd,
-    },
-    windowsHide: true,
-  });
-  const ok = result.status === 0;
-  await eventLog({
-    type: 'fallback_notify',
-    ok,
-    thread_id: (payload as Record<string, string>)['thread-id'],
-    turn_id: (payload as Record<string, string>)['turn-id'],
-    file: filePath,
-    reason: ok ? 'sent' : 'notify_hook_failed',
-    error: ok ? undefined : (result.stderr || result.stdout || '').trim().slice(0, 240),
+async function invokeNotifyHook(payload: Record<string, unknown>): Promise<{ spawned: boolean; childPid?: number; status?: number | null; signal?: string | null; error?: unknown; timedOut?: boolean; authorityDeadline?: boolean; terminationUnconfirmed?: boolean }> {
+  return new Promise((resolveInvoke) => {
+    let settled = false;
+    let spawned = false;
+    let timedOut = false;
+    let deadlineTimedOut = false;
+    const child = spawn(process.execPath, [notifyScript, JSON.stringify(payload)], {
+      cwd,
+      stdio: 'ignore',
+      env: { ...process.env, OMX_NOTIFY_HOOK_TRUSTED_MANAGED_CWD: cwd },
+      windowsHide: true,
+    });
+    const close = new Promise<{ status: number | null; signal: string | null }>((resolveClose) => {
+      child.once('close', (status, signal) => resolveClose({ status, signal }));
+    });
+    activeNotifyHookChild = child;
+    activeNotifyHookClose = close;
+    const finish = (result: { spawned: boolean; childPid?: number; status?: number | null; signal?: string | null; error?: unknown; timedOut?: boolean; authorityDeadline?: boolean; terminationUnconfirmed?: boolean }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hookTimeout);
+      clearTimeout(deadlineTimeout);
+      if (activeNotifyHookChild === child) {
+        activeNotifyHookChild = null;
+        activeNotifyHookClose = null;
+        activeNotifyHookTermination = null;
+      }
+      resolveInvoke(result);
+    };
+    const stopForTimeout = async (isDeadline: boolean) => {
+      if (settled) return;
+      if (isDeadline) deadlineTimedOut = true;
+      else timedOut = true;
+      const confirmed = await terminateActiveNotifyHookChild();
+      const closed = await Promise.race([close, sleep(2_000).then(() => null)]);
+      finish({ spawned: true, childPid: child.pid, status: closed?.status ?? null, signal: closed?.signal ?? null, timedOut, authorityDeadline: deadlineTimedOut, terminationUnconfirmed: !confirmed || closed === null, error: isDeadline ? new Error('authority_deadline') : new Error('hook_timeout') });
+    };
+    const hookTimeout = setTimeout(() => { void stopForTimeout(false); }, 10_000);
+    const deadlineTimeout = setTimeout(() => { void stopForTimeout(true); }, Math.max(0, authorityDeadlineAtMs - Date.now()));
+    child.once('error', (error) => finish({ spawned, childPid: child.pid, error }));
+    child.once('spawn', () => { spawned = true; });
+    void close.then(({ status, signal }) => finish({ spawned, childPid: child.pid, status, signal }));
   });
 }
 
@@ -1677,38 +1880,100 @@ async function processLine(meta: WatcherFileMeta, line: string, filePath: string
 
   if (!parsed || parsed.type !== 'event_msg' || !parsed.payload) return;
   if ((parsed.payload as Record<string, unknown>).type !== 'task_complete') return;
-
   const turnId = safeString((parsed.payload as Record<string, unknown>).turn_id);
-  if (!turnId) return;
-
   const evtTs = Date.parse(safeString(parsed.timestamp));
-  if (Number.isFinite(evtTs) && evtTs < startedAt - 3000) return;
-
   const key = turnKey(meta.threadId, turnId);
+  if (!turnId || !Number.isFinite(evtTs) || evtTs > Date.now() + 5 * 60 * 1000 || evtTs < startedAt - 3000) {
+    seenTurnKeys.add(key);
+    return;
+  }
   if (seenTurnKeys.has(key)) return;
-  seenTurnKeys.add(key);
-
-  const payload = buildNotifyPayload(
+  const payload = await buildNotifyPayload(
     meta.threadId,
     turnId,
-    safeString((parsed.payload as Record<string, unknown>).last_agent_message)
+    safeString((parsed.payload as Record<string, unknown>).last_agent_message),
   );
-  await invokeNotifyHook(payload, filePath);
+  let spawnResult: Awaited<ReturnType<typeof invokeNotifyHook>> | undefined;
+  const deliveryPromise = deliverNotifyFallback({
+    stateDir,
+    threadId: meta.threadId,
+    turnId,
+    eventTimestampMs: evtTs,
+    rolloutPath: filePath,
+    watcherMode: runOnce ? 'once' : 'persistent',
+    deadlineAtMs: authorityDeadlineAtMs,
+    stopping: () => stopping,
+    spawnHook: async () => {
+      spawnResult = await invokeNotifyHook(payload);
+      return spawnResult;
+    },
+  });
+  activeDeliveryPromise = deliveryPromise;
+  const result = await deliveryPromise.finally(() => {
+    if (activeDeliveryPromise === deliveryPromise) activeDeliveryPromise = null;
+  });
+  if (result.kind === 'retry_eligible' && !stopping && Date.now() + 250 < authorityDeadlineAtMs) {
+    await sleep(250);
+    await processLine(meta, line, filePath);
+    return;
+  }
+  seenTurnKeys.add(key);
+  if (result.kind !== 'acquired_effect') {
+    await eventLog({ type: 'fallback_notify_claim', thread_id: meta.threadId, turn_id: turnId, file: filePath, reason: 'reason' in result ? result.reason : result.kind, attempt: 'attempt' in result ? result.attempt : undefined });
+  }
+  if (spawnResult?.spawned) {
+    await eventLog({
+      type: 'fallback_notify',
+      ok: spawnResult.status === 0,
+      thread_id: meta.threadId,
+      turn_id: turnId,
+      file: filePath,
+      reason: spawnResult.status === 0 ? 'sent' : 'notify_hook_failed',
+      error: spawnResult.status === 0 ? undefined : String(spawnResult.error || '').slice(0, 240),
+    });
+  }
 }
 
-async function ensureTrackedFiles(): Promise<void> {
+async function ensureTrackedFiles(includeRecentEvents = false): Promise<void> {
   const files = await discoverRolloutFiles();
   for (const path of files) {
-    if (fileState.has(path)) continue;
+    if (fileState.has(path) || knownRolloutPaths.has(path)) continue;
     const line = await readFirstLine(path).catch(() => '');
-    const threadId = shouldTrackSessionMeta(line);
-    if (!threadId) continue;
+    const sessionMeta = parseSessionMeta(line);
+    if (!sessionMeta) continue;
     const fileStat = await stat(path).catch(() => null);
     if (!fileStat) continue;
+    knownRolloutPaths.add(path);
+    if (sessionMeta.cwd !== cwd) {
+      newRolloutPaths.delete(path);
+      continue;
+    }
     const size = fileStat.size || 0;
-    const offset = runOnce ? 0 : size;
-    fileState.set(path, { threadId, offset, size, partial: '', decoder: new StringDecoder('utf8') });
+    // Later scans may recover rollouts whose filesystem event was dropped.
+    const replayRecentEvents = runOnce
+      || includeRecentEvents
+      || rolloutDiscoveryScanCount > 1
+      || newRolloutPaths.has(path);
+    const offset = replayRecentEvents ? 0 : size;
+    fileState.set(path, { threadId: sessionMeta.threadId, offset, size, partial: '', decoder: new StringDecoder('utf8') });
+    if (replayRecentEvents) dirtyTrackedFiles.add(path);
+    newRolloutPaths.delete(path);
   }
+}
+
+async function ensureTrackedFilesWhenDue(): Promise<void> {
+  const now = Date.now();
+  if (!runOnce) retryFailedRolloutDirectoryWatchersIfDue(now);
+  const reconciliationDue = now - lastRolloutDiscoveryAtMs >= rolloutDiscoveryIntervalMs;
+  const eventScanDue = rolloutDiscoveryPending && now >= rolloutDiscoveryPendingAtMs;
+  if (!reconciliationDue && !eventScanDue) return;
+  rolloutDiscoveryPending = false;
+  rolloutDiscoveryPendingAtMs = 0;
+  lastRolloutDiscoveryAtMs = now;
+  if (!runOnce) refreshRolloutDirectoryWatchers();
+  const includeRecentEvents = includeRecentRolloutEventsOnNextDiscovery;
+  includeRecentRolloutEventsOnNextDiscovery = false;
+  await ensureTrackedFiles(includeRecentEvents);
 }
 
 function splitBufferedLines(partial: string, delta: string): { lines: string[]; partial: string } {
@@ -1752,7 +2017,16 @@ async function readFileDelta(
 
 async function pollFiles(): Promise<number> {
   let processedCount = 0;
-  for (const [path, meta] of fileState.entries()) {
+  flushFilenameLessDirtyDirectories(Date.now());
+  const reconcileDue = runOnce || Date.now() - lastTrackedFileReconcileAtMs >= trackedFileReconcileIntervalMs;
+  const pathsToCheck = reconcileDue ? new Set(fileState.keys()) : new Set(dirtyTrackedFiles);
+  if (reconcileDue && !runOnce) lastTrackedFileReconcileAtMs = Date.now();
+
+  for (const path of pathsToCheck) {
+    dirtyTrackedFiles.delete(path);
+    const meta = fileState.get(path);
+    if (!meta) continue;
+    trackedFileCheckCount += 1;
     const fileStat = await stat(path).catch(() => null);
     if (!fileStat) continue;
     const currentSize = fileStat.size || 0;
@@ -1794,6 +2068,20 @@ async function runLeaderNudgeTick(): Promise<boolean> {
       precomputed_leader_stale: null,
       last_tick_at: startedIso,
       last_error: 'worker_context',
+    };
+    return false;
+  }
+
+  const activeTeam = await resolveActiveTeamState();
+  if (!activeTeam.active) {
+    leaderNudgeRuns += 1;
+    lastLeaderNudge = {
+      enabled: true,
+      leader_only: true,
+      stale_threshold_ms: staleThresholdMs,
+      precomputed_leader_stale: false,
+      last_tick_at: startedIso,
+      last_error: `inactive_team:${activeTeam.reason}`,
     };
     return false;
   }
@@ -1916,6 +2204,9 @@ async function pumpTeamControlPlaneTick(): Promise<CycleActivitySummary> {
 
 
 async function runWatcherCycle(): Promise<number> {
+  await compactNotifyFallbackDeliveries(stateDir).catch(async (error) => {
+    await eventLog({ type: 'fallback_notify_claim', reason: 'compaction_io_skip', error: error instanceof Error ? error.message : String(error) });
+  });
   let processedRolloutCount = 0;
   if (authorityOnly) {
     const authorityBackoff = await resolveAuthorityPrimaryWatcherHealth();
@@ -1928,7 +2219,7 @@ async function runWatcherCycle(): Promise<number> {
     lastAuthorityBackoff = createAuthorityBackoffState('');
   }
   if (!authorityOnly) {
-    await ensureTrackedFiles();
+    await ensureTrackedFilesWhenDue();
     processedRolloutCount = await pollFiles();
   }
   const controlPlaneSummary = await pumpTeamControlPlaneTick();
@@ -1963,14 +2254,19 @@ function shutdown(signal: string): void {
 }
 
 async function main(): Promise<void> {
+  if (process.env.NODE_ENV === 'test' && process.env.OMX_NOTIFY_FALLBACK_TEST_FATAL === '1') {
+    throw new Error('test fatal notify fallback failure');
+  }
   await mkdir(logsDir, { recursive: true }).catch(() => {});
   await mkdir(stateDir, { recursive: true }).catch(() => {});
   if (!existsSync(notifyScript)) {
+    const reason = `notify script missing: ${notifyScript}`;
     await eventLog({ type: 'watcher_error', reason: 'notify_script_missing', notify_script: notifyScript });
+    process.stderr.write(`notify-fallback-watcher: ${reason}\n`);
     process.exit(1);
   }
 
-  await registerPidFile();
+  if (!await registerPidFile()) return;
   await loadPersistedWatcherState();
   if (!(runOnce && authorityOnly)) {
     await eventLog({
@@ -2006,10 +2302,12 @@ async function main(): Promise<void> {
 
 main().catch(async (err) => {
   await mkdir(dirname(logPath), { recursive: true }).catch(() => {});
+  const message = err instanceof Error ? err.message : safeString(err);
   await eventLog({
     type: 'watcher_error',
     reason: 'fatal',
-    error: err instanceof Error ? err.message : safeString(err),
+    error: message,
   });
+  process.stderr.write(`notify-fallback-watcher: fatal: ${message || 'unknown error'}\n`);
   process.exit(1);
 });

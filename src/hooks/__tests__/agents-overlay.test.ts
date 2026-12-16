@@ -21,12 +21,6 @@ import {
   removeSessionModelInstructionsFile,
   sessionModelInstructionsPath,
 } from "../agents-overlay.js";
-import {
-  OMX_GENERATED_AGENTS_MARKER,
-  OMX_MANAGED_AGENTS_END_MARKER,
-  OMX_MANAGED_AGENTS_START_MARKER,
-} from "../../utils/agents-md.js";
-
 const RUNTIME_START = "<!-- OMX:RUNTIME:START -->";
 const RUNTIME_END = "<!-- OMX:RUNTIME:END -->";
 const WORKER_START = "<!-- OMX:TEAM:WORKER:START -->";
@@ -62,6 +56,20 @@ describe("generateOverlay", () => {
     assert.ok(overlay.includes("<!-- OMX:RUNTIME:END -->"));
     assert.ok(overlay.includes("test-session-1"));
     assert.ok(overlay.includes("Compaction Protocol"));
+    assert.ok(overlay.includes("preflight-context.json"));
+  });
+
+  it("injects conditional native subagent agent_type routing guidance", async () => {
+    const overlay = await generateOverlay(tempDir, "native-subagent-routing");
+    assert.match(overlay, /\*\*Native Subagent Routing:\*\*/);
+    assert.match(overlay, /When the native surface exposes `agent_type` role routing, set `agent_type` to an installed OMX role and never omit it for OMX work/i);
+    assert.match(overlay, /When it reports `role_routing_unavailable` and adapted Ralplan authority is requested/i);
+    assert.match(overlay, /do not fabricate `agent_type`/i);
+    assert.match(overlay, /omx ralplan preflight --json/i);
+    assert.match(overlay, /unsupported_documented_leader_proof/i);
+    assert.match(overlay, /Ordinary work remains under its own workflow gates/i);
+    assert.match(overlay, /never fake the role via a prompt label/i);
+    assert.doesNotMatch(overlay, /before Ralplan planning, state, HUD, runtime, or delegation work, run `omx ralplan preflight --json`/i);
   });
 
   it("includes the team orchestrator overlay only when orchestration mode is team", async () => {
@@ -77,27 +85,16 @@ describe("generateOverlay", () => {
     assert.doesNotMatch(defaultOverlay, /\*\*Orchestration Mode:\*\* team/);
   });
 
-  it("adds advisory explore routing guidance by default and hides it only on explicit opt-out", async () => {
+  it("adds repository-lookup routing guidance without referencing the removed explore command", async () => {
     const previous = process.env.USE_OMX_EXPLORE_CMD;
     try {
       delete process.env.USE_OMX_EXPLORE_CMD;
-      const defaultOverlay = await generateOverlay(
-        tempDir,
-        "explore-routing-default",
-      );
-      assert.match(
-        defaultOverlay,
-        /\*\*Explore Command Preference:\*\*/,
-      );
-      assert.match(defaultOverlay, /default-on; opt out/i);
-      assert.match(defaultOverlay, /omx explore` FIRST before attempting full code analysis/i);
-
-      process.env.USE_OMX_EXPLORE_CMD = "off";
-      const disabledOverlay = await generateOverlay(
-        tempDir,
-        "explore-routing-off",
-      );
-      assert.doesNotMatch(disabledOverlay, /\*\*Explore Command Preference:\*\*/);
+      const overlay = await generateOverlay(tempDir, "explore-routing-default");
+      assert.match(overlay, /\*\*Repository Lookup Routing:\*\*/);
+      assert.match(overlay, /normal Codex repository inspection/i);
+      assert.match(overlay, /omx sparkshell -- <command>/);
+      assert.doesNotMatch(overlay, /omx explore/i);
+      assert.doesNotMatch(overlay, /USE_OMX_EXPLORE_CMD/);
     } finally {
       if (typeof previous === "string")
         process.env.USE_OMX_EXPLORE_CMD = previous;
@@ -118,6 +115,15 @@ describe("generateOverlay", () => {
         current_phase: "executing",
       }),
     );
+    await writeFile(
+      join(sessionDir, "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "ralph",
+        phase: "executing",
+        session_id: sessionId,
+      }),
+    );
     const overlay = await generateOverlay(tempDir, sessionId);
     assert.ok(overlay.includes("ralph"));
     assert.ok(overlay.includes("iteration 3/10"));
@@ -134,6 +140,15 @@ describe("generateOverlay", () => {
         iteration: 1,
         max_iterations: 5,
         current_phase: "running",
+      }),
+    );
+    await writeFile(
+      join(tempDir, ".omx", "state", "sessions", "sess1", "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "team",
+        phase: "running",
+        session_id: "sess1",
       }),
     );
     const overlay = await generateOverlay(tempDir, "sess1");
@@ -263,6 +278,21 @@ describe("generateOverlay", () => {
       );
     }
     await writeFile(
+      join(sessionDir, "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "mode-0",
+        phase: "run",
+        session_id: sessionId,
+        active_skills: Array.from({ length: 40 }, (_, i) => ({
+          skill: `mode-${i}`,
+          phase: "run",
+          active: true,
+          session_id: sessionId,
+        })),
+      }),
+    );
+    await writeFile(
       join(tempDir, ".omx", "notepad.md"),
       `## PRIORITY\n${"N".repeat(8000)}`,
     );
@@ -271,7 +301,7 @@ describe("generateOverlay", () => {
       JSON.stringify({
         techStack: "T".repeat(9000),
         conventions: "C".repeat(9000),
-        directives: [{ directive: "D".repeat(3000), priority: "high" }],
+        directives: [{ directive: "D".repeat(300), priority: "high" }],
       }),
     );
 
@@ -311,12 +341,48 @@ describe("generateOverlay", () => {
         current_phase: "starting",
       }),
     );
+    await writeFile(
+      join(sessionDir, "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "ralph",
+        phase: "starting",
+        session_id: sessionId,
+      }),
+    );
     await mkdir(join(tempDir, ".omx", "plans"), { recursive: true });
 
     const overlay = await generateOverlay(tempDir, sessionId);
     assert.match(overlay, /\*\*Ralph Ralplan-First Gate:\*\* BLOCKED/);
     assert.match(overlay, /`prd-\*\.md`/);
     assert.match(overlay, /`test-spec-\*\.md`/);
+  });
+
+  it("does not activate ralph planning gate from stale detail-only session state", async () => {
+    const sessionId = "ralph-gate-stale-detail";
+    const sessionDir = join(tempDir, ".omx", "state", "sessions", sessionId);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      join(sessionDir, "ralph-state.json"),
+      JSON.stringify({
+        active: true,
+        iteration: 0,
+        max_iterations: 50,
+        current_phase: "starting",
+      }),
+    );
+    await writeFile(
+      join(sessionDir, "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "team",
+        phase: "running",
+        session_id: sessionId,
+      }),
+    );
+
+    const overlay = await generateOverlay(tempDir, sessionId);
+    assert.doesNotMatch(overlay, /Ralph Ralplan-First Gate/);
   });
 
   it("unlocks ralph planning gate when PRD and test spec exist", async () => {
@@ -330,6 +396,15 @@ describe("generateOverlay", () => {
         iteration: 1,
         max_iterations: 50,
         current_phase: "starting",
+      }),
+    );
+    await writeFile(
+      join(sessionDir, "skill-active-state.json"),
+      JSON.stringify({
+        active: true,
+        skill: "ralph",
+        phase: "starting",
+        session_id: sessionId,
       }),
     );
     const plansDir = join(tempDir, ".omx", "plans");
@@ -494,6 +569,38 @@ describe("resolveSessionOrchestrationMode", () => {
     const overlay = await generateOverlay(tempDir, sessionId);
     assert.ok(overlay.includes("- team: phase: running"));
     assert.equal(overlay.includes("- autoresearch:"), false);
+  });
+
+  it("active mode summary reads canonical state from OMX_TEAM_STATE_ROOT", async () => {
+    const sessionId = "sess-overlay-team-root";
+    const teamStateRoot = join(tempDir, "team-state-root");
+    const sessionDir = join(teamStateRoot, "sessions", sessionId);
+    const previousTeamStateRoot = process.env.OMX_TEAM_STATE_ROOT;
+    try {
+      process.env.OMX_TEAM_STATE_ROOT = teamStateRoot;
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(
+        join(sessionDir, "skill-active-state.json"),
+        JSON.stringify({
+          active: true,
+          skill: "team",
+          phase: "team-exec",
+          session_id: sessionId,
+          active_skills: [{ skill: "team", phase: "team-exec", active: true, session_id: sessionId }],
+        }),
+      );
+      await writeFile(
+        join(sessionDir, "team-state.json"),
+        JSON.stringify({ active: true, team_name: "rooted" }),
+      );
+
+      const overlay = await generateOverlay(tempDir, sessionId);
+
+      assert.ok(overlay.includes("- team: phase: team-exec"));
+    } finally {
+      if (typeof previousTeamStateRoot === "string") process.env.OMX_TEAM_STATE_ROOT = previousTeamStateRoot;
+      else delete process.env.OMX_TEAM_STATE_ROOT;
+    }
   });
 });
 
@@ -709,12 +816,13 @@ describe("session-scoped model instructions file", () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  it("writes user + project AGENTS.md + runtime overlay into session-scoped file", async () => {
+  it("writes only the runtime overlay and leaves durable AGENTS files unchanged", async () => {
     const userAgentsMd = join(tempDir, "home", ".codex", "AGENTS.md");
     const projectAgentsMd = join(tempDir, "AGENTS.md");
     await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await writeFile(userAgentsMd, "# User instructions\n\nStart globally.\n");
-    const projectContent = "# Project instructions\n\nStay in scope.\n";
+    const userContent = "# User instructions\n\nUSER_AGENTS_SENTINEL\n";
+    const projectContent = "# Project instructions\n\nPROJECT_AGENTS_SENTINEL\n";
+    await writeFile(userAgentsMd, userContent);
     await writeFile(projectAgentsMd, projectContent);
 
     const overlay = await generateOverlay(tempDir, "session-a");
@@ -724,63 +832,21 @@ describe("session-scoped model instructions file", () => {
       overlay,
     );
     const sessionContent = await readFile(writtenPath, "utf-8");
-    const projectAfter = await readFile(projectAgentsMd, "utf-8");
 
     assert.equal(
       writtenPath,
       sessionModelInstructionsPath(tempDir, "session-a"),
     );
-    assert.match(sessionContent, /# User instructions/);
-    assert.match(sessionContent, /# Project instructions/);
-    assert.ok(
-      sessionContent.indexOf("# User instructions") <
-        sessionContent.indexOf("# Project instructions"),
-    );
+    // Codex natively discovers the durable files; the session file must be
+    // exactly the runtime overlay so nothing reaches the model twice.
+    assert.equal(sessionContent, `${overlay}\n`);
+    assert.doesNotMatch(sessionContent, /USER_AGENTS_SENTINEL/);
+    assert.doesNotMatch(sessionContent, /PROJECT_AGENTS_SENTINEL/);
     assert.match(sessionContent, /<!-- OMX:RUNTIME:START -->/);
-    assert.equal(projectAfter, projectContent);
-  });
+    assert.match(sessionContent, /<!-- OMX:RUNTIME:END -->/);
 
-  it("deduplicates duplicate skill references when project and user scopes both install the same skill", async () => {
-    const userAgentsMd = join(tempDir, "home", ".codex", "AGENTS.md");
-    const projectAgentsMd = join(tempDir, "AGENTS.md");
-    const userSkillDir = join(tempDir, "home", ".codex", "skills", "help");
-    const projectSkillDir = join(tempDir, ".codex", "skills", "help");
-    await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await mkdir(userSkillDir, { recursive: true });
-    await mkdir(projectSkillDir, { recursive: true });
-    await writeFile(join(userSkillDir, "SKILL.md"), "# user help\n");
-    await writeFile(join(projectSkillDir, "SKILL.md"), "# project help\n");
-    await writeFile(
-      userAgentsMd,
-      [
-        "# User instructions",
-        "",
-        "- help: user copy (file: /tmp/home/.codex/skills/help/SKILL.md)",
-      ].join("\n"),
-    );
-    await writeFile(
-      projectAgentsMd,
-      [
-        "# Project instructions",
-        "",
-        "- help: project copy (file: /tmp/project/.codex/skills/help/SKILL.md)",
-      ].join("\n"),
-    );
-
-    const overlay = await generateOverlay(tempDir, "session-dedupe");
-    const writtenPath = await writeSessionModelInstructionsFile(
-      tempDir,
-      "session-dedupe",
-      overlay,
-    );
-    const sessionContent = await readFile(writtenPath, "utf-8");
-
-    assert.equal(
-      (sessionContent.match(/skills\/help\/SKILL\.md/g) || []).length,
-      1,
-    );
-    assert.doesNotMatch(sessionContent, /user copy/);
-    assert.match(sessionContent, /project copy/);
+    assert.equal(await readFile(userAgentsMd, "utf-8"), userContent);
+    assert.equal(await readFile(projectAgentsMd, "utf-8"), projectContent);
   });
 
   it("writes overlay-only session file when no base AGENTS.md files exist", async () => {
@@ -794,138 +860,10 @@ describe("session-scoped model instructions file", () => {
     );
     const sessionContent = await readFile(writtenPath, "utf-8");
 
+    assert.equal(sessionContent, `${overlay}\n`);
     assert.ok(sessionContent.includes("<!-- OMX:RUNTIME:START -->"));
     assert.ok(sessionContent.includes("<!-- OMX:RUNTIME:END -->"));
     assert.doesNotMatch(sessionContent, /omx:generated:agents-md/);
-  });
-
-  it("omits pure generated OMX project AGENTS from the session model instructions file", async () => {
-    await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await rm(join(tempDir, "home", ".codex", "AGENTS.md"), { force: true });
-    await writeFile(
-      join(tempDir, "AGENTS.md"),
-      [
-        "<!-- AUTONOMY DIRECTIVE — DO NOT REMOVE -->",
-        "YOU ARE AN AUTONOMOUS CODING AGENT.",
-        "<!-- END AUTONOMY DIRECTIVE -->",
-        OMX_GENERATED_AGENTS_MARKER,
-        "",
-        "# oh-my-codex - Intelligent Multi-Agent Orchestration",
-        "",
-        "Generated orchestration brain.",
-      ].join("\n"),
-    );
-
-    const overlay = await generateOverlay(tempDir, "session-generated");
-    const writtenPath = await writeSessionModelInstructionsFile(
-      tempDir,
-      "session-generated",
-      overlay,
-    );
-    const sessionContent = await readFile(writtenPath, "utf-8");
-
-    assert.doesNotMatch(sessionContent, /Generated orchestration brain/);
-    assert.doesNotMatch(sessionContent, /omx:generated:agents-md/);
-    assert.match(sessionContent, /<!-- OMX:RUNTIME:START -->/);
-  });
-
-  it("preserves generated user AGENTS while omitting pure generated project AGENTS", async () => {
-    await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await writeFile(
-      join(tempDir, "home", ".codex", "AGENTS.md"),
-      [
-        "<!-- AUTONOMY DIRECTIVE — DO NOT REMOVE -->",
-        "YOU ARE AN AUTONOMOUS CODING AGENT.",
-        "<!-- END AUTONOMY DIRECTIVE -->",
-        OMX_GENERATED_AGENTS_MARKER,
-        "",
-        "# oh-my-codex - Intelligent Multi-Agent Orchestration",
-        "",
-        "User profile OMX brain.",
-      ].join("\n"),
-    );
-    await writeFile(
-      join(tempDir, "AGENTS.md"),
-      [
-        "<!-- AUTONOMY DIRECTIVE — DO NOT REMOVE -->",
-        "YOU ARE AN AUTONOMOUS CODING AGENT.",
-        "<!-- END AUTONOMY DIRECTIVE -->",
-        OMX_GENERATED_AGENTS_MARKER,
-        "",
-        "# oh-my-codex - Intelligent Multi-Agent Orchestration",
-        "",
-        "Project generated OMX boilerplate.",
-      ].join("\n"),
-    );
-
-    const overlay = await generateOverlay(tempDir, "session-user-generated");
-    const writtenPath = await writeSessionModelInstructionsFile(
-      tempDir,
-      "session-user-generated",
-      overlay,
-    );
-    const sessionContent = await readFile(writtenPath, "utf-8");
-
-    assert.match(sessionContent, /User profile OMX brain\./);
-    assert.doesNotMatch(sessionContent, /Project generated OMX boilerplate\./);
-    assert.match(sessionContent, /<!-- OMX:RUNTIME:START -->/);
-  });
-
-  it("preserves real unmarked project AGENTS guidance distinct from generated session AGENTS", async () => {
-    await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await rm(join(tempDir, "home", ".codex", "AGENTS.md"), { force: true });
-    await writeFile(
-      join(tempDir, "AGENTS.md"),
-      "# Real project AGENTS\n\nPreserve this project guidance.\n",
-    );
-
-    const overlay = await generateOverlay(tempDir, "session-real-project");
-    const writtenPath = await writeSessionModelInstructionsFile(
-      tempDir,
-      "session-real-project",
-      overlay,
-    );
-    const sessionContent = await readFile(writtenPath, "utf-8");
-
-    assert.match(sessionContent, /# Real project AGENTS/);
-    assert.match(sessionContent, /Preserve this project guidance\./);
-    assert.match(sessionContent, /<!-- OMX:RUNTIME:START -->/);
-  });
-
-  it("strips only generated OMX managed blocks from merged AGENTS files", async () => {
-    await mkdir(join(tempDir, "home", ".codex"), { recursive: true });
-    await rm(join(tempDir, "home", ".codex", "AGENTS.md"), { force: true });
-    await writeFile(
-      join(tempDir, "AGENTS.md"),
-      [
-        "# Team AGENTS",
-        "",
-        "Preserve header guidance.",
-        "",
-        OMX_MANAGED_AGENTS_START_MARKER,
-        OMX_GENERATED_AGENTS_MARKER,
-        "# oh-my-codex - Intelligent Multi-Agent Orchestration",
-        "Generated managed block.",
-        OMX_MANAGED_AGENTS_END_MARKER,
-        "",
-        "Preserve footer guidance.",
-      ].join("\n"),
-    );
-
-    const overlay = await generateOverlay(tempDir, "session-merged-project");
-    const writtenPath = await writeSessionModelInstructionsFile(
-      tempDir,
-      "session-merged-project",
-      overlay,
-    );
-    const sessionContent = await readFile(writtenPath, "utf-8");
-
-    assert.match(sessionContent, /# Team AGENTS/);
-    assert.match(sessionContent, /Preserve header guidance\./);
-    assert.match(sessionContent, /Preserve footer guidance\./);
-    assert.doesNotMatch(sessionContent, /Generated managed block/);
-    assert.doesNotMatch(sessionContent, /omx:generated:agents-md/);
-    assert.match(sessionContent, /<!-- OMX:RUNTIME:START -->/);
   });
 
   it("removes session-scoped file without touching project AGENTS.md", async () => {

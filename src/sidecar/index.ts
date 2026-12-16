@@ -26,6 +26,11 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function getFlagValue(args: string[], index: number): string | undefined {
+  const value = args[index + 1];
+  return value && !value.startsWith('-') ? value : undefined;
+}
+
 export function parseSidecarArgs(args: string[]): ParsedSidecarArgs {
   const flags: SidecarFlags = { json: false, watch: false, tmux: false };
   const rest: string[] = [];
@@ -35,13 +40,15 @@ export function parseSidecarArgs(args: string[]): ParsedSidecarArgs {
     else if (arg === '--watch' || arg === '-w') flags.watch = true;
     else if (arg === '--tmux') flags.tmux = true;
     else if (arg === '--width') {
-      flags.width = parsePositiveInt(args[index + 1], 48);
-      index += 1;
+      const value = getFlagValue(args, index);
+      flags.width = parsePositiveInt(value, 48);
+      if (value) index += 1;
     } else if (arg.startsWith('--width=')) {
       flags.width = parsePositiveInt(arg.slice('--width='.length), 48);
     } else if (arg === '--interval-ms') {
-      flags.intervalMs = parsePositiveInt(args[index + 1], 1000);
-      index += 1;
+      const value = getFlagValue(args, index);
+      flags.intervalMs = parsePositiveInt(value, 1000);
+      if (value) index += 1;
     } else if (arg.startsWith('--interval-ms=')) {
       flags.intervalMs = parsePositiveInt(arg.slice('--interval-ms='.length), 1000);
     } else {
@@ -57,11 +64,20 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
       return;
     }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
+    let timer: ReturnType<typeof setTimeout>;
+    const cleanup = () => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
       resolve();
-    }, { once: true });
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -71,7 +87,7 @@ export interface RunSidecarWatchDeps {
   writeStdout: (text: string) => void;
   writeStderr: (text: string) => void;
   sleep: SleepFn;
-  registerSigint: (handler: () => void) => void;
+  registerSigint: (handler: () => void) => void | (() => void);
   stdoutColumns?: () => number | undefined;
   stdoutRows?: () => number | undefined;
 }
@@ -88,7 +104,10 @@ export async function runSidecarWatch(
     writeStdout: deps.writeStdout ?? ((text) => process.stdout.write(text)),
     writeStderr: deps.writeStderr ?? ((text) => process.stderr.write(text)),
     sleep: deps.sleep ?? defaultSleep,
-    registerSigint: deps.registerSigint ?? ((handler) => process.on('SIGINT', handler)),
+    registerSigint: deps.registerSigint ?? ((handler) => {
+      process.on('SIGINT', handler);
+      return () => process.off('SIGINT', handler);
+    }),
     stdoutColumns: deps.stdoutColumns ?? (() => process.stdout.columns),
     stdoutRows: deps.stdoutRows ?? (() => process.stdout.rows),
   };
@@ -105,7 +124,7 @@ export async function runSidecarWatch(
     abortController.abort();
     dependencies.writeStdout('\x1b[?25h');
   };
-  dependencies.registerSigint(stop);
+  const unregisterSigint = dependencies.registerSigint(stop);
   dependencies.writeStdout('\x1b[?25l');
 
   const renderTick = async (): Promise<void> => {
@@ -135,13 +154,17 @@ export async function runSidecarWatch(
     }
   };
 
-  while (!stopped && !abortController.signal.aborted) {
-    const started = Date.now();
-    await renderTick();
-    if (stopped || abortController.signal.aborted) break;
-    await dependencies.sleep(Math.max(0, intervalMs - (Date.now() - started)), abortController.signal);
+  try {
+    while (!stopped && !abortController.signal.aborted) {
+      const started = Date.now();
+      await renderTick();
+      if (stopped || abortController.signal.aborted) break;
+      await dependencies.sleep(Math.max(0, intervalMs - (Date.now() - started)), abortController.signal);
+    }
+  } finally {
+    unregisterSigint?.();
+    dependencies.writeStdout('\x1b[?25h');
   }
-  dependencies.writeStdout('\x1b[?25h');
 }
 
 export async function sidecarCommand(args: string[]): Promise<void> {

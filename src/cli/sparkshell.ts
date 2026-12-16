@@ -16,6 +16,7 @@ import {
   hydrateNativeBinary,
   resolveLinuxNativeLibcPreference,
   resolveCachedNativeBinaryCandidatePaths,
+  inspectManagedNativeBinary,
 } from './native-assets.js';
 
 const OMX_SPARKSHELL_BIN_ENV = SPARKSHELL_BIN_ENV_SHARED;
@@ -23,10 +24,14 @@ const OMX_SPARKSHELL_INSTRUCTIONS_FILE_ENV = 'OMX_SPARKSHELL_MODEL_INSTRUCTIONS_
 
 export const SPARKSHELL_USAGE = [
   'Usage: omx sparkshell <command> [args...]',
+  '   or: omx sparkshell [--json] [--budget <chars>] <command> [args...]',
+  '   or: omx sparkshell --shell \'<shell command>\'',
   '   or: omx sparkshell --tmux-pane <pane-id> [--tail-lines <100-1000>]',
-  'Runs the native omx-sparkshell sidecar with direct argv execution or explicit tmux pane summarization.',
-  'Shell metacharacters such as pipes and redirects are not interpreted in v1.',
+  'Runs the native omx-sparkshell sidecar with direct argv execution, explicit shell execution, or explicit tmux pane summarization.',
+  'Shell metacharacters are interpreted only with explicit --shell opt-in.',
   'Tmux pane mode is explicit opt-in and captures a larger pane tail before applying raw-vs-summary behavior.',
+  'Environment: OMX_SPARKSHELL_BIN overrides the native binary; OMX_SPARKSHELL_MODEL selects the summary model; OMX_SPARKSHELL_FALLBACK_MODEL selects the retry model.',
+  'Environment: OMX_SPARKSHELL_MODEL_INSTRUCTIONS_FILE overrides packaged summary instructions; OMX_SPARKSHELL_SUMMARY_TIMEOUT_MS controls local API summary timeout.',
 ].join('\n');
 
 export interface ResolveSparkShellBinaryPathOptions {
@@ -151,12 +156,15 @@ export async function resolveSparkShellBinaryPathWithHydration(
   }
 
   const version = await getPackageVersion(packageRoot);
+  let rejectedCache: { path: string; state: string } | undefined;
   for (const cached of resolveCachedNativeBinaryCandidatePaths('omx-sparkshell', version, platform, arch, env, {
     linuxLibcPreference: platform === 'linux'
       ? (linuxLibcPreference ?? resolveLinuxNativeLibcPreference({ env }))
       : undefined,
   })) {
-    if (exists(cached)) return cached;
+    const inspected = await inspectManagedNativeBinary(cached, env);
+    if (inspected.state === 'verified') return inspected.path!;
+    if (inspected.state !== 'missing') rejectedCache ??= { path: cached, state: inspected.state };
   }
 
   for (const packaged of packagedSparkShellBinaryCandidatePaths(packageRoot, platform, arch, env, linuxLibcPreference)) {
@@ -172,9 +180,13 @@ export async function resolveSparkShellBinaryPathWithHydration(
   const hydrated = await hydrateNativeBinary('omx-sparkshell', { packageRoot, env, platform, arch });
   if (hydrated) return hydrated;
 
+  const isDev = version.endsWith('-dev');
   throw new Error(
-    `[sparkshell] native binary not found. Checked cached/native candidates under ${packageRoot}, ${repoLocal}, and ${nestedRepoLocal}. `
-      + `Reconnect to the network so OMX can fetch the release asset, or set ${OMX_SPARKSHELL_BIN_ENV} to override the path.`
+    isDev
+      ? `[sparkshell] native binary unavailable for dev build. Set ${OMX_SPARKSHELL_BIN_ENV} to an existing binary path, or build the native binary locally.`
+      : `[sparkshell] native binary not found. Checked cached/native candidates under ${packageRoot}, ${repoLocal}, and ${nestedRepoLocal}. `
+        + `${rejectedCache ? `Rejected managed cache entry ${rejectedCache.path} (${rejectedCache.state}). ` : ''}`
+        + `Reconnect to the network so OMX can fetch the release asset, or set ${OMX_SPARKSHELL_BIN_ENV} to override the path.`,
   );
 }
 
@@ -227,15 +239,96 @@ interface SparkShellFallbackInvocation {
 }
 
 interface RunSparkShellFallbackOptions {
+  cause?: unknown;
+  nativePath?: string;
+  state?: string;
   announce?: boolean;
 }
 
-export function parseSparkShellFallbackInvocation(args: readonly string[]): SparkShellFallbackInvocation {
+function sanitizeFallbackDiagnostic(value: unknown): string {
+  return String(value instanceof Error ? value.message : value ?? 'unknown')
+    .replace(/[\r\n\t\0]/g, ' ')
+    .replace(/[^\x20-\x7e]/g, '?')
+    .slice(0, 500);
+}
+
+interface ParseSparkShellFallbackOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  commandExists?: (command: string) => boolean;
+}
+
+export function resolveFallbackShellArgv(
+  script: string,
+  options: ParseSparkShellFallbackOptions = {},
+): string[] {
+  const {
+    platform = process.platform,
+    env = process.env,
+    commandExists = (command: string) => spawnSync(command, ['--version'], { encoding: 'utf-8', stdio: 'ignore' }).error === undefined,
+  } = options;
+
+  if (platform !== 'win32') return ['sh', '-lc', script];
+  if (commandExists('pwsh')) return ['pwsh', '-NoLogo', '-NoProfile', '-Command', script];
+  if (commandExists('powershell.exe')) return ['powershell.exe', '-NoLogo', '-NoProfile', '-Command', script];
+  return [env.ComSpec?.trim() || 'cmd.exe', '/d', '/s', '/c', script];
+}
+
+function stripSparkShellWrapperOptions(args: readonly string[]): string[] {
+  let index = 0;
+  while (index < args.length) {
+    const token = args[index]!;
+    if (token === '--') return [...args.slice(index + 1)];
+    if (token === '--json' || token === '--since-last' || token.startsWith('--cache=')) {
+      index += 1;
+      continue;
+    }
+    if (token === '--budget' || token === '--cache-ttl-ms' || token === '--team' || token === '--worker') {
+      if (args[index + 1] === undefined) throw new Error(`${token} requires a value.\n${SPARKSHELL_USAGE}`);
+      index += 2;
+      continue;
+    }
+    if (token.startsWith('--budget=') || token.startsWith('--cache-ttl-ms=') || token.startsWith('--team=') || token.startsWith('--worker=')) {
+      index += 1;
+      continue;
+    }
+    return [...args.slice(index)];
+  }
+  return [];
+}
+
+function parseTailLines(value: string): number {
+  const parsed = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(parsed) || parsed < 100 || parsed > 1000) {
+    throw new Error(`--tail-lines must be an integer between 100 and 1000.\n${SPARKSHELL_USAGE}`);
+  }
+  return parsed;
+}
+
+export function parseSparkShellFallbackInvocation(
+  args: readonly string[],
+  options: ParseSparkShellFallbackOptions = {},
+): SparkShellFallbackInvocation {
+  args = stripSparkShellWrapperOptions(args);
   if (args.length === 0) {
     throw new Error(`Missing command to run.\n${SPARKSHELL_USAGE}`);
   }
 
-  if (args[0] !== '--tmux-pane' && !args[0]?.startsWith('--tmux-pane=')) {
+  if (args[0] === '--shell') {
+    const script = args[1];
+    if (!script) throw new Error(`--shell requires a command string.\n${SPARKSHELL_USAGE}`);
+    if (args.length !== 2) throw new Error(`--shell does not accept additional arguments.\n${SPARKSHELL_USAGE}`);
+    return { kind: 'command', argv: resolveFallbackShellArgv(script, options) };
+  }
+  if (args[0]?.startsWith('--shell=')) {
+    const script = args[0].slice('--shell='.length);
+    if (!script.trim()) throw new Error(`--shell requires a command string.\n${SPARKSHELL_USAGE}`);
+    if (args.length !== 1) throw new Error(`--shell does not accept additional arguments.\n${SPARKSHELL_USAGE}`);
+    return { kind: 'command', argv: resolveFallbackShellArgv(script, options) };
+  }
+
+  const paneStart = args.findIndex((arg) => arg === '--tmux-pane' || arg.startsWith('--tmux-pane='));
+  if (paneStart < 0) {
     return { kind: 'command', argv: [...args] };
   }
 
@@ -261,21 +354,13 @@ export function parseSparkShellFallbackInvocation(args: readonly string[]): Spar
     if (token === '--tail-lines') {
       const next = args[index + 1];
       if (!next || next.startsWith('-')) throw new Error(`--tail-lines requires a numeric value.\n${SPARKSHELL_USAGE}`);
-      const parsed = Number.parseInt(next, 10);
-      if (!Number.isFinite(parsed) || parsed < 100 || parsed > 1000) {
-        throw new Error(`--tail-lines must be an integer between 100 and 1000.\n${SPARKSHELL_USAGE}`);
-      }
-      tailLines = parsed;
+      tailLines = parseTailLines(next);
       sawTailLines = true;
       index += 1;
       continue;
     }
     if (token.startsWith('--tail-lines=')) {
-      const parsed = Number.parseInt(token.slice('--tail-lines='.length), 10);
-      if (!Number.isFinite(parsed) || parsed < 100 || parsed > 1000) {
-        throw new Error(`--tail-lines must be an integer between 100 and 1000.\n${SPARKSHELL_USAGE}`);
-      }
-      tailLines = parsed;
+      tailLines = parseTailLines(token.slice('--tail-lines='.length));
       sawTailLines = true;
       continue;
     }
@@ -292,10 +377,10 @@ export function parseSparkShellFallbackInvocation(args: readonly string[]): Spar
 }
 
 function runSparkShellFallback(args: readonly string[], options: RunSparkShellFallbackOptions = {}): void {
-  const { announce = true } = options;
+  const { announce = true, cause = 'native sidecar unavailable', nativePath = 'native-resolution', state = 'unavailable' } = options;
   const invocation = parseSparkShellFallbackInvocation(args);
   if (announce) {
-    process.stderr.write('[sparkshell] native sidecar unavailable; falling back to raw command execution without summary support.\n');
+    process.stderr.write(`[sparkshell] native sidecar unavailable; cause=${sanitizeFallbackDiagnostic(cause)}; path=${sanitizeFallbackDiagnostic(nativePath)}; state=${sanitizeFallbackDiagnostic(state)}; remediation=install a compatible native sidecar, reconnect for hydration, or set ${OMX_SPARKSHELL_BIN_ENV}. Falling back to raw command execution without summary support.\n`);
   }
   const result = spawnSync(invocation.argv[0], invocation.argv.slice(1), {
     cwd: process.cwd(),
@@ -338,7 +423,7 @@ export async function sparkshellCommand(args: string[]): Promise<void> {
     binaryPath = await resolveSparkShellBinaryPathWithHydration();
   } catch (error) {
     if (!hasExplicitOverride) {
-      runSparkShellFallback(args);
+      runSparkShellFallback(args, { cause: error, state: 'resolution-failed' });
       return;
     }
     throw error;
@@ -349,7 +434,7 @@ export async function sparkshellCommand(args: string[]): Promise<void> {
     const errno = result.error as NodeJS.ErrnoException;
     const kind = classifySpawnError(errno);
     if (!hasExplicitOverride && (kind === 'missing' || kind === 'blocked')) {
-      runSparkShellFallback(args);
+      runSparkShellFallback(args, { cause: errno, nativePath: binaryPath, state: kind });
       return;
     }
     if (kind === 'missing') {
@@ -362,8 +447,11 @@ export async function sparkshellCommand(args: string[]): Promise<void> {
   }
 
   if (!hasExplicitOverride && isSparkShellNativeCompatibilityFailure(result)) {
-    process.stderr.write('[sparkshell] GLIBC-incompatible native sidecar detected; falling back to raw command execution without summary support.\n');
-    runSparkShellFallback(args, { announce: false });
+    runSparkShellFallback(args, {
+      cause: result.stderr || 'GLIBC-incompatible native sidecar',
+      nativePath: binaryPath,
+      state: 'glibc-incompatible',
+    });
     return;
   }
 

@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const STARTUP_SETTLE_MS = 150;
-const SPAWN_TIMEOUT_MS = 1_500;
-const EXIT_TIMEOUT_MS = 2_500;
+const SPAWN_TIMEOUT_MS = 3_000;
+const EXIT_TIMEOUT_MS = 5_000;
 const OUTPUT_LIMIT = 4_096;
 
 const IDLE_ENTRYPOINTS = [
@@ -112,7 +112,11 @@ function spawnEntrypoint(entrypoint: EntryPoint): {
 } {
   const child = spawn(process.execPath, [join(process.cwd(), 'dist', 'mcp', entrypoint.file)], {
     cwd: process.cwd(),
-    env: { ...process.env, OMX_MCP_LIFECYCLE_LOG: 'off' },
+    env: {
+      ...process.env,
+      OMX_MCP_DUPLICATE_SIBLING_INITIAL_DELAY_MS: '5000',
+      OMX_MCP_LIFECYCLE_LOG: 'off',
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -256,7 +260,7 @@ describe('MCP stdio lifecycle runtime regression (built entrypoints)', () => {
 
       await waitForCondition(
         () => !isChildAlive(older),
-        4_000,
+        8_000,
         `older duplicate failed to self-exit: ${formatFailureContext(entrypoint, stderr, stdout)}`,
       );
 
@@ -301,7 +305,16 @@ describe('MCP stdio lifecycle runtime regression (built entrypoints)', () => {
       await waitForSpawn(older, entrypoint, stderr, stdout);
       await assertChildAliveBeforeTeardown(older, entrypoint, stderr, stdout);
 
-      older.stdin?.write('leader-initialize-traffic');
+      older.stdin?.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'server-lifecycle-test', version: '1.0.0' },
+        },
+      })}\n`);
       await delay(100);
 
       newer = spawn(process.execPath, [join(process.cwd(), 'dist', 'mcp', entrypoint.file)], {
@@ -369,7 +382,7 @@ describe('MCP stdio lifecycle runtime regression (built entrypoints)', () => {
 
       await waitForCondition(
         () => children.filter(isChildAlive).length <= 4,
-        4_000,
+        8_000,
         `pre-traffic hard cap did not bound duplicate children: ${formatFailureContext(entrypoint, stderr, stdout)}`,
       );
 

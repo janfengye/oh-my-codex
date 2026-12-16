@@ -1,11 +1,31 @@
+import { createHash } from 'node:crypto'
+import { lstat, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import {
   OMX_MODELS_END_MARKER,
   OMX_MODELS_START_MARKER,
 } from './agents-model-table.js'
+import { maskMarkdownFencedLines } from '../planning/markdown-structure.js'
 
 export const OMX_GENERATED_AGENTS_MARKER = '<!-- omx:generated:agents-md -->'
 export const OMX_MANAGED_AGENTS_START_MARKER = '<!-- OMX:AGENTS:START -->'
 export const OMX_MANAGED_AGENTS_END_MARKER = '<!-- OMX:AGENTS:END -->'
+export const OMX_USER_POLICY_START_MARKER = '<!-- USER:OMX:POLICY:START -->'
+export const OMX_USER_POLICY_END_MARKER = '<!-- USER:OMX:POLICY:END -->'
+
+export const OMX_AGENTS_OWNERSHIP_VERSION = 1
+const OMX_AGENTS_OWNERSHIP_V1_REQUIRED_TEXT = [
+  OMX_GENERATED_AGENTS_MARKER,
+  '<!-- OMX:GUIDANCE:OPERATING:START -->',
+  '<!-- OMX:GUIDANCE:OPERATING:END -->',
+  '<!-- OMX:GUIDANCE:VERIFYSEQ:START -->',
+  '<!-- OMX:GUIDANCE:VERIFYSEQ:END -->',
+  '<!-- OMX:RUNTIME:START -->',
+  '<!-- OMX:RUNTIME:END -->',
+  OMX_MODELS_START_MARKER,
+  OMX_MODELS_END_MARKER,
+] as const
+
 export const OMX_AGENTS_CONTRACT_HEADING =
   '# oh-my-codex - Intelligent Multi-Agent Orchestration'
 const OMX_AGENTS_CONTRACT_REQUIRED_TEXT = [
@@ -16,65 +36,788 @@ const OMX_AGENTS_CONTRACT_REQUIRED_TEXT = [
 const AUTONOMY_DIRECTIVE_END_MARKER = '<!-- END AUTONOMY DIRECTIVE -->'
 
 export function isOmxGeneratedAgentsMd(content: string): boolean {
-  return content.includes(OMX_GENERATED_AGENTS_MARKER)
+  return maskMarkdownFencedLines(content).includes(OMX_GENERATED_AGENTS_MARKER)
+}
+
+// A generated marker inside a damaged block cannot establish whole-file ownership.
+export function managedAgentsDelimiterError(content: string): string | undefined {
+  const visible = maskMarkdownFencedLines(content)
+  const start = visible.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
+  const end = visible.indexOf(OMX_MANAGED_AGENTS_END_MARKER)
+  if (start === -1 && end === -1) return
+  if (
+    start >= 0 && end > start &&
+    start === visible.lastIndexOf(OMX_MANAGED_AGENTS_START_MARKER) &&
+    end === visible.lastIndexOf(OMX_MANAGED_AGENTS_END_MARKER)
+  ) return
+
+  const reason = start === -1 ? 'Missing START' : end === -1 ? 'Missing END'
+    : end < start ? 'Reversed delimiters' : 'Duplicate delimiters'
+  return `${reason}. Repair the managed block with exactly one ${OMX_MANAGED_AGENTS_START_MARKER} followed by one ${OMX_MANAGED_AGENTS_END_MARKER}, then retry.`
+}
+
+export function userPolicyBoundaryError(content: string): string | undefined {
+  const visible = maskMarkdownFencedLines(content)
+  let inside = false
+  let cursor = 0
+  while (cursor < visible.length) {
+    const start = visible.indexOf(OMX_USER_POLICY_START_MARKER, cursor)
+    const end = visible.indexOf(OMX_USER_POLICY_END_MARKER, cursor)
+    if (start === -1 && end === -1) break
+    const next = start === -1 ? end : end === -1 ? start : Math.min(start, end)
+    const starts = next === start
+    if (starts === inside) return starts ? 'nested START' : 'unexpected END'
+    inside = starts
+    cursor = next + (starts
+      ? OMX_USER_POLICY_START_MARKER.length
+      : OMX_USER_POLICY_END_MARKER.length)
+  }
+  if (inside) return 'missing END'
+}
+
+export function userPolicyDelimiterError(content: string): string | undefined {
+  const reason = userPolicyBoundaryError(content)
+  if (!reason) return
+  return `Malformed USER:OMX:POLICY (${reason}). Repair: Back up the file and pair each START with one END without nesting before setup, update or uninstall.`
 }
 
 export function hasOmxManagedAgentsSections(content: string): boolean {
+  const visible = maskMarkdownFencedLines(content)
   return (
     isOmxGeneratedAgentsMd(content) ||
-    (content.includes(OMX_MANAGED_AGENTS_START_MARKER) &&
-      content.includes(OMX_MANAGED_AGENTS_END_MARKER)) ||
-    (content.includes(OMX_MODELS_START_MARKER) &&
-      content.includes(OMX_MODELS_END_MARKER))
+    (visible.includes(OMX_MANAGED_AGENTS_START_MARKER) &&
+      visible.includes(OMX_MANAGED_AGENTS_END_MARKER)) ||
+    (visible.includes(OMX_MODELS_START_MARKER) &&
+      visible.includes(OMX_MODELS_END_MARKER))
   )
 }
 
-export function hasOmxAgentsContract(content: string): boolean {
-  if (candidateHasOmxAgentsContract(content)) return true
-
-  const startIndex = content.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
-  const endIndex = content.indexOf(OMX_MANAGED_AGENTS_END_MARKER)
-  if (startIndex === -1 || endIndex <= startIndex) return false
-
-  const managedBlock = content.slice(
+function managedAgentsBlockBody(content: string): string | undefined {
+  const visible = maskMarkdownFencedLines(content)
+  const startIndex = visible.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
+  const endIndex = visible.indexOf(OMX_MANAGED_AGENTS_END_MARKER)
+  if (startIndex === -1 || endIndex <= startIndex) return
+  return content.slice(
     startIndex + OMX_MANAGED_AGENTS_START_MARKER.length,
     endIndex,
   )
-  return candidateHasOmxAgentsContract(managedBlock)
 }
 
-function candidateHasOmxAgentsContract(content: string): boolean {
-  return OMX_AGENTS_CONTRACT_REQUIRED_TEXT.every((text) =>
-    content.includes(text),
+// Version 1 ownership relies on stable machine markers instead of translated
+// headings or a matching versioned baseline record. Older generated files without
+// those markers or records fall back to the legacy English header contract.
+export function hasVersionedOmxAgentsOwnership(
+  content: string,
+  record?: AgentsGuidanceRecordStatus,
+): boolean {
+  if (record !== undefined && record !== 'missing' && record !== 'invalid') {
+    if (record.schemaVersion !== AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION) {
+      return false
+    }
+    if (guidanceSectionsMatch(classifyAgentsFile(content), record)) return true
+  }
+  if (candidateHasVersionedOmxAgentsOwnership(content)) return true
+  const managedBlock = managedAgentsBlockBody(content)
+  if (managedBlock !== undefined && candidateHasVersionedOmxAgentsOwnership(managedBlock)) {
+    return true
+  }
+  if (candidateHasOmxAgentsContract(content)) return true
+  return managedBlock !== undefined && candidateHasOmxAgentsContract(managedBlock)
+}
+
+function candidateHasVersionedOmxAgentsOwnership(content: string): boolean {
+  const visible = maskMarkdownFencedLines(content)
+  return OMX_AGENTS_OWNERSHIP_V1_REQUIRED_TEXT.every((text) =>
+    visible.includes(text),
   )
 }
 
+export function hasOmxAgentsContract(
+  content: string,
+  record?: AgentsGuidanceRecordStatus,
+): boolean {
+  return hasVersionedOmxAgentsOwnership(content, record)
+}
+
+function candidateHasOmxAgentsContract(content: string): boolean {
+  const visible = maskMarkdownFencedLines(content)
+  return OMX_AGENTS_CONTRACT_REQUIRED_TEXT.every((text) =>
+    visible.includes(text),
+  )
+}
+
+export function extractUserOmxPolicyBlocks(content: string): string[] {
+  const blocks: string[] = []
+  const visible = maskMarkdownFencedLines(content)
+  let searchFrom = 0
+
+  while (searchFrom < visible.length) {
+    const startIndex = visible.indexOf(OMX_USER_POLICY_START_MARKER, searchFrom)
+    if (startIndex === -1) break
+
+    const endIndex = visible.indexOf(OMX_USER_POLICY_END_MARKER, startIndex)
+    if (endIndex === -1) break
+
+    const blockEnd = endIndex + OMX_USER_POLICY_END_MARKER.length
+    blocks.push(content.slice(startIndex, blockEnd))
+    searchFrom = blockEnd
+  }
+
+  return blocks
+}
+
+function stripLineEnding(line: string): string {
+  return line.replace(/\r?\n$/, '')
+}
+
+function stripUserOmxPolicyBlocks(content: string): string {
+  const lines = content.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const visible: string[] = []
+  let index = 0
+  while (index < lines.length) {
+    if (stripLineEnding(lines[index]).trim() !== OMX_USER_POLICY_START_MARKER) {
+      visible.push(lines[index])
+      index += 1
+      continue
+    }
+    let end = -1
+    for (let next = index + 1; next < lines.length; next += 1) {
+      if (stripLineEnding(lines[next]).trim() === OMX_USER_POLICY_END_MARKER) {
+        end = next
+        break
+      }
+    }
+    if (end === -1) {
+      visible.push(lines[index])
+      index += 1
+      continue
+    }
+    const previousBlank =
+      visible.length > 0 &&
+      stripLineEnding(visible[visible.length - 1]).trim() === ''
+    const following = lines[end + 1]
+    const nextBlank =
+      following !== undefined && stripLineEnding(following).trim() === ''
+    index = end + 1
+    // A standalone block replaces its surrounding line separators; drop one
+    // separator when removal would otherwise leave a doubled blank line.
+    if (previousBlank && nextBlank) index += 1
+  }
+  const standaloneStripped = visible.join('')
+  let result = ''
+  let cursor = 0
+  while (cursor < standaloneStripped.length) {
+    const start = standaloneStripped.indexOf(OMX_USER_POLICY_START_MARKER, cursor)
+    if (start === -1) break
+    const end = standaloneStripped.indexOf(OMX_USER_POLICY_END_MARKER, start)
+    if (end === -1) break
+    result += standaloneStripped.slice(cursor, start)
+    cursor = end + OMX_USER_POLICY_END_MARKER.length
+  }
+  return result + standaloneStripped.slice(cursor)
+}
+
+// Digest only the generated bytes in the managed region. User policy blocks are
+// preserved separately and user-authored wrappers stay outside the digest.
+export const AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION = 1 as const
+export const AGENTS_GUIDANCE_GENERATOR_VERSION = 'omx-agents-md-v1'
+const AGENTS_GUIDANCE_LEGACY_GENERATOR_VERSION = 'omx-agents-md-legacy-v1'
+const AGENTS_GUIDANCE_LEGACY_SECTION_ID = 'legacy-digest'
+
+export type Ownership =
+  | 'user-owned'
+  | 'omx-generated'
+  | 'omx-managed-block'
+  | 'ambiguous'
+  | 'malformed'
+
+export interface SectionRecord {
+  id: string
+  sha256: string
+  baseRef?: string
+}
+
+export interface OwnershipRecord {
+  schemaVersion: typeof AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION
+  generatorVersion: string
+  scope: 'user' | 'project'
+  managedSections: SectionRecord[]
+}
+
+export interface AgentsClassificationIssue {
+  code: 'ambiguous-agents' | 'ambiguous-models' | 'ambiguous-policy'
+  nextStep: string
+}
+
+export interface AgentsManagedRegion {
+  start: number
+  end: number
+  maskedBlock: string
+}
+
+export interface AgentsFileClassification {
+  ownership: Ownership
+  issues: AgentsClassificationIssue[]
+  delimiterError?: string
+  hasGeneratedMarker: boolean
+  hasManagedBlock: boolean
+  managedRegionCount: number | null
+  modelRegionCount: number | null
+  policyRegionCount: number | null
+  policyBlocks: string[]
+  managedRegions: AgentsManagedRegion[]
+  modelsAmbiguous: boolean
+  policyAmbiguous: boolean
+  sections: SectionRecord[]
+  legacyDigest: string | undefined
+}
+
+export interface ClassifyAgentsFileOptions {
+  allowMultipleManagedRegions?: boolean
+  allowMultipleModelTables?: boolean
+}
+
+export type AgentsGuidanceRecordStatus = OwnershipRecord | 'missing' | 'invalid'
+
+export function agentsGuidanceRecordPath(agentsMdDst: string): string {
+  return join(dirname(agentsMdDst), '.omx', 'agents-guidance.json')
+}
+
+function parseBoundaryRegions(
+  text: string,
+  start: string,
+  end: string,
+): string[] | 'start' | 'end' {
+  const parts = text.split(start)
+  if (parts[0].includes(end)) return 'end'
+  const blocks: string[] = []
+  for (const part of parts.slice(1)) {
+    const at = part.indexOf(end)
+    if (at < 0) return 'start'
+    if (at !== part.lastIndexOf(end)) return 'end'
+    blocks.push(start + part.slice(0, at + end.length))
+  }
+  return blocks
+}
+
+function containsManagedBoundary(block: string): boolean {
+  return (
+    block.includes(OMX_MANAGED_AGENTS_START_MARKER) ||
+    block.includes(OMX_MANAGED_AGENTS_END_MARKER)
+  )
+}
+
+function offsetBoundaryRegions(
+  masked: string,
+  startMarker: string,
+  blocks: string[],
+): AgentsManagedRegion[] {
+  const regions: AgentsManagedRegion[] = []
+  let cursor = 0
+  for (const maskedBlock of blocks) {
+    const start = masked.indexOf(startMarker, cursor)
+    if (start < 0) break
+    const end = start + maskedBlock.length
+    cursor = end
+    regions.push({ start, end, maskedBlock })
+  }
+  return regions
+}
+
+function digestManagedRegion(region: string): string {
+  return createHash('sha256')
+    .update(stripUserOmxPolicyBlocks(region).trim())
+    .digest('hex')
+}
+
+export function classifyAgentsFile(
+  content: string,
+  options: ClassifyAgentsFileOptions = {},
+): AgentsFileClassification {
+  const masked = maskMarkdownFencedLines(content)
+  const issues: AgentsClassificationIssue[] = []
+  const parseRegions = (
+    code: AgentsClassificationIssue['code'],
+    label: string,
+    start: string,
+    end: string,
+  ): string[] | null => {
+    const result = parseBoundaryRegions(masked, start, end)
+    if (Array.isArray(result)) return result
+    issues.push({
+      code,
+      nextStep: `Review the unmatched ${label} ${result} delimiter before refreshing.`,
+    })
+    return null
+  }
+
+  const managed = parseRegions(
+    'ambiguous-agents',
+    'OMX:AGENTS',
+    OMX_MANAGED_AGENTS_START_MARKER,
+    OMX_MANAGED_AGENTS_END_MARKER,
+  )
+  const models = parseRegions(
+    'ambiguous-models',
+    'OMX:MODELS',
+    OMX_MODELS_START_MARKER,
+    OMX_MODELS_END_MARKER,
+  )
+  const policy = parseRegions(
+    'ambiguous-policy',
+    'USER:OMX:POLICY',
+    OMX_USER_POLICY_START_MARKER,
+    OMX_USER_POLICY_END_MARKER,
+  )
+
+  const overlap =
+    models?.some((block) =>
+      block.includes(OMX_USER_POLICY_START_MARKER) ||
+      block.includes(OMX_USER_POLICY_END_MARKER)) ||
+    policy?.some((block) =>
+      block.includes(OMX_MODELS_START_MARKER) ||
+      block.includes(OMX_MODELS_END_MARKER))
+  const multipleModels =
+    !options.allowMultipleModelTables && models !== null && models.length > 1
+  const ambiguousModels =
+    !models || Boolean(overlap) || multipleModels ||
+    Boolean(models?.some(containsManagedBoundary))
+  const ambiguousPolicy =
+    !policy || Boolean(overlap) ||
+    Boolean(policy?.some(containsManagedBoundary))
+
+  if (models && ambiguousModels) {
+    issues.push({
+      code: 'ambiguous-models',
+      nextStep: multipleModels
+        ? 'Check for multiple model tables before refreshing.'
+        : 'Review OMX:MODELS boundaries before refreshing.',
+    })
+  }
+  if (policy && ambiguousPolicy) {
+    issues.push({
+      code: 'ambiguous-policy',
+      nextStep: 'Review USER:OMX:POLICY boundaries before refreshing.',
+    })
+  }
+  if (
+    managed && !options.allowMultipleManagedRegions && managed.length > 1
+  ) {
+    issues.push({
+      code: 'ambiguous-agents',
+      nextStep: 'Check for multiple managed regions before refreshing.',
+    })
+  }
+
+  const delimiterError =
+    managedAgentsDelimiterError(masked) ?? userPolicyDelimiterError(masked)
+  const hasGeneratedMarker = isOmxGeneratedAgentsMd(masked)
+  const managedRegions = managed
+    ? offsetBoundaryRegions(masked, OMX_MANAGED_AGENTS_START_MARKER, managed)
+    : []
+  const modelRegions = models
+    ? offsetBoundaryRegions(masked, OMX_MODELS_START_MARKER, models)
+    : []
+
+  const sections: SectionRecord[] = []
+  if (managedRegions.length === 1) {
+    const region = managedRegions[0]
+    const body = content.slice(
+      region.start + OMX_MANAGED_AGENTS_START_MARKER.length,
+      region.end - OMX_MANAGED_AGENTS_END_MARKER.length,
+    )
+    sections.push({ id: 'managed-agents', sha256: digestManagedRegion(body) })
+  }
+  if (modelRegions.length === 1) {
+    const region = modelRegions[0]
+    const body = content.slice(
+      region.start + OMX_MODELS_START_MARKER.length,
+      region.end - OMX_MODELS_END_MARKER.length,
+    )
+    sections.push({ id: 'model-table', sha256: digestManagedRegion(body) })
+  }
+  if (managedRegions.length === 0 && hasGeneratedMarker) {
+    sections.push({
+      id: 'generated-file',
+      sha256: digestManagedRegion(content),
+    })
+  }
+
+  const ownership: Ownership = delimiterError
+    ? 'malformed'
+    : issues.length > 0
+      ? 'ambiguous'
+      : managedRegionCountOrNull(managed) > 0 ||
+          modelRegions.length > 0
+        ? 'omx-managed-block'
+        : hasGeneratedMarker
+          ? 'omx-generated'
+          : 'user-owned'
+
+  return {
+    ownership,
+    issues,
+    delimiterError,
+    hasGeneratedMarker,
+    hasManagedBlock: managedRegions.length > 0,
+    managedRegionCount: managed === null ? null : managed.length,
+    modelRegionCount: models === null ? null : models.length,
+    policyRegionCount: policy === null ? null : policy.length,
+    policyBlocks: policy === null ? extractUserOmxPolicyBlocks(masked) : policy,
+    managedRegions,
+    modelsAmbiguous: ambiguousModels,
+    policyAmbiguous: ambiguousPolicy,
+    sections,
+    legacyDigest: managedAgentsDigest(content),
+  }
+}
+
+function managedRegionCountOrNull(regions: string[] | null): number {
+  return regions === null ? 0 : regions.length
+}
+
+export function parseAgentsGuidanceRecord(
+  raw: string,
+  scope?: 'user' | 'project',
+): OwnershipRecord | 'invalid' {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return 'invalid'
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'invalid'
+  }
+  const value = parsed as Record<string, unknown>
+  if (value.schemaVersion === undefined && value.version === 1) {
+    if (!scope) return 'invalid'
+    if (
+      typeof value.sha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(value.sha256)
+    ) return 'invalid'
+    return {
+      schemaVersion: AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION,
+      generatorVersion: AGENTS_GUIDANCE_LEGACY_GENERATOR_VERSION,
+      scope,
+      managedSections: [{
+        id: AGENTS_GUIDANCE_LEGACY_SECTION_ID,
+        sha256: value.sha256.toLowerCase(),
+      }],
+    }
+  }
+  if (value.schemaVersion !== AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION) {
+    return 'invalid'
+  }
+  if (
+    typeof value.generatorVersion !== 'string' ||
+    value.generatorVersion.trim() === ''
+  ) return 'invalid'
+  if (value.scope !== 'user' && value.scope !== 'project') return 'invalid'
+  if (!Array.isArray(value.managedSections) || value.managedSections.length === 0) {
+    return 'invalid'
+  }
+  const seen = new Set<string>()
+  const managedSections: SectionRecord[] = []
+  for (const item of value.managedSections) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return 'invalid'
+    }
+    const section = item as Record<string, unknown>
+    if (
+      typeof section.id !== 'string' ||
+      section.id === '' ||
+      seen.has(section.id)
+    ) return 'invalid'
+    if (
+      typeof section.sha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(section.sha256)
+    ) return 'invalid'
+    if (
+      section.baseRef !== undefined &&
+      (typeof section.baseRef !== 'string' || section.baseRef === '')
+    ) return 'invalid'
+    seen.add(section.id)
+    managedSections.push({
+      id: section.id,
+      sha256: section.sha256.toLowerCase(),
+      ...(section.baseRef === undefined ? {} : { baseRef: section.baseRef }),
+    })
+  }
+  return {
+    schemaVersion: AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION,
+    generatorVersion: value.generatorVersion,
+    scope: value.scope,
+    managedSections,
+  }
+}
+
+export async function readAgentsGuidanceRecord(
+  agentsMdDst: string,
+  scope?: 'user' | 'project',
+): Promise<AgentsGuidanceRecordStatus> {
+  const recordPath = agentsGuidanceRecordPath(agentsMdDst)
+  try {
+    const info = await lstat(recordPath)
+    if (!info.isFile()) return 'invalid'
+    return parseAgentsGuidanceRecord(await readFile(recordPath, 'utf-8'), scope)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    return 'invalid'
+  }
+}
+
+export function serializeAgentsGuidanceRecord(
+  content: string,
+  scope: 'user' | 'project',
+): string | undefined {
+  const classification = classifyAgentsFile(content)
+  if (
+    classification.ownership !== 'omx-generated' &&
+    classification.ownership !== 'omx-managed-block'
+  ) return undefined
+  if (classification.sections.length === 0) return undefined
+  const record: OwnershipRecord = {
+    schemaVersion: AGENTS_GUIDANCE_RECORD_SCHEMA_VERSION,
+    generatorVersion: AGENTS_GUIDANCE_GENERATOR_VERSION,
+    scope,
+    managedSections: classification.sections,
+  }
+  return `${JSON.stringify(record, null, 2)}\n`
+}
+
+function canonicalSectionId(id: string): string {
+  // Legacy records could hash a whole generated file before it was wrapped in
+  // an explicit OMX:AGENTS block. Both describe the same generated section.
+  return id === 'generated-file' ? 'managed-agents' : id
+}
+
+export function guidanceSectionsMatch(
+  classification: AgentsFileClassification,
+  record: OwnershipRecord,
+): boolean {
+  if (
+    record.generatorVersion === AGENTS_GUIDANCE_LEGACY_GENERATOR_VERSION &&
+    record.managedSections.length === 1 &&
+    record.managedSections[0]?.id === AGENTS_GUIDANCE_LEGACY_SECTION_ID
+  ) {
+    return classification.legacyDigest === record.managedSections[0].sha256
+  }
+  if (classification.sections.length !== record.managedSections.length) {
+    return false
+  }
+  const current = new Map(
+    classification.sections.map((section) => [
+      canonicalSectionId(section.id),
+      section.sha256,
+    ]),
+  )
+  const seen = new Set<string>()
+  return record.managedSections.every((section) => {
+    const id = canonicalSectionId(section.id)
+    if (seen.has(id)) return false
+    seen.add(id)
+    return current.get(id) === section.sha256
+  })
+}
+
+export interface PlanGuidanceChangeInput {
+  operation: 'refresh' | 'uninstall'
+  existing: string
+  incoming?: string
+  record: AgentsGuidanceRecordStatus
+  scope: 'user' | 'project'
+  allowMultipleManagedRegions?: boolean
+  allowMultipleModelTables?: boolean
+}
+
+export interface GuidanceChangePlan {
+  operation: 'refresh' | 'uninstall'
+  action: 'write' | 'unchanged' | 'conflict' | 'skip' | 'remove' | 'noop'
+  reason: string
+  message?: string
+  classification: AgentsFileClassification
+  record: AgentsGuidanceRecordStatus
+}
+
+export function planGuidanceChange(
+  input: PlanGuidanceChangeInput,
+): GuidanceChangePlan {
+  const classification = classifyAgentsFile(input.existing, {
+    allowMultipleManagedRegions: input.allowMultipleManagedRegions,
+    allowMultipleModelTables: input.allowMultipleModelTables,
+  })
+  const base = {
+    operation: input.operation,
+    classification,
+    record: input.record,
+  }
+  if (classification.ownership === 'malformed') {
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'malformed',
+      message: classification.delimiterError,
+    }
+  }
+  if (classification.ownership === 'ambiguous') {
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'ambiguous',
+      message:
+        classification.issues[0]?.nextStep ??
+        'Review ambiguous AGENTS.md ownership boundaries before writing.',
+    }
+  }
+
+  if (input.operation === 'refresh') {
+    if (input.record === 'invalid') {
+      return {
+        ...base,
+        action: 'conflict',
+        reason: 'invalid-record',
+        message:
+          'The recorded AGENTS.md ownership baseline is invalid or has an unsupported schema version.',
+      }
+    }
+    if (input.record !== 'missing') {
+      if (input.record.scope !== input.scope) {
+        return {
+          ...base,
+          action: 'conflict',
+          reason: 'scope-mismatch',
+          message:
+            'The recorded AGENTS.md ownership baseline belongs to a different scope.',
+        }
+      }
+      if (!guidanceSectionsMatch(classification, input.record)) {
+        return {
+          ...base,
+          action: 'conflict',
+          reason: 'record-mismatch',
+          message: 'Local edits detected inside the OMX-managed AGENTS.md region.',
+        }
+      }
+    }
+    if (input.incoming !== undefined && input.incoming === input.existing) {
+      return { ...base, action: 'unchanged', reason: 'content-current' }
+    }
+    return { ...base, action: 'write', reason: 'refresh' }
+  }
+
+  const hasOwnedContent =
+    classification.hasManagedBlock || classification.hasGeneratedMarker
+  if (!hasOwnedContent) {
+    return { ...base, action: 'noop', reason: 'user-owned' }
+  }
+  if (input.record === 'invalid') {
+    return {
+      ...base,
+      action: 'skip',
+      reason: 'invalid-record',
+      message:
+        'OMX-generated content differs from its recorded baseline or the record schema version is unsupported.',
+    }
+  }
+  if (input.record !== 'missing') {
+    if (input.record.scope !== input.scope) {
+      return {
+        ...base,
+        action: 'skip',
+        reason: 'scope-mismatch',
+        message:
+          'OMX-generated content differs from its recorded baseline because the record scope does not match.',
+      }
+    }
+    if (!guidanceSectionsMatch(classification, input.record)) {
+      return {
+        ...base,
+        action: 'skip',
+        reason: 'record-mismatch',
+        message: 'OMX-generated content differs from its recorded baseline.',
+      }
+    }
+  }
+  return { ...base, action: 'remove', reason: 'verified' }
+}
+
+export function managedAgentsDigest(content: string): string | undefined {
+  let region: string | undefined
+  const visible = maskMarkdownFencedLines(content)
+  const managedStart = visible.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
+  const managedEnd = visible.lastIndexOf(OMX_MANAGED_AGENTS_END_MARKER)
+  if (managedStart >= 0 && managedEnd > managedStart) {
+    region = content.slice(
+      managedStart + OMX_MANAGED_AGENTS_START_MARKER.length,
+      managedEnd,
+    )
+  } else if (isOmxGeneratedAgentsMd(content)) {
+    region = content
+  } else {
+    const modelsStart = visible.indexOf(OMX_MODELS_START_MARKER)
+    const modelsEnd = visible.lastIndexOf(OMX_MODELS_END_MARKER)
+    if (modelsStart >= 0 && modelsEnd > modelsStart) {
+      region = content.slice(
+        modelsStart + OMX_MODELS_START_MARKER.length,
+        modelsEnd,
+      )
+    }
+  }
+  if (region === undefined) return undefined
+  return createHash('sha256')
+    .update(stripUserOmxPolicyBlocks(region).trim())
+    .digest('hex')
+}
+
+export function preserveUserOmxPolicyBlocks(
+  existingContent: string,
+  nextContent: string,
+): string {
+  const visibleNext = maskMarkdownFencedLines(nextContent)
+  const missingBlocks = extractUserOmxPolicyBlocks(existingContent).filter(
+    (block) => !visibleNext.includes(block),
+  )
+  if (missingBlocks.length === 0) return nextContent
+
+  const normalizedNext = nextContent.endsWith('\n') ? nextContent : `${nextContent}\n`
+  return `${normalizedNext.trimEnd()}\n\n${missingBlocks.join('\n\n')}\n`
+}
 export function upsertManagedAgentsBlock(
   existingContent: string,
   managedContent: string,
 ): string {
-  const normalizedExisting = existingContent.endsWith('\n')
-    ? existingContent
-    : `${existingContent}\n`
+  if (
+    managedAgentsDelimiterError(existingContent) ||
+    userPolicyDelimiterError(existingContent)
+  ) return existingContent
+
   const normalizedManaged = managedContent.endsWith('\n')
     ? managedContent
     : `${managedContent}\n`
+  const visible = maskMarkdownFencedLines(existingContent)
+  const startIndex = visible.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
+  const endIndex = visible.indexOf(OMX_MANAGED_AGENTS_END_MARKER)
+  if (startIndex >= 0 && endIndex > startIndex) {
+    const bodyStart = startIndex + OMX_MANAGED_AGENTS_START_MARKER.length
+    const body = preserveUserOmxPolicyBlocks(
+      existingContent.slice(bodyStart, endIndex),
+      normalizedManaged,
+    )
+    return `${existingContent.slice(0, bodyStart)}\n${body.trimEnd()}\n${existingContent.slice(endIndex)}`
+  }
+
+  if (isOmxGeneratedAgentsMd(existingContent)) {
+    return preserveUserOmxPolicyBlocks(existingContent, normalizedManaged)
+  }
+
   const block = [
     OMX_MANAGED_AGENTS_START_MARKER,
     normalizedManaged.trimEnd(),
     OMX_MANAGED_AGENTS_END_MARKER,
   ].join('\n')
 
-  const startIndex = normalizedExisting.indexOf(OMX_MANAGED_AGENTS_START_MARKER)
-  const endIndex = normalizedExisting.indexOf(OMX_MANAGED_AGENTS_END_MARKER)
-
-  if (startIndex >= 0 && endIndex > startIndex) {
-    const replaceEnd = endIndex + OMX_MANAGED_AGENTS_END_MARKER.length
-    const next = `${normalizedExisting.slice(0, startIndex)}${block}${normalizedExisting.slice(replaceEnd)}`
-    return next.endsWith('\n') ? next : `${next}\n`
-  }
-
-  return `${normalizedExisting.trimEnd()}\n\n${block}\n`
+  return `${existingContent.trimEnd()}\n\n${block}\n`
 }
 
 export function addGeneratedAgentsMarker(content: string): string {
@@ -83,11 +826,12 @@ export function addGeneratedAgentsMarker(content: string): string {
   const autonomyDirectiveEnd = content.indexOf(AUTONOMY_DIRECTIVE_END_MARKER)
   if (autonomyDirectiveEnd >= 0) {
     const insertAt = autonomyDirectiveEnd + AUTONOMY_DIRECTIVE_END_MARKER.length
-    const hasImmediateNewline = content[insertAt] === '\n'
-    const insertionPoint = hasImmediateNewline ? insertAt + 1 : insertAt
+    const lineEnding = content.startsWith('\r\n', insertAt) ? '\r\n' : '\n'
+    const hasImmediateNewline = content.startsWith(lineEnding, insertAt)
+    const insertionPoint = hasImmediateNewline ? insertAt + lineEnding.length : insertAt
     return (
       content.slice(0, insertionPoint) +
-      `${OMX_GENERATED_AGENTS_MARKER}\n` +
+      `${OMX_GENERATED_AGENTS_MARKER}${lineEnding}` +
       content.slice(insertionPoint)
     )
   }

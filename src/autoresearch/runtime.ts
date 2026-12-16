@@ -8,6 +8,8 @@ import {
   type AutoresearchKeepPolicy,
   type AutoresearchMissionContract,
 } from './contracts.js';
+import { appendGitInfoExclude } from '../utils/git-layout.js';
+import { renderCodeGraphInstructions, resolveWorktreeToolContext, type WorktreeToolContext } from '../utils/worktree-tool-context.js';
 
 export type AutoresearchCandidateStatus = 'candidate' | 'noop' | 'abort' | 'interrupted';
 export type AutoresearchDecisionStatus = 'baseline' | 'keep' | 'discard' | 'ambiguous' | 'noop' | 'abort' | 'interrupted' | 'error';
@@ -185,21 +187,9 @@ function tryResolveGitCommit(worktreePath: string, ref: string): string | null {
   return resolved || null;
 }
 
-async function writeGitInfoExclude(worktreePath: string, pattern: string): Promise<void> {
-  const excludePath = readGit(worktreePath, ['rev-parse', '--git-path', 'info/exclude']);
-  const existing = existsSync(excludePath)
-    ? await readFile(excludePath, 'utf-8')
-    : '';
-  const lines = new Set(existing.split(/\r?\n/).filter(Boolean));
-  if (lines.has(pattern)) return;
-  const next = `${existing}${existing.endsWith('\n') || existing.length === 0 ? '' : '\n'}${pattern}\n`;
-  await ensureParentDir(excludePath);
-  await writeFile(excludePath, next, 'utf-8');
-}
-
 async function ensureRuntimeExcludes(worktreePath: string): Promise<void> {
   for (const file of AUTORESEARCH_WORKTREE_EXCLUDES) {
-    await writeGitInfoExclude(worktreePath, file);
+    appendGitInfoExclude(worktreePath, file);
   }
 }
 
@@ -422,17 +412,6 @@ async function readAutoresearchLedgerEntries(ledgerFile: string): Promise<Autore
   return Array.isArray(parsed.entries) ? parsed.entries : [];
 }
 
-export async function countTrailingAutoresearchNoops(ledgerFile: string): Promise<number> {
-  const entries = await readAutoresearchLedgerEntries(ledgerFile);
-  let count = 0;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (!entry || entry.kind !== 'iteration' || entry.decision !== 'noop') break;
-    count += 1;
-  }
-  return count;
-}
-
 function formatAutoresearchInstructionSummary(
   entries: AutoresearchLedgerEntry[],
   maxEntries = 3,
@@ -644,6 +623,7 @@ export function buildAutoresearchInstructions(
     keepPolicy: AutoresearchKeepPolicy;
     previousIterationOutcome?: string | null;
     recentLedgerSummary?: AutoresearchInstructionLedgerSummary[];
+    toolContext?: WorktreeToolContext;
   },
 ): string {
   return [
@@ -661,6 +641,7 @@ export function buildAutoresearchInstructions(
     `Results file: ${context.resultsFile}`,
     `Candidate artifact: ${context.candidateFile}`,
     `Keep policy: ${context.keepPolicy}`,
+    ...(context.toolContext && renderCodeGraphInstructions(context.toolContext) ? ['', renderCodeGraphInstructions(context.toolContext)] : []),
     '',
     'Iteration state snapshot:',
     '```json',
@@ -776,6 +757,12 @@ async function writeInstructionsFile(contract: AutoresearchMissionContract, mani
       keepPolicy: manifest.keep_policy,
       previousIterationOutcome: instructionContext.previousIterationOutcome,
       recentLedgerSummary: instructionContext.recentLedgerSummary,
+      toolContext: resolveWorktreeToolContext({
+        cwd: manifest.worktree_path,
+        scope: 'autoresearch',
+        repoRoot: manifest.repo_root,
+        worktreeRoot: manifest.worktree_path,
+      }),
     })}\n`,
     'utf-8',
   );

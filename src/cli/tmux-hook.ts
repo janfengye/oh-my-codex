@@ -282,6 +282,23 @@ function detectInitialTarget(): InitialTargetDetection | null {
     }
   }
 
+  const envPane = process.env.TMUX && typeof process.env.TMUX_PANE === 'string'
+    ? process.env.TMUX_PANE.trim()
+    : '';
+  if (envPane) {
+    const pane = runTmux(['display-message', '-p', '-t', envPane, '#{pane_id}']);
+    if (pane.ok && pane.stdout) {
+      const session = runTmux(['display-message', '-p', '-t', envPane, '#S']);
+      return {
+        target: { type: 'pane', value: pane.stdout },
+        sessionName: session.ok && session.stdout ? session.stdout : undefined,
+      };
+    }
+    return {
+      target: { type: 'pane', value: envPane },
+    };
+  }
+
   const currentClientPane = runTmux(['display-message', '-p', '#{pane_id}']);
   if (currentClientPane.ok && currentClientPane.stdout) {
     const session = runTmux(['display-message', '-p', '#S']);
@@ -370,14 +387,17 @@ async function showTmuxHookStatus(): Promise<void> {
 
   console.log('tmux-hook status');
   console.log('----------------');
-  const { config, initResult } = await loadConfigForCommand('status', cwd);
   const configPath = tmuxHookConfigPath(cwd);
+  if (!existsSync(configPath)) {
+    console.log(`Config: missing (${configPath}); run omx tmux-hook init`);
+    console.log(`State: ${existsSync(statePath) ? statePath : 'missing'}`);
+    console.log(`Log (today): ${existsSync(logPath) ? logPath : 'none yet'}`);
+    return;
+  }
+  const config = await readValidatedConfig(cwd);
   console.log(`Config: ${configPath}`);
   console.log(`Enabled: ${config.enabled ? 'yes' : 'no'}`);
   console.log(`Target: ${config.target.type}:${config.target.value}`);
-  if (initResult?.usedPlaceholderTarget) {
-    console.log('Target Status: placeholder (set `target.value` to enable injection)');
-  }
   console.log(`Allowed Modes: ${config.allowed_modes.join(', ')}`);
   console.log(`Cooldown: ${config.cooldown_ms}ms`);
   console.log(`Max Injections/Pane: ${config.max_injections_per_session}`);

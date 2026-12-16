@@ -1,8 +1,16 @@
-import { statSync } from 'fs';
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from 'child_process';
+import { accessSync, constants, statSync } from 'fs';
+import {
+  spawn,
+  spawnSync,
+  type ChildProcess,
+  type SpawnOptions,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from 'child_process';
 import { basename, delimiter, dirname, extname, join, resolve } from 'path';
 
 type ExistsSyncLike = (path: string) => boolean;
+type SpawnLike = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 type SpawnSyncLike = typeof spawnSync;
 
 export type SpawnErrorKind = 'missing' | 'blocked' | 'error';
@@ -16,6 +24,11 @@ export interface PlatformCommandSpec {
 export interface ProbedPlatformCommand {
   spec: PlatformCommandSpec;
   result: SpawnSyncReturns<string>;
+}
+
+export interface SpawnedPlatformCommand {
+  spec: PlatformCommandSpec;
+  child: ChildProcess;
 }
 
 const WINDOWS_DEFAULT_PATHEXT = ['.com', '.exe', '.bat', '.cmd', '.ps1'];
@@ -33,6 +46,16 @@ const WINDOWS_NODE_HOSTED_COMMANDS: Record<string, string[]> = {
 function existsFileSync(path: string): boolean {
   try {
     return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFileSync(path: string): boolean {
+  if (!existsFileSync(path)) return false;
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -148,10 +171,16 @@ function resolvePosixCommandPath(
     return existsImpl(candidate) ? candidate : null;
   }
 
-  const pathEntries = String(env.PATH ?? env.Path ?? '')
-    .split(delimiter)
-    .map((value) => value.trim())
-    .filter(Boolean);
+  // Empty PATH components resolve to the current directory under execvp
+  // semantics, so discovery must consider them to stay consistent with how a
+  // later bare-binary spawn actually resolves the command. Components are
+  // used verbatim: POSIX PATH components are colon-delimited pathnames, so
+  // whitespace is data and must not be trimmed into an empty component. An
+  // absent PATH falls back to Node's Unix default /usr/bin:/bin, while an
+  // explicitly empty PATH probes only the current directory.
+  const rawPath = env.PATH ?? env.Path;
+  const pathValue = rawPath === undefined ? '/usr/bin:/bin' : String(rawPath);
+  const pathEntries = pathValue.split(delimiter).map((entry) => (entry === '' ? '.' : entry));
 
   for (const entry of pathEntries) {
     const candidate = resolve(entry, trimmed);
@@ -197,7 +226,7 @@ export function resolveCommandPathForPlatform(
   command: string,
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
-  existsImpl: ExistsSyncLike = existsFileSync,
+  existsImpl: ExistsSyncLike = platform === 'win32' ? existsFileSync : isExecutableFileSync,
 ): string | null {
   if (platform === 'win32') {
     return resolveWindowsCommandPath(command, env, existsImpl);
@@ -208,9 +237,26 @@ export function resolveCommandPathForPlatform(
 export function resolveTmuxBinaryForPlatform(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
-  existsImpl: ExistsSyncLike = existsFileSync,
+  existsImpl?: ExistsSyncLike,
 ): string | null {
   return resolveCommandPathForPlatform('tmux', platform, env, existsImpl);
+}
+
+const CMUX_RUNTIME_ENV_SIGNALS = ['CMUX_SOCKET_PATH', 'CMUX_SOCKET'] as const;
+
+/**
+ * Detects whether OMX is running under cmux, whose `tmux` binary is a shim
+ * (`~/.cmuxterm/.../tmux` -> `cmux __tmux-compat`) that does not implement
+ * tmux's `split-window -e KEY=VALUE` environment option. Under cmux the `-e`
+ * flags leak into the spawned pane's shell command, so pane-spawn callers must
+ * deliver env vars without relying on `-e`. cmux exports these socket env vars
+ * for every session it manages, which is a stable runtime marker.
+ */
+export function isRunningUnderCmux(env: NodeJS.ProcessEnv = process.env): boolean {
+  return CMUX_RUNTIME_ENV_SIGNALS.some((key) => {
+    const value = env[key];
+    return typeof value === 'string' && value.trim() !== '';
+  });
 }
 
 export function buildPlatformCommandSpec(
@@ -288,4 +334,24 @@ export function spawnPlatformCommandSync(
   };
   const retryResult = spawnImpl(retrySpec.command, retrySpec.args, spawnOptions);
   return { spec: retrySpec, result: retryResult };
+}
+
+export function spawnPlatformCommand(
+  command: string,
+  args: string[],
+  options: SpawnOptions = {},
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  existsImpl: ExistsSyncLike = existsFileSync,
+  spawnImpl: SpawnLike = spawn,
+): SpawnedPlatformCommand {
+  const spec = buildPlatformCommandSpec(command, args, platform, env, existsImpl);
+  const baseOptions = platform === 'win32' ? { ...options, windowsHide: true } : options;
+  const spawnOptions = shouldUseWindowsVerbatimArguments(platform, spec)
+    ? { ...baseOptions, windowsVerbatimArguments: true }
+    : baseOptions;
+  return {
+    spec,
+    child: spawnImpl(spec.command, spec.args, spawnOptions),
+  };
 }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { initTeamState, enqueueDispatchRequest, readDispatchRequest } from '../../team/state.js';
-import { buildTmuxSessionName, buildWindowsMsysBackgroundHelperBootstrapScript } from '../../cli/index.js';
+import { buildWindowsMsysBackgroundHelperBootstrapScript } from '../../cli/index.js';
 import { writeSessionStart } from '../session.js';
 
 const DEFAULT_AUTO_NUDGE_RESPONSE = 'continue with the current task only if it is already authorized';
@@ -133,13 +133,15 @@ async function writeCanonicalWatcherTeamFixture(
     },
     tmux_session: `${teamName}:0`,
     leader_pane_id: '%42',
+    leader_pane_pid: 4242,
+    tmux_pane_owner_id: `team:${teamName}`,
     hud_pane_id: null,
     resize_hook_name: null,
     resize_hook_target: null,
     worker_count: 1,
     next_task_id: 1,
     workers: [
-      { name: 'worker-1', index: 1, pane_id: '%42', role: 'executor' },
+      { name: 'worker-1', index: 1, pane_id: '%42', pid: 4242, role: 'executor' },
     ],
     created_at: nowIso,
   };
@@ -148,8 +150,12 @@ async function writeCanonicalWatcherTeamFixture(
     name: teamName,
     tmux_session: `${teamName}:0`,
     leader_pane_id: '%42',
+    leader_pane_pid: 4242,
+    tmux_pane_owner_id: `team:${teamName}`,
+    hud_pane_id: null,
+    hud_pane_pid: null,
     workers: [
-      { name: 'worker-1', pane_id: '%42' },
+      { name: 'worker-1', pane_id: '%42', pid: 4242 },
     ],
   }, null, 2));
   await writeFile(join(teamDir, 'phase.json'), JSON.stringify({
@@ -157,6 +163,40 @@ async function writeCanonicalWatcherTeamFixture(
     updated_at: nowIso,
     transitions: terminal ? [{ from: 'team-exec', to: 'complete', at: nowIso }] : [],
   }, null, 2));
+}
+
+async function bindCanonicalDispatchWorkerFixture(
+  wd: string,
+  {
+    teamName = 'dispatch-team',
+    paneId = '%42',
+    panePid = 4242,
+    ownerId = `team:${teamName}`,
+    hudPaneId = null,
+  }: {
+    teamName?: string;
+    paneId?: string;
+    panePid?: number;
+    ownerId?: string;
+    hudPaneId?: string | null;
+  } = {},
+): Promise<void> {
+  for (const fileName of ['config.json', 'manifest.v2.json']) {
+    const statePath = join(wd, '.omx', 'state', 'team', teamName, fileName);
+    const state = JSON.parse(await readFile(statePath, 'utf8')) as Record<string, unknown>;
+    const workers = Array.isArray(state.workers) ? state.workers : [];
+    state.tmux_pane_owner_id = ownerId;
+    state.leader_pane_id = paneId;
+    state.leader_pane_pid = panePid;
+    state.hud_pane_id = hudPaneId;
+    state.hud_pane_pid = null;
+    state.workers = workers.map((worker, index) => (
+      index === 0 && worker && typeof worker === 'object'
+        ? { ...(worker as Record<string, unknown>), pane_id: paneId, pid: panePid }
+        : worker
+    ));
+    await writeFile(statePath, JSON.stringify(state, null, 2));
+  }
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -198,13 +238,26 @@ function defaultAutoNudgePattern(targetPane: string): RegExp {
 
 function buildFakeTmux(
   tmuxLogPath: string,
-  options: { failSendKeys?: boolean; failSendKeysMatch?: string } = {},
+  options: { failSendKeys?: boolean; failSendKeysMatch?: string; paneOwner?: string; panePid?: number; paneSession?: string; paneSessionId?: string; paneWindowId?: string; paneCurrentCommand?: string; paneStartCommand?: string; ralphPane?: { paneId: string; panePid: number; paneOwner: string } } = {},
 ): string {
   return `#!/usr/bin/env bash
 set -eu
 echo "$@" >> "${tmuxLogPath}"
 cmd="$1"
 shift || true
+if [[ "$cmd" == "list-panes" && "$#" -eq 3 && "$1" == "-a" && "$2" == "-F" && "$3" == "#{pane_id}\t#{pane_dead}\t#{pane_pid}" ]]; then
+  printf '%%42\t0\t${options.panePid ?? 4242}\n'
+  ${options.ralphPane ? `printf '${options.ralphPane.paneId.replace('%', '%%')}\\t0\\t${options.ralphPane.panePid}\\n'` : ''}
+  exit 0
+fi
+if [[ "$cmd" == "show-option" && "\${@: -1}" == "@omx_ralph_pane_owner_id" ]]; then
+  printf '%s\n' '${options.ralphPane?.paneOwner ?? options.paneOwner ?? 'ralph:owner'}'
+  exit 0
+fi
+if [[ "$cmd" == "show-option" && "\${@: -1}" == "@omx_team_pane_owner_id" ]]; then
+  printf '%s\n' '${options.paneOwner ?? 'team:dispatch-team'}'
+  exit 0
+fi
 if [[ "$cmd" == "capture-pane" ]]; then
   if [[ -n "\${OMX_TEST_CAPTURE_SEQUENCE_FILE:-}" && -f "\${OMX_TEST_CAPTURE_SEQUENCE_FILE}" ]]; then
     counterFile="\${OMX_TEST_CAPTURE_COUNTER_FILE:-\${OMX_TEST_CAPTURE_SEQUENCE_FILE}.idx}"
@@ -251,14 +304,103 @@ if [[ "$cmd" == "display-message" ]]; then
     dirname "${tmuxLogPath}"
     exit 0
   fi
+  if [[ "$fmt" == *"#{pane_id}"* && "$fmt" == *"#{session_id}"* && "$fmt" == *"#{window_id}"* ]]; then
+    printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\n' '${options.ralphPane?.paneId ?? '%42'}' '${options.ralphPane?.panePid ?? options.panePid ?? 4242}' '${options.paneSession ?? 'session-test'}' '${options.paneSessionId ?? '$7'}' '${options.paneWindowId ?? '@9'}' '${options.ralphPane?.paneOwner ?? options.paneOwner ?? 'ralph:owner'}' '${options.paneCurrentCommand ?? 'codex'}' '${options.paneStartCommand ?? 'codex'}'
+    exit 0
+  fi
   if [[ "$fmt" == "#{pane_current_command}" ]]; then
-    echo "codex"
+    echo "${options.paneCurrentCommand ?? 'codex'}"
     exit 0
   fi
   if [[ "$fmt" == "#S" ]]; then
-    echo "\${OMX_TEST_TMUX_SESSION_NAME:-session-test}"
+    echo "${options.paneSession ?? '${OMX_TEST_TMUX_SESSION_NAME:-session-test}'}"
     exit 0
   fi
+  exit 0
+fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${tmuxLogPath}.buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${tmuxLogPath}.buffer" ]]; then cat "${tmuxLogPath}.buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  target=""
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -t) target="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ -f "${tmuxLogPath}.buffer" ]]; then
+    echo "send-keys -t \${target} -l $(cat "${tmuxLogPath}.buffer")" >> "${tmuxLogPath}"
+  fi
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${tmuxLogPath}.buffer"
+  exit 0
+fi
+if [[ "$cmd" == "if-shell" ]]; then
+  forceFormat=0
+  target=""
+  while [[ "\$#" -gt 0 ]]; do
+    case "\$1" in
+      -F)
+        forceFormat=1
+        shift
+        ;;
+      -t)
+        target="\$2"
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  condition="\${1:-}"
+  success="\${2:-}"
+  denied="\${3:-}"
+  currentCommand="${options.paneCurrentCommand ?? 'codex'}"
+  startCommand="${options.paneStartCommand ?? 'codex'}"
+  sessionName="${options.paneSession ?? 'session-test'}"
+  sessionId='${options.paneSessionId ?? '$7'}'
+  windowId='${options.paneWindowId ?? '@9'}'
+  paneId="${options.ralphPane?.paneId ?? '%42'}"
+  panePid="${options.ralphPane?.panePid ?? options.panePid ?? 4242}"
+  paneOwner="${options.ralphPane?.paneOwner ?? options.paneOwner ?? 'ralph:owner'}"
+  if [[ "$forceFormat" != "1" || "$target" != "$paneId" || "$condition" != *"#{pane_id},$paneId"* || "$condition" != *"#{pane_dead},0"* || "$condition" != *"#{pane_pid},$panePid"* || "$condition" != *"#{session_name},$sessionName"* || "$condition" != *"#{session_id},$sessionId"* || "$condition" != *"#{window_id},$windowId"* || "$condition" != *"#{@omx_ralph_pane_owner_id},$paneOwner"* || "$condition" != *"#{pane_current_command},$currentCommand"* || "$condition" != *"#{pane_start_command},$startCommand"* ]]; then
+    if [[ "\$denied" == "display-message -p __omx_ralph_input_denied__" ]]; then
+      printf '__omx_ralph_input_denied__\n'
+    fi
+    exit 0
+  fi
+  receiptSeparator=' \\; display-message -p '
+  if [[ "\$success" != *"\$receiptSeparator"* ]]; then
+    printf '__omx_ralph_input_denied__\n'
+    exit 0
+  fi
+  sendCommand="\${success%%"\$receiptSeparator"*}"
+  receipt="\${success#*"\$receiptSeparator"}"
+  if [[ -z "\$sendCommand" || ! "\$receipt" =~ ^__omx_ralph_input_[a-z0-9]+__$ ]]; then
+    printf '__omx_ralph_input_denied__\n'
+    exit 0
+  fi
+  eval "set -- \$sendCommand"
+  if [[ "\$#" -lt 4 || "\$1" != "send-keys" || "\$2" != "-t" || "\$3" != "\$paneId" || ( "\$4" != "-l" && "\$4" != "C-m" && "\$4" != "Enter" ) || ( "\$4" == "-l" && "\$#" -ne 5 ) || ( ( "\$4" == "C-m" || "\$4" == "Enter" ) && "\$#" -ne 4 ) ]]; then
+    printf '__omx_ralph_input_denied__\n'
+    exit 0
+  fi
+  sendKeysArgs="\${*:2}"
+  if [[ "${options.failSendKeys === true ? '1' : '0'}" == "1" || ( -n "${options.failSendKeysMatch ?? ''}" && "\$sendKeysArgs" == *"${options.failSendKeysMatch ?? ''}"* ) ]]; then
+    echo 'send failed' >&2
+    exit 1
+  fi
+  echo "send-keys \$sendKeysArgs" >> "${tmuxLogPath}"
+  printf '%s\n' "\$receipt"
   exit 0
 fi
 if [[ "$cmd" == "send-keys" ]]; then
@@ -295,117 +437,13 @@ exit 0
 `;
 }
 
-function buildManagedRalphTmux(
-  tmuxLogPath: string,
-  options: {
-    cwd: string;
-    managedSessionName: string;
-    anchorPane: string;
-    livePane: string;
-    codexPanes?: Array<{ paneId: string; active?: boolean; currentCommand?: string; startCommand?: string }>;
-    missingAnchor?: boolean;
-  },
-): string {
-  const { cwd, managedSessionName, anchorPane, livePane, codexPanes, missingAnchor = false } = options;
-  const panes = (codexPanes && codexPanes.length > 0)
-    ? codexPanes
-    : [{ paneId: livePane, active: true, currentCommand: 'codex', startCommand: 'codex' }];
-  const listPaneOutput = panes
-    .map((pane) => {
-      const paneId = pane.paneId;
-      const active = pane.active ? '1' : '0';
-      const currentCommand = pane.currentCommand || 'codex';
-      const startCommand = pane.startCommand || 'codex';
-      return `${paneId}\t${active}\t${currentCommand}\t${startCommand}`;
-    })
-    .join('\n');
-  const paneCommandBranches = panes
-    .map((pane) => {
-      const currentCommand = (pane.currentCommand || 'codex').replace(/"/g, '\\"');
-      const startCommand = (pane.startCommand || 'codex').replace(/"/g, '\\"');
-      return `  if [[ "$format" == "#{pane_current_command}" && "$target" == "${pane.paneId}" ]]; then
-    echo "${currentCommand}"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_start_command}" && "$target" == "${pane.paneId}" ]]; then
-    echo "${startCommand}"
-    exit 0
-  fi`;
-    })
-    .join('\n');
-  return `#!/usr/bin/env bash
-set -eu
-echo "$@" >> "${tmuxLogPath}"
-cmd="$1"
-shift || true
-if [[ "$cmd" == "display-message" ]]; then
-  target=""
-  format=""
-  while [[ "$#" -gt 0 ]]; do
-    case "$1" in
-      -p) shift ;;
-      -t) target="$2"; shift 2 ;;
-      *) format="$1"; shift ;;
-    esac
-  done
-  if [[ "$target" == "${anchorPane}" && "${missingAnchor ? '1' : '0'}" == "1" ]]; then
-    echo "pane missing" >&2
-    exit 1
-  fi
-  if [[ "$format" == "#{pane_in_mode}" ]]; then
-    echo "0"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_id}" ]]; then
-    echo "$target"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_current_path}" ]]; then
-    echo "${cwd}"
-    exit 0
-  fi
-${paneCommandBranches}
-  if [[ "$format" == "#S" ]]; then
-    if [[ "$target" == "${anchorPane}" || "$target" == "${livePane}" ]]; then
-      echo "${managedSessionName}"
-      exit 0
-    fi
-    echo "unknown target" >&2
-    exit 1
-  fi
-  exit 0
-fi
-if [[ "$cmd" == "list-panes" ]]; then
-  target=""
-  while [[ "$#" -gt 0 ]]; do
-    case "$1" in
-      -F) shift 2 ;;
-      -t) shift; target="$1" ;;
-    esac
-    shift || true
-  done
-  if [[ "$target" == "${managedSessionName}" ]]; then
-    printf '%s\n' "${listPaneOutput}"
-    exit 0
-  fi
-  echo "can't find session" >&2
-  exit 1
-fi
-if [[ "$cmd" == "capture-pane" ]]; then
-  exit 0
-fi
-if [[ "$cmd" == "send-keys" ]]; then
-  exit 0
-fi
-exit 0
-`;
-}
 function buildCleanNotifyEnv(
   overrides: Record<string, string> = {},
 ): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     OMX_TEAM_WORKER: '',
+    OMX_TEAM_INTERNAL_WORKER: '',
     OMX_TEAM_STATE_ROOT: '',
     OMX_TEAM_LEADER_CWD: '',
     OMX_MODEL_INSTRUCTIONS_FILE: '',
@@ -417,6 +455,10 @@ function buildCleanNotifyEnv(
     TMUX_PANE: '',
     ...overrides,
   };
+  if (overrides.OMX_TEAM_WORKER && overrides.OMX_TEAM_INTERNAL_WORKER === undefined) {
+    env.OMX_TEAM_INTERNAL_WORKER = overrides.OMX_TEAM_WORKER;
+  }
+  return env;
 }
 
 describe('notify-fallback watcher', () => {
@@ -449,8 +491,36 @@ describe('notify-fallback watcher', () => {
       const staleIso = new Date(Date.now() - 60_000).toISOString();
       const freshIso = new Date(Date.now() + 2_000).toISOString();
       const threadId = `thread-${sid}`;
+      const leaderThreadId = `leader-${sid}`;
       const staleTurn = `turn-stale-${sid}`;
       const freshTurn = `turn-fresh-${sid}`;
+      await writeFile(join(wd, '.omx', 'state', 'session.json'), JSON.stringify({ session_id: sid }));
+      await writeFile(join(wd, '.omx', 'state', 'subagent-tracking.json'), JSON.stringify({
+        schemaVersion: 1,
+        sessions: {
+          [sid]: {
+            session_id: sid,
+            leader_thread_id: leaderThreadId,
+            updated_at: staleIso,
+            threads: {
+              [leaderThreadId]: {
+                thread_id: leaderThreadId,
+                kind: 'leader',
+                first_seen_at: staleIso,
+                last_seen_at: staleIso,
+                turn_count: 1,
+              },
+              [threadId]: {
+                thread_id: threadId,
+                kind: 'subagent',
+                first_seen_at: staleIso,
+                last_seen_at: staleIso,
+                turn_count: 1,
+              },
+            },
+          },
+        },
+      }));
 
       const lines = [
         {
@@ -497,6 +567,12 @@ describe('notify-fallback watcher', () => {
       const fallbackLog = join(wd, '.omx', 'logs', `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
       const fallbackEntries = await readJsonLines(fallbackLog);
       assert.deepEqual(fallbackEntries.map((entry) => entry.type), ['fallback_notify']);
+
+      const tracking = JSON.parse(await readFile(join(wd, '.omx', 'state', 'subagent-tracking.json'), 'utf-8'));
+      const completedThread = tracking.sessions?.[sid]?.threads?.[threadId];
+      assert.equal(completedThread?.completed_at ? true : false, true);
+      assert.equal(completedThread?.last_completed_turn_id, freshTurn);
+      assert.equal(completedThread?.completion_source, 'notify-fallback-watcher');
     } finally {
       await rm(wd, { recursive: true, force: true });
       await rm(tempHome, { recursive: true, force: true });
@@ -1086,6 +1162,13 @@ describe('notify-fallback watcher', () => {
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(wd, '.omx', 'state', 'team-state.json'), JSON.stringify({
         active: true,
@@ -1157,6 +1240,13 @@ describe('notify-fallback watcher', () => {
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(wd, '.omx', 'state', 'team-state.json'), JSON.stringify({
         active: true,
@@ -1219,6 +1309,8 @@ describe('notify-fallback watcher', () => {
         name: 'dispatch-team',
         tmux_session: 'omx-team-dispatch-team',
         leader_pane_id: '%42',
+        leader_pane_pid: 4242,
+        tmux_pane_owner_id: 'team:dispatch-team',
       }, null, 2));
 
       const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
@@ -1418,6 +1510,46 @@ describe('notify-fallback watcher', () => {
     }
   });
 
+  it('does not keep leader mailbox nudges alive after the team becomes terminal', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-terminal-mailbox-'));
+    const fakeBinDir = join(wd, 'fake-bin');
+    const tmuxLogPath = join(wd, 'tmux.log');
+    try {
+      await writeCanonicalWatcherTeamFixture(wd, { coarseState: 'inactive', terminal: true });
+      await mkdir(join(wd, '.omx', 'state', 'team', 'dispatch-team', 'mailbox'), { recursive: true });
+      await mkdir(fakeBinDir, { recursive: true });
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await chmod(join(fakeBinDir, 'tmux'), 0o755);
+      await writeFile(join(wd, '.omx', 'state', 'team', 'dispatch-team', 'mailbox', 'leader-fixed.json'), JSON.stringify({
+        worker: 'leader-fixed',
+        messages: [{
+          message_id: 'terminal-msg',
+          from_worker: 'worker-1',
+          to_worker: 'leader-fixed',
+          body: 'must not wake a terminal team',
+          created_at: new Date().toISOString(),
+        }],
+      }, null, 2));
+
+      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+      const result = spawnSync(process.execPath, [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook], {
+        encoding: 'utf-8',
+        env: buildCleanNotifyEnv({
+          PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+          OMX_SESSION_ID: 'sess-current',
+        }),
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      assert.equal(await readFile(tmuxLogPath, 'utf8').catch(() => ''), '');
+      const logPath = join(wd, '.omx', 'logs', `notify-fallback-${new Date().toISOString().split('T')[0]}.jsonl`);
+      const logEntries = await readJsonLines(logPath);
+      assert.equal(logEntries.some((entry) => entry.type === 'leader_nudge_tick'), false);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
   it('does not run stalled-worker leader nudges from the fallback watcher when the leader is not stale', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-worker-stall-nudge-'));
     const fakeBinDir = join(wd, 'fake-bin');
@@ -1470,6 +1602,31 @@ if [[ "$cmd" == "display-message" ]]; then
   fi
   exit 0
 fi
+if [[ "$cmd" == "set-buffer" ]]; then
+  printf '%s' "\${@: -1}" > "${tmuxLogPath}.buffer"
+  exit 0
+fi
+if [[ "$cmd" == "show-buffer" ]]; then
+  if [[ -f "${tmuxLogPath}.buffer" ]]; then cat "${tmuxLogPath}.buffer"; fi
+  exit 0
+fi
+if [[ "$cmd" == "paste-buffer" ]]; then
+  target=""
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      -t) target="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ -f "${tmuxLogPath}.buffer" ]]; then
+    echo "send-keys -t \${target} -l $(cat "${tmuxLogPath}.buffer")" >> "${tmuxLogPath}"
+  fi
+  exit 0
+fi
+if [[ "$cmd" == "delete-buffer" ]]; then
+  rm -f "${tmuxLogPath}.buffer"
+  exit 0
+fi
 if [[ "$cmd" == "send-keys" ]]; then
   exit 0
 fi
@@ -1488,7 +1645,7 @@ if [[ "$cmd" == "list-panes" ]]; then
     printf "%%42 12345\n%%10 12346\n%%11 12347\n"
     exit 0
   fi
-  echo "%42 1"
+  printf "%%42\t0\t12345\n%%10\t0\t12346\n%%11\t0\t12347\n"
   exit 0
 fi
 exit 0
@@ -1510,9 +1667,10 @@ exit 0
         name: 'dispatch-team',
         tmux_session: 'omx-team-dispatch-team',
         leader_pane_id: '%42',
+        leader_pane_pid: 12345,
         workers: [
-          { name: 'worker-1', index: 1, pane_id: '%10' },
-          { name: 'worker-2', index: 2, pane_id: '%11' },
+          { name: 'worker-1', index: 1, pane_id: '%10', pid: 12346 },
+          { name: 'worker-2', index: 2, pane_id: '%11', pid: 12347 },
         ],
       }, null, 2));
       await writeFile(join(wd, '.omx', 'state', 'team', 'dispatch-team', 'tasks', 'task-1.json'), JSON.stringify({
@@ -1585,7 +1743,7 @@ exit 0
       );
       assert.equal(result.status, 0, result.stderr || result.stdout);
 
-      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
+      const tmuxLog = await readFile(tmuxLogPath, 'utf8').catch(() => '');
       assert.doesNotMatch(tmuxLog, /worker panes stalled/);
       assert.doesNotMatch(tmuxLog, /no progress 3m/);
       assert.doesNotMatch(tmuxLog, /leader stale/);
@@ -1760,6 +1918,84 @@ exit 0
       const tmuxHookLog = await readFile(tmuxHookLogPath, 'utf-8').catch(() => '');
       assert.equal(tmuxHookLog.trim(), '');
     } finally {
+      await rm(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('evaluates an idle stalled hud turn once instead of probing tmux every tick', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-auto-nudge-once-'));
+    const fakeBinDir = join(wd, 'fake-bin');
+    const tmuxLogPath = join(wd, 'tmux.log');
+    const codexHome = join(wd, 'codex-home');
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      await mkdir(join(wd, '.omx', 'logs'), { recursive: true });
+      await mkdir(join(wd, '.omx', 'state'), { recursive: true });
+      await mkdir(fakeBinDir, { recursive: true });
+      await mkdir(codexHome, { recursive: true });
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await chmod(join(fakeBinDir, 'tmux'), 0o755);
+      await writeFile(join(codexHome, '.omx-config.json'), JSON.stringify({
+        autoNudge: { enabled: true, delaySec: 0, ttlMs: 30_000 },
+      }, null, 2));
+      await writeSessionStart(wd, 'sess-idle-once');
+      await mkdir(join(wd, '.omx', 'state', 'sessions', 'sess-idle-once'), { recursive: true });
+      await writeFile(join(wd, '.omx', 'state', 'sessions', 'sess-idle-once', 'hud-state.json'), JSON.stringify({
+        last_turn_at: new Date(Date.now() - 6_000).toISOString(),
+        turn_count: 7,
+        last_agent_output: 'Finished. Nothing else is pending.',
+      }, null, 2));
+
+      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+      const watcherStatePath = join(wd, '.omx', 'state', 'notify-fallback-state.json');
+      child = spawn(
+        process.execPath,
+        [
+          watcherScript,
+          '--cwd', wd,
+          '--notify-script', notifyHook,
+          '--poll-ms', '50',
+          '--idle-max-poll-ms', '50',
+          '--parent-pid', String(process.pid),
+          '--max-lifetime-ms', '5000',
+        ],
+        {
+          cwd: wd,
+          stdio: 'ignore',
+          env: buildCleanNotifyEnv({
+            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
+            CODEX_HOME: codexHome,
+            OMX_SESSION_ID: 'sess-idle-once',
+            TMUX: '1',
+            TMUX_PANE: '%42',
+            OMX_NOTIFY_FALLBACK_AUTO_NUDGE_STALL_MS: '5000',
+            OMX_NOTIFY_FALLBACK_IDLE_MAX_POLL_MS: '50',
+          }),
+        },
+      );
+
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.fallback_auto_nudge?.last_reason === 'eligible_but_not_sent'
+            && watcherState.dispatch_drain?.run_count >= 40;
+        } catch {
+          return false;
+        }
+      }, 8000, 50);
+
+      const tmuxCalls = (await readFile(tmuxLogPath, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+      const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+      assert.ok(
+        tmuxCalls.length <= 30,
+        `expected one tmux probe pass for ${watcherState.dispatch_drain.run_count} ticks, saw ${tmuxCalls.length} calls`,
+      );
+    } finally {
+      if (child && isPidAlive(child.pid)) {
+        child.kill('SIGTERM');
+        await waitForExit(child, 4000).catch(() => {});
+      }
       await rm(wd, { recursive: true, force: true });
     }
   });
@@ -2017,6 +2253,7 @@ exit 0
       await writeFile(captureFile, '... ping ...');
 
       await initTeamState('dispatch-team', 'task', 'executor', 1, wd);
+      await bindCanonicalDispatchWorkerFixture(wd);
       const queued = await enqueueDispatchRequest('dispatch-team', {
         kind: 'inbox',
         to_worker: 'worker-1',
@@ -2050,9 +2287,9 @@ exit 0
       const tmuxLog = await readFile(tmuxLogPath, 'utf8');
       const typeMatches = tmuxLog.match(/send-keys -t %42 -l ping/g) || [];
       assert.equal(typeMatches.length, 1, 'fresh attempt should type once; retries with draft should be submit-only');
-      const cmMatches = tmuxLog.match(/send-keys -t %42 C-m/g) || [];
-      assert.ok(cmMatches.length > 0, 'submit should use C-m');
-      assert.ok(!/send-keys[^\n]*-l[^\n]*C-m/.test(tmuxLog), 'must keep -l payload and C-m submits isolated');
+      const enterMatches = tmuxLog.match(/send-keys -t %42 Enter/g) || [];
+      assert.ok(enterMatches.length > 0, 'submit should use the named Enter key');
+      assert.ok(!/send-keys[^\n]*-l[^\n]*Enter/.test(tmuxLog), 'must keep -l payload and Enter submits isolated');
 
       const request = await readDispatchRequest('dispatch-team', queued.request.request_id, wd);
       assert.equal(request?.status, 'pending');
@@ -2075,12 +2312,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -2150,6 +2394,41 @@ exit 0
     }
   });
 
+  it('fails closed for recycled, incomplete, HUD, taken-over, and command-drift Ralph pane bindings', async () => {
+    const cases = [
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner', panePid: 4243 }],
+      [{}, { paneOwner: 'ralph:owner' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'team:dispatch-team' }, { paneOwner: 'team:dispatch-team' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner', paneSession: 'other-session' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner', paneSessionId: '$8' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner', paneWindowId: '@10' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:other' }],
+      [{ tmux_pane_pid: 4242.9, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner' }],
+      [{ tmux_pane_pid: '4.242e3', tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner' }],
+      [{ tmux_pane_pid: '9007199254740992', tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner' }, { paneOwner: 'ralph:owner' }],
+      [{ tmux_pane_pid: 4242, tmux_session_name: 'session-test', tmux_session_id: '$7', tmux_window_id: '@9', tmux_pane_owner_id: 'ralph:owner', tmux_pane_current_command: 'codex', tmux_pane_start_command: 'codex' }, { paneOwner: 'ralph:owner', paneCurrentCommand: 'node' }],
+    ] as const;
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+    for (const [stateBinding, tmux] of cases) {
+      const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-binding-'));
+      const stateDir = join(wd, '.omx', 'state');
+      const fakeBinDir = join(wd, 'fake-bin');
+      const tmuxLogPath = join(wd, 'tmux.log');
+      try {
+        await mkdir(stateDir, { recursive: true }); await mkdir(fakeBinDir, { recursive: true });
+        await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, tmux)); await chmod(join(fakeBinDir, 'tmux'), 0o755);
+        await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({ active: true, current_phase: 'executing', tmux_pane_id: '%42', ...stateBinding }));
+        await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({ last_progress_at: new Date(Date.now() - 61_000).toISOString() }));
+        await writeFile(join(stateDir, 'notify-fallback-state.json'), JSON.stringify({ ralph_continue_steer: { last_sent_at: new Date(Date.now() - 61_000).toISOString() } }));
+        const result = spawnSync(process.execPath, [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook], { encoding: 'utf-8', env: { ...buildCleanNotifyEnv(), PATH: `${fakeBinDir}:${process.env.PATH || ''}` } });
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        assert.doesNotMatch(await readFile(tmuxLogPath, 'utf-8').catch(() => ''), /send-keys -t %42/);
+        if ('paneCurrentCommand' in tmux) assert.match(await readFile(tmuxLogPath, 'utf-8'), /if-shell -F -t %42/);
+      } finally { await rm(wd, { recursive: true, force: true }); }
+    }
+  });
+
   it('suppresses Ralph continue steer when hud progress is still fresh after cooldown', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-progress-fresh-'));
     const fakeBinDir = join(wd, 'fake-bin');
@@ -2165,6 +2444,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 5_000).toISOString(),
@@ -2209,12 +2495,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -2269,6 +2562,13 @@ exit 0
         current_phase: 'starting',
         started_at: new Date(Date.now() - 180_000).toISOString(),
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 180_000).toISOString(),
@@ -2322,6 +2622,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
         owner_omx_session_id: omxSessionId,
         owner_codex_session_id: codexSessionId,
       }, null, 2));
@@ -2404,6 +2711,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(statePath, JSON.stringify({
         ralph_continue_steer: {
@@ -2489,7 +2803,7 @@ exit 0
       assert.equal(run.status, 0, run.stderr || run.stdout);
 
       const watcherState = JSON.parse(await readFile(statePath, 'utf-8'));
-      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'pane_missing');
+      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'pane_binding_missing');
       assert.equal(watcherState.ralph_continue_steer?.pane_id, '');
 
       const tmuxLog = await readFile(tmuxLogPath, 'utf8').catch(() => '');
@@ -2500,424 +2814,53 @@ exit 0
     }
   });
 
-  it('rebinds a stale-but-present session-scoped Ralph shell pane to the live pane before continue steer', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-rebind-stale-anchor-'));
-    const fakeBinDir = join(wd, 'fake-bin');
-    const stateDir = join(wd, '.omx', 'state');
-    const tmuxLogPath = join(wd, 'tmux.log');
-    const watcherStatePath = join(stateDir, 'notify-fallback-state.json');
-    const sessionId = 'sess-ralph-rebind';
-    const sessionStateDir = join(stateDir, 'sessions', sessionId);
-    const ralphStatePath = join(sessionStateDir, 'ralph-state.json');
-    const anchorPane = '%99';
-    const livePane = '%42';
-    try {
-      await mkdir(sessionStateDir, { recursive: true });
-      await mkdir(fakeBinDir, { recursive: true });
-      await writeSessionStart(wd, sessionId);
-      const managedSessionName = buildTmuxSessionName(wd, sessionId);
-      await writeFile(join(fakeBinDir, 'tmux'), buildManagedRalphTmux(tmuxLogPath, {
-        cwd: wd,
-        managedSessionName,
-        anchorPane,
-        livePane,
-        codexPanes: [
-          { paneId: anchorPane, active: false, currentCommand: 'sh', startCommand: 'bash' },
-          { paneId: '%41', active: false, currentCommand: 'codex', startCommand: 'codex' },
-          { paneId: livePane, active: true, currentCommand: 'codex', startCommand: 'codex' },
-        ],
-      }));
-      await chmod(join(fakeBinDir, 'tmux'), 0o755);
-      await writeFile(ralphStatePath, JSON.stringify({
-        active: true,
-        current_phase: 'executing',
-        tmux_pane_id: anchorPane,
-      }, null, 2));
-      await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
-        last_progress_at: new Date(Date.now() - 61_000).toISOString(),
-      }, null, 2));
-      await writeFile(watcherStatePath, JSON.stringify({
-        ralph_continue_steer: {
-          last_sent_at: new Date(Date.now() - 61_000).toISOString(),
-        },
-      }, null, 2));
+  it('fails closed without rebinding stale, degraded, or missing Ralph pane anchors', async () => {
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+    for (const scenario of ['stale shell anchor', 'degraded codex anchor', 'missing anchor']) {
+      const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-no-rebind-'));
+      const fakeBinDir = join(wd, 'fake-bin');
+      const stateDir = join(wd, '.omx', 'state');
+      const tmuxLogPath = join(wd, 'tmux.log');
+      const ralphStatePath = join(stateDir, 'ralph-state.json');
+      try {
+        await mkdir(stateDir, { recursive: true });
+        await mkdir(fakeBinDir, { recursive: true });
+        await writeFile(tmuxLogPath, '');
+        await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
+        await chmod(join(fakeBinDir, 'tmux'), 0o755);
+        await writeFile(ralphStatePath, JSON.stringify({
+          active: true,
+          current_phase: 'executing',
+          tmux_pane_id: '%99',
+          tmux_pane_pid: 4242,
+          tmux_session_name: 'session-test',
+          tmux_session_id: '$7',
+          tmux_window_id: '@9',
+          tmux_pane_owner_id: 'ralph:owner',
+          tmux_pane_current_command: 'codex',
+          tmux_pane_start_command: 'codex',
+          scenario,
+        }, null, 2));
+        await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({ last_progress_at: new Date(Date.now() - 61_000).toISOString() }));
+        await writeFile(join(stateDir, 'notify-fallback-state.json'), JSON.stringify({ ralph_continue_steer: { last_sent_at: new Date(Date.now() - 61_000).toISOString() } }));
 
-      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-      const run = spawnSync(
-        process.execPath,
-        [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50'],
-        {
+        const run = spawnSync(process.execPath, [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook], {
           encoding: 'utf-8',
-          env: buildCleanNotifyEnv({
-            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
-          }),
-        },
-      );
-      assert.equal(run.status, 0, run.stderr || run.stdout);
+          env: buildCleanNotifyEnv({ PATH: `${fakeBinDir}:${process.env.PATH || ''}` }),
+        });
+        assert.equal(run.status, 0, run.stderr || run.stdout);
 
-      const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
-      assert.equal(persistedRalph.tmux_pane_id, livePane);
-      assert.match(persistedRalph.tmux_pane_set_at ?? '', /^\d{4}-\d{2}-\d{2}T/);
-
-      const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
-      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'sent');
-      assert.equal(watcherState.ralph_continue_steer?.pane_id, livePane);
-
-      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
-      assert.match(tmuxLog, /send-keys -t %42 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-      assert.doesNotMatch(tmuxLog, /send-keys -t %99 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-    } finally {
-      await rm(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('preserves newer Ralph state fields when a pane rebound happens after the state file advances', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-rebind-state-merge-'));
-    const fakeBinDir = join(wd, 'fake-bin');
-    const stateDir = join(wd, '.omx', 'state');
-    const tmuxLogPath = join(wd, 'tmux.log');
-    const watcherStatePath = join(stateDir, 'notify-fallback-state.json');
-    const sessionId = 'sess-ralph-rebind-merge';
-    const sessionStateDir = join(stateDir, 'sessions', sessionId);
-    const ralphStatePath = join(sessionStateDir, 'ralph-state.json');
-    const anchorPane = '%99';
-    const livePane = '%42';
-    try {
-      await mkdir(sessionStateDir, { recursive: true });
-      await mkdir(fakeBinDir, { recursive: true });
-      await writeSessionStart(wd, sessionId);
-      const managedSessionName = buildTmuxSessionName(wd, sessionId);
-      const fakeTmux = `#!/usr/bin/env bash
-set -eu
-echo "$@" >> "${tmuxLogPath}"
-cmd="$1"
-shift || true
-if [[ "$cmd" == "display-message" ]]; then
-  target=""
-  format=""
-  while [[ "$#" -gt 0 ]]; do
-    case "$1" in
-      -p) shift ;;
-      -t) target="$2"; shift 2 ;;
-      *) format="$1"; shift ;;
-    esac
-  done
-  if [[ "$format" == "#{pane_in_mode}" ]]; then
-    echo "0"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_id}" ]]; then
-    echo "$target"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_current_path}" ]]; then
-    echo "${wd}"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_current_command}" && "$target" == "${anchorPane}" ]]; then
-    echo "sh"
-    exit 0
-  fi
-  if [[ "$format" == "#{pane_start_command}" && "$target" == "${anchorPane}" ]]; then
-    echo "bash"
-    exit 0
-  fi
-  if [[ "$format" == "#S" && "$target" == "${anchorPane}" ]]; then
-    echo "${managedSessionName}"
-    exit 0
-  fi
-  exit 0
-fi
-if [[ "$cmd" == "list-panes" ]]; then
-  target=""
-  while [[ "$#" -gt 0 ]]; do
-    case "$1" in
-      -F) shift 2 ;;
-      -t) shift; target="$1" ;;
-    esac
-    shift || true
-  done
-  if [[ "$target" == "${managedSessionName}" ]]; then
-    cat > "${ralphStatePath}" <<'JSON'
-{
-  "active": true,
-  "current_phase": "reviewing",
-  "iteration": 11,
-  "owner_codex_session_id": "codex-updated-owner",
-  "tmux_pane_id": "%99"
-}
-JSON
-    printf "%%99\t0\tsh\tbash\n%%42\t1\tcodex\tcodex\n"
-    exit 0
-  fi
-  echo "can't find session" >&2
-  exit 1
-fi
-if [[ "$cmd" == "capture-pane" ]]; then
-  exit 0
-fi
-if [[ "$cmd" == "send-keys" ]]; then
-  exit 0
-fi
-exit 0
-`;
-      await writeFile(join(fakeBinDir, 'tmux'), fakeTmux);
-      await chmod(join(fakeBinDir, 'tmux'), 0o755);
-      await writeFile(ralphStatePath, JSON.stringify({
-        active: true,
-        current_phase: 'executing',
-        iteration: 1,
-        owner_codex_session_id: 'codex-stale-owner',
-        tmux_pane_id: anchorPane,
-      }, null, 2));
-      await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
-        last_progress_at: new Date(Date.now() - 61_000).toISOString(),
-      }, null, 2));
-      await writeFile(watcherStatePath, JSON.stringify({
-        ralph_continue_steer: {
-          last_sent_at: new Date(Date.now() - 61_000).toISOString(),
-        },
-      }, null, 2));
-
-      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-      const run = spawnSync(
-        process.execPath,
-        [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50'],
-        {
-          encoding: 'utf-8',
-          env: buildCleanNotifyEnv({
-            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
-          }),
-        },
-      );
-      assert.equal(run.status, 0, run.stderr || run.stdout);
-
-      const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
-      assert.equal(persistedRalph.tmux_pane_id, livePane);
-      assert.equal(persistedRalph.current_phase, 'reviewing');
-      assert.equal(persistedRalph.iteration, 11);
-      assert.equal(persistedRalph.owner_codex_session_id, 'codex-updated-owner');
-      assert.match(persistedRalph.tmux_pane_set_at ?? '', /^\d{4}-\d{2}-\d{2}T/);
-    } finally {
-      await rm(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('keeps the verified Ralph anchor pane when another codex pane is focused in the same managed session', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-keep-anchor-pane-'));
-    const fakeBinDir = join(wd, 'fake-bin');
-    const stateDir = join(wd, '.omx', 'state');
-    const tmuxLogPath = join(wd, 'tmux.log');
-    const watcherStatePath = join(stateDir, 'notify-fallback-state.json');
-    const sessionId = 'sess-ralph-keep-anchor';
-    const sessionStateDir = join(stateDir, 'sessions', sessionId);
-    const ralphStatePath = join(sessionStateDir, 'ralph-state.json');
-    const anchorPane = '%99';
-    const livePane = '%42';
-    try {
-      await mkdir(sessionStateDir, { recursive: true });
-      await mkdir(fakeBinDir, { recursive: true });
-      await writeSessionStart(wd, sessionId);
-      const managedSessionName = buildTmuxSessionName(wd, sessionId);
-      await writeFile(join(fakeBinDir, 'tmux'), buildManagedRalphTmux(tmuxLogPath, {
-        cwd: wd,
-        managedSessionName,
-        anchorPane,
-        livePane,
-        codexPanes: [
-          { paneId: anchorPane, active: false, currentCommand: 'codex', startCommand: 'codex' },
-          { paneId: livePane, active: true, currentCommand: 'codex', startCommand: 'codex' },
-        ],
-      }));
-      await chmod(join(fakeBinDir, 'tmux'), 0o755);
-      await writeFile(ralphStatePath, JSON.stringify({
-        active: true,
-        current_phase: 'executing',
-        tmux_pane_id: anchorPane,
-      }, null, 2));
-      await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
-        last_progress_at: new Date(Date.now() - 61_000).toISOString(),
-      }, null, 2));
-      await writeFile(watcherStatePath, JSON.stringify({
-        ralph_continue_steer: {
-          last_sent_at: new Date(Date.now() - 61_000).toISOString(),
-        },
-      }, null, 2));
-
-      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-      const run = spawnSync(
-        process.execPath,
-        [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50'],
-        {
-          encoding: 'utf-8',
-          env: buildCleanNotifyEnv({
-            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
-          }),
-        },
-      );
-      assert.equal(run.status, 0, run.stderr || run.stdout);
-
-      const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
-      assert.equal(persistedRalph.tmux_pane_id, anchorPane);
-      assert.equal(typeof persistedRalph.tmux_pane_set_at, 'undefined');
-
-      const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
-      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'sent');
-      assert.equal(watcherState.ralph_continue_steer?.pane_id, anchorPane);
-
-      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
-      assert.match(tmuxLog, /send-keys -t %99 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-      assert.doesNotMatch(tmuxLog, /send-keys -t %42 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-    } finally {
-      await rm(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('rebinds a shell-degraded codex anchor to the live pane before continue steer', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-rebind-degraded-codex-anchor-'));
-    const fakeBinDir = join(wd, 'fake-bin');
-    const stateDir = join(wd, '.omx', 'state');
-    const tmuxLogPath = join(wd, 'tmux.log');
-    const watcherStatePath = join(stateDir, 'notify-fallback-state.json');
-    const sessionId = 'sess-ralph-degraded-codex-anchor';
-    const sessionStateDir = join(stateDir, 'sessions', sessionId);
-    const ralphStatePath = join(sessionStateDir, 'ralph-state.json');
-    const anchorPane = '%99';
-    const livePane = '%42';
-    try {
-      await mkdir(sessionStateDir, { recursive: true });
-      await mkdir(fakeBinDir, { recursive: true });
-      await writeSessionStart(wd, sessionId);
-      const managedSessionName = buildTmuxSessionName(wd, sessionId);
-      await writeFile(join(fakeBinDir, 'tmux'), buildManagedRalphTmux(tmuxLogPath, {
-        cwd: wd,
-        managedSessionName,
-        anchorPane,
-        livePane,
-        codexPanes: [
-          { paneId: anchorPane, active: true, currentCommand: 'bash', startCommand: 'codex --model gpt-5' },
-          { paneId: livePane, active: false, currentCommand: 'codex', startCommand: 'codex' },
-        ],
-      }));
-      await chmod(join(fakeBinDir, 'tmux'), 0o755);
-      await writeFile(ralphStatePath, JSON.stringify({
-        active: true,
-        current_phase: 'executing',
-        tmux_pane_id: anchorPane,
-      }, null, 2));
-      await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
-        last_progress_at: new Date(Date.now() - 61_000).toISOString(),
-      }, null, 2));
-      await writeFile(watcherStatePath, JSON.stringify({
-        ralph_continue_steer: {
-          last_sent_at: new Date(Date.now() - 61_000).toISOString(),
-        },
-      }, null, 2));
-
-      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-      const run = spawnSync(
-        process.execPath,
-        [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50'],
-        {
-          encoding: 'utf-8',
-          env: buildCleanNotifyEnv({
-            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
-          }),
-        },
-      );
-      assert.equal(run.status, 0, run.stderr || run.stdout);
-
-      const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
-      assert.equal(persistedRalph.tmux_pane_id, livePane);
-      assert.match(persistedRalph.tmux_pane_set_at ?? '', /^\d{4}-\d{2}-\d{2}T/);
-
-      const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
-      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'sent');
-      assert.equal(watcherState.ralph_continue_steer?.pane_id, livePane);
-
-      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
-      assert.match(tmuxLog, /send-keys -t %42 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-      assert.doesNotMatch(tmuxLog, /send-keys -t %99 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-    } finally {
-      await rm(wd, { recursive: true, force: true });
-    }
-  });
-
-  it('falls back to the current managed session pane when the stored Ralph pane anchor is dead', async () => {
-    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-ralph-rebind-dead-anchor-'));
-    const fakeBinDir = join(wd, 'fake-bin');
-    const stateDir = join(wd, '.omx', 'state');
-    const tmuxLogPath = join(wd, 'tmux.log');
-    const watcherStatePath = join(stateDir, 'notify-fallback-state.json');
-    const sessionId = 'sess-ralph-dead-anchor';
-    const sessionStateDir = join(stateDir, 'sessions', sessionId);
-    const ralphStatePath = join(sessionStateDir, 'ralph-state.json');
-    const anchorPane = '%99';
-    const livePane = '%42';
-    try {
-      await mkdir(sessionStateDir, { recursive: true });
-      await mkdir(fakeBinDir, { recursive: true });
-      await writeSessionStart(wd, sessionId);
-      const managedSessionName = buildTmuxSessionName(wd, sessionId);
-      await writeFile(join(fakeBinDir, 'tmux'), buildManagedRalphTmux(tmuxLogPath, {
-        cwd: wd,
-        managedSessionName,
-        anchorPane,
-        livePane,
-        codexPanes: [
-          { paneId: '%41', active: false, currentCommand: 'codex', startCommand: 'codex' },
-          { paneId: livePane, active: true, currentCommand: 'codex', startCommand: 'codex' },
-        ],
-        missingAnchor: true,
-      }));
-      await chmod(join(fakeBinDir, 'tmux'), 0o755);
-      await writeFile(ralphStatePath, JSON.stringify({
-        active: true,
-        current_phase: 'executing',
-        tmux_pane_id: anchorPane,
-      }, null, 2));
-      await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
-        last_progress_at: new Date(Date.now() - 61_000).toISOString(),
-      }, null, 2));
-      await writeFile(watcherStatePath, JSON.stringify({
-        ralph_continue_steer: {
-          last_sent_at: new Date(Date.now() - 61_000).toISOString(),
-        },
-      }, null, 2));
-
-      const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
-      const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
-      const run = spawnSync(
-        process.execPath,
-        [watcherScript, '--once', '--cwd', wd, '--notify-script', notifyHook, '--poll-ms', '50'],
-        {
-          encoding: 'utf-8',
-          env: buildCleanNotifyEnv({
-            PATH: `${fakeBinDir}:${process.env.PATH || ''}`,
-          }),
-        },
-      );
-      assert.equal(run.status, 0, run.stderr || run.stdout);
-
-      const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
-      assert.equal(persistedRalph.tmux_pane_id, livePane);
-      assert.match(persistedRalph.tmux_pane_set_at ?? '', /^\d{4}-\d{2}-\d{2}T/);
-
-      const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
-      assert.equal(watcherState.ralph_continue_steer?.last_reason, 'sent');
-      assert.equal(watcherState.ralph_continue_steer?.pane_id, livePane);
-
-      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
-      assert.match(tmuxLog, /display-message -p -t %99 #S/);
-      assert.match(tmuxLog, /list-panes -s -t .*sess-ralph-dead-anchor/);
-      assert.match(tmuxLog, /send-keys -t %42 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-      assert.doesNotMatch(tmuxLog, /send-keys -t %99 -l Ralph loop active continue \[OMX_TMUX_INJECT\]/);
-    } finally {
-      await rm(wd, { recursive: true, force: true });
+        const persistedRalph = JSON.parse(await readFile(ralphStatePath, 'utf-8'));
+        assert.equal(persistedRalph.tmux_pane_id, '%99', `${scenario} must retain its stored pane identity`);
+        const watcherState = JSON.parse(await readFile(join(stateDir, 'notify-fallback-state.json'), 'utf-8'));
+        assert.equal(watcherState.ralph_continue_steer?.last_reason, 'send_failed');
+        const tmuxLog = await readFile(tmuxLogPath, 'utf8');
+        assert.doesNotMatch(tmuxLog, /send-keys -t %(42|99) -l Ralph loop active continue/);
+        assert.doesNotMatch(tmuxLog, /list-panes -s -t/, 'watcher must not discover a replacement pane');
+      } finally {
+        await rm(wd, { recursive: true, force: true });
+      }
     }
   });
 
@@ -2930,12 +2873,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -2990,12 +2940,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3057,6 +3014,13 @@ exit 0
         current_phase: 'blocked_on_user',
         completed_at: new Date().toISOString(),
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3103,12 +3067,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(ralphStatePath, JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3144,6 +3115,13 @@ exit 0
         current_phase: 'complete',
         completed_at: new Date().toISOString(),
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
 
       const terminalRun = spawnSync(
@@ -3186,6 +3164,13 @@ exit 0
         current_phase: 'starting',
         started_at: staleStartedAt,
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 5 * 60_000).toISOString(),
@@ -3238,6 +3223,13 @@ exit 0
         current_phase: 'executing',
         run_outcome: 'blocked_on_user',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 5 * 60_000).toISOString(),
@@ -3283,12 +3275,19 @@ exit 0
     try {
       await mkdir(stateDir, { recursive: true });
       await mkdir(fakeBinDir, { recursive: true });
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
       await writeFile(join(stateDir, 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(stateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3352,10 +3351,12 @@ exit 0
       await mkdir(fakeBinDir, { recursive: true });
       await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, {
         failSendKeysMatch: 'Ralph loop active continue',
+        ralphPane: { paneId: '%43', panePid: 4343, paneOwner: 'ralph:owner' },
       }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
 
       await initTeamState('dispatch-team', 'task', 'executor', 1, wd);
+      await bindCanonicalDispatchWorkerFixture(wd);
       const queued = await enqueueDispatchRequest('dispatch-team', {
         kind: 'inbox',
         to_worker: 'worker-1',
@@ -3365,7 +3366,14 @@ exit 0
       await writeFile(join(wd, '.omx', 'state', 'ralph-state.json'), JSON.stringify({
         active: true,
         current_phase: 'executing',
-        tmux_pane_id: '%42',
+        tmux_pane_id: '%43',
+        tmux_pane_pid: 4343,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(wd, '.omx', 'state', 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3441,6 +3449,7 @@ exit 0
       ].join('\n'));
 
       await initTeamState('dispatch-team', 'task', 'executor', 1, wd);
+      await bindCanonicalDispatchWorkerFixture(wd);
       const queued = await enqueueDispatchRequest('dispatch-team', {
         kind: 'inbox',
         to_worker: 'worker-1',
@@ -3536,6 +3545,79 @@ exit 0
     }
   });
 
+  it('prints notify script missing errors to stderr for authority-only ticks', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-authority-missing-script-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-authority-missing-home-'));
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const missingNotifyHook = join(wd, 'dist', 'scripts', 'missing-notify-hook.js');
+    try {
+      const run = spawnSync(
+        process.execPath,
+        [
+          watcherScript,
+          '--once',
+          '--authority-only',
+          '--cwd',
+          wd,
+          '--notify-script',
+          missingNotifyHook,
+          '--poll-ms',
+          '50',
+        ],
+        {
+          cwd: wd,
+          encoding: 'utf-8',
+          env: buildCleanNotifyEnv({ HOME: tempHome }),
+        },
+      );
+
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /notify-fallback-watcher: notify script missing:/);
+      assert.match(run.stderr, /missing-notify-hook\.js/);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('prints fatal watcher errors to stderr for authority-only ticks', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-authority-fatal-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-authority-fatal-home-'));
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+    try {
+      const run = spawnSync(
+        process.execPath,
+        [
+          watcherScript,
+          '--once',
+          '--authority-only',
+          '--cwd',
+          wd,
+          '--notify-script',
+          notifyHook,
+          '--poll-ms',
+          '50',
+        ],
+        {
+          cwd: wd,
+          encoding: 'utf-8',
+          env: buildCleanNotifyEnv({
+            HOME: tempHome,
+            NODE_ENV: 'test',
+            OMX_NOTIFY_FALLBACK_TEST_FATAL: '1',
+          }),
+        },
+      );
+
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /notify-fallback-watcher: fatal: test fatal notify fallback failure/);
+    } finally {
+      await rm(wd, { recursive: true, force: true });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
 
   it('ignores stale session-scoped Ralph state when the current session identity is stale', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-stale-session-ralph-'));
@@ -3560,6 +3642,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(watcherStatePath, JSON.stringify({
         ralph_continue_steer: {
@@ -3610,6 +3699,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(watcherStatePath, JSON.stringify({
         ralph_continue_steer: {
@@ -3665,6 +3761,13 @@ exit 0
         active: true,
         current_phase: 'executing',
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
       await writeFile(join(sessionStateDir, 'hud-state.json'), JSON.stringify({
         last_progress_at: new Date(Date.now() - 61_000).toISOString(),
@@ -3674,7 +3777,7 @@ exit 0
           last_sent_at: new Date(Date.now() - 61_000).toISOString(),
         },
       }, null, 2));
-      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath, { paneOwner: 'ralph:owner' }));
       await chmod(join(fakeBinDir, 'tmux'), 0o755);
 
       const shortLivedParent = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 10)'], {
@@ -3718,6 +3821,13 @@ exit 0
         current_phase: 'complete',
         completed_at: new Date().toISOString(),
         tmux_pane_id: '%42',
+        tmux_pane_pid: 4242,
+        tmux_session_name: 'session-test',
+        tmux_session_id: '$7',
+        tmux_window_id: '@9',
+        tmux_pane_owner_id: 'ralph:owner',
+        tmux_pane_current_command: 'codex',
+        tmux_pane_start_command: 'codex',
       }, null, 2));
 
       await waitForExit(child, 4000);
@@ -4425,6 +4535,288 @@ exit 0
     }
   });
 
+  it('uses filesystem events to poll changed rollout files and discover new ones', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-discovery-throttle-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-discovery-throttle-home-'));
+    const sid = randomUUID();
+    const sessionDir = todaySessionDir(tempHome);
+    const firstRolloutPath = join(sessionDir, `rollout-first-${sid}.jsonl`);
+    const existingRolloutPath = join(sessionDir, `rollout-existing-${sid}.jsonl`);
+    const unrelatedRolloutPath = join(sessionDir, `rollout-unrelated-${sid}.jsonl`);
+    const newRolloutPath = join(sessionDir, `rollout-new-${sid}.jsonl`);
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+    const watcherStatePath = join(wd, '.omx', 'state', 'notify-fallback-state.json');
+    const turnLogPath = join(wd, '.omx', 'logs', `turns-${new Date().toISOString().split('T')[0]}.jsonl`);
+    let child: ReturnType<typeof spawn> | undefined;
+
+    try {
+      await mkdir(join(wd, '.omx', 'logs'), { recursive: true });
+      await mkdir(join(wd, '.omx', 'state'), { recursive: true });
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(firstRolloutPath, `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'session_meta',
+        payload: { id: `thread-first-${sid}`, cwd: wd },
+      })}\n`);
+      await writeFile(existingRolloutPath, `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'session_meta',
+        payload: { id: `thread-existing-${sid}`, cwd: wd },
+      })}\n`);
+      await writeFile(unrelatedRolloutPath, `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'session_meta',
+        payload: { id: `thread-unrelated-${sid}`, cwd: `${wd}-other` },
+      })}\n`);
+
+      child = spawn(
+        process.execPath,
+        [
+          watcherScript,
+          '--cwd',
+          wd,
+          '--notify-script',
+          notifyHook,
+          '--poll-ms',
+          '50',
+          '--idle-max-poll-ms',
+          '100',
+          '--parent-pid',
+          String(process.pid),
+          '--max-lifetime-ms',
+          '15000',
+        ],
+        {
+          cwd: wd,
+          stdio: 'ignore',
+          env: buildCleanNotifyEnv({ HOME: tempHome }),
+        }
+      );
+
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.tracked_files === 2
+            && watcherState.rollout_discovery?.scan_count === 1
+            && watcherState.rollout_discovery?.watching_directories === 1;
+        } catch {
+          return false;
+        }
+      }, 4000, 25);
+
+      const quietStartState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+      const quietBaseline = quietStartState.tracked_file_checks;
+      const quietFilenameLessBaseline = quietStartState.rollout_discovery?.filename_less_events;
+      await sleep(150);
+      const quietState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+      if (quietState.rollout_discovery?.filename_less_events === quietFilenameLessBaseline) {
+        assert.equal(quietState.tracked_file_checks, quietBaseline, 'unchanged files should not be stat-checked on each watcher tick');
+      }
+
+      // Keep the watcher on its fast path while a different session also writes
+      // to the watched directory. Neither update should trigger a full scan.
+      let lastObservedCheckCount = quietBaseline;
+      let observedBasePollForFileEvent = false;
+      for (let index = 0; index < 8; index += 1) {
+        await appendLine(firstRolloutPath, {
+          timestamp: new Date().toISOString(),
+          type: 'ignored_test_activity',
+          index,
+        });
+        await waitFor(async () => {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          if (watcherState.tracked_file_checks <= lastObservedCheckCount) return false;
+          lastObservedCheckCount = watcherState.tracked_file_checks;
+          observedBasePollForFileEvent ||= watcherState.adaptive_poll?.current_ms === 50
+            && watcherState.adaptive_poll?.last_activity_reason === 'rollout_event';
+          return true;
+        }, 1000, 10);
+        await appendLine(unrelatedRolloutPath, {
+          timestamp: new Date().toISOString(),
+          type: 'ignored_other_session_activity',
+          index,
+        });
+        await sleep(45);
+      }
+
+      const activeState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+      assert.equal(observedBasePollForFileEvent, true, 'tracked rollout changes should reset polling to the base cadence');
+      assert.ok(activeState.tracked_file_checks > quietBaseline, 'file events should trigger checks for changed rollouts');
+      assert.equal(activeState.rollout_discovery?.interval_ms, 60_000, 'full directory reconciliation should be a low-frequency fallback');
+      assert.equal(activeState.rollout_discovery?.watching_directories, 1, 'directory watcher should be active in the fixture');
+      if (activeState.rollout_discovery?.filename_less_events === 0) {
+        assert.ok(
+          activeState.tracked_file_checks <= 12,
+          `expected checks to follow file events instead of polling every tracked file, got ${activeState.tracked_file_checks}`,
+        );
+        assert.equal(activeState.rollout_discovery?.scan_count, 1, 'updates to known rollout files should not trigger directory scans');
+      } else {
+        assert.ok(activeState.rollout_discovery?.scan_count <= 5, 'filename-less events should be coalesced before rescanning');
+      }
+      assert.equal(activeState.rollout_discovery?.watcher_errors?.length, 0, 'directory watcher should not report setup errors');
+
+      await writeFile(newRolloutPath, '');
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.tracked_files === 2
+            && watcherState.rollout_discovery?.scan_count >= 2;
+        } catch {
+          return false;
+        }
+      }, 6000, 25);
+
+      await appendLine(newRolloutPath, {
+        timestamp: new Date().toISOString(),
+        type: 'session_meta',
+        payload: { id: `thread-new-${sid}`, cwd: wd },
+      });
+      const newTurnId = `turn-new-${sid}`;
+      await appendLine(newRolloutPath, {
+        timestamp: new Date(Date.now() + 500).toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'task_complete',
+          turn_id: newTurnId,
+          last_agent_message: 'newly discovered rollout event',
+        },
+      });
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.tracked_files === 3
+            && watcherState.rollout_discovery?.scan_count >= 3
+            && (await readLines(turnLogPath)).some((line) => line.includes(newTurnId));
+        } catch {
+          return false;
+        }
+      }, 6500, 25);
+    } finally {
+      if (child && isPidAlive(child.pid)) {
+        child.kill('SIGTERM');
+        await waitForExit(child, 4000).catch(() => {});
+      }
+      await rm(wd, { recursive: true, force: true });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('replays recent completions found by periodic reconciliation after a missed watch event', async () => {
+    const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-missed-watch-'));
+    const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-missed-watch-home-'));
+    const sid = randomUUID();
+    const sessionDir = todaySessionDir(tempHome);
+    const initialRolloutPath = join(sessionDir, `rollout-initial-${sid}.jsonl`);
+    const lateRolloutPath = join(sessionDir, `rollout-late-${sid}.jsonl`);
+    const preloadPath = join(wd, 'suppress-session-watch-events.cjs');
+    const watcherScript = new URL('../../../dist/scripts/notify-fallback-watcher.js', import.meta.url).pathname;
+    const notifyHook = new URL('../../../dist/scripts/notify-hook.js', import.meta.url).pathname;
+    const watcherStatePath = join(wd, '.omx', 'state', 'notify-fallback-state.json');
+    const turnLogPath = join(wd, '.omx', 'logs', `turns-${new Date().toISOString().split('T')[0]}.jsonl`);
+    let child: ReturnType<typeof spawn> | undefined;
+
+    try {
+      await mkdir(join(wd, '.omx', 'logs'), { recursive: true });
+      await mkdir(join(wd, '.omx', 'state'), { recursive: true });
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(initialRolloutPath, `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'session_meta',
+        payload: { id: `thread-initial-${sid}`, cwd: wd },
+      })}\n`);
+      await writeFile(preloadPath, `
+const fs = require('node:fs');
+const path = require('node:path');
+const { syncBuiltinESMExports } = require('node:module');
+const originalWatch = fs.watch;
+fs.watch = function (watchPath, options, listener) {
+  const sessionsSegment = path.sep + '.codex' + path.sep + 'sessions' + path.sep;
+  if (!String(watchPath).includes(sessionsSegment)) {
+    return originalWatch.call(fs, watchPath, options, listener);
+  }
+  if (typeof options === 'function') return originalWatch.call(fs, watchPath, () => {});
+  return originalWatch.call(fs, watchPath, options, () => {});
+};
+syncBuiltinESMExports();
+`);
+
+      child = spawn(
+        process.execPath,
+        [
+          '--require',
+          preloadPath,
+          watcherScript,
+          '--cwd',
+          wd,
+          '--notify-script',
+          notifyHook,
+          '--poll-ms',
+          '50',
+          '--idle-max-poll-ms',
+          '100',
+          '--discovery-interval-ms',
+          '250',
+          '--parent-pid',
+          String(process.pid),
+          '--max-lifetime-ms',
+          '7000',
+        ],
+        {
+          cwd: wd,
+          stdio: 'ignore',
+          env: buildCleanNotifyEnv({ HOME: tempHome }),
+        }
+      );
+
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.tracked_files === 1
+            && watcherState.rollout_discovery?.scan_count === 1;
+        } catch {
+          return false;
+        }
+      }, 3000, 25);
+
+      const newTurnId = `turn-reconciled-${sid}`;
+      await writeFile(lateRolloutPath, `${[
+        {
+          timestamp: new Date().toISOString(),
+          type: 'session_meta',
+          payload: { id: `thread-late-${sid}`, cwd: wd },
+        },
+        {
+          timestamp: new Date(Date.now() + 500).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'task_complete',
+            turn_id: newTurnId,
+            last_agent_message: 'completion recovered by reconciliation',
+          },
+        },
+      ].map((line) => JSON.stringify(line)).join('\n')}\n`);
+
+      await waitFor(async () => {
+        try {
+          const watcherState = JSON.parse(await readFile(watcherStatePath, 'utf-8'));
+          return watcherState.tracked_files === 2
+            && watcherState.rollout_discovery?.scan_count >= 2
+            && (await readLines(turnLogPath)).some((line) => line.includes(newTurnId));
+        } catch {
+          return false;
+        }
+      }, 2500, 25);
+    } finally {
+      if (child && isPidAlive(child.pid)) {
+        child.kill('SIGTERM');
+        await waitForExit(child, 4000).catch(() => {});
+      }
+      await rm(wd, { recursive: true, force: true });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
   it('exits after the configured max lifetime', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-max-life-'));
     const tempHome = await mkdtemp(join(tmpdir(), 'omx-fallback-max-home-'));
@@ -4475,7 +4867,7 @@ exit 0
   it('keeps the detached helper alive after the hidden bootstrap exits', async () => {
     const wd = await mkdtemp(join(tmpdir(), 'omx-fallback-bootstrap-survival-'));
     const readyPath = join(wd, 'helper-ready.json');
-    const helperScriptPath = join(wd, 'helper-survival.js');
+    const helperScriptPath = join(wd, 'helper-survival.cjs');
 
     try {
       await writeFile(helperScriptPath, `
@@ -4520,4 +4912,19 @@ setInterval(() => {}, 1000);
     }
   });
 
+});
+
+describe('notify fallback delivery protocol wiring', () => {
+  it('routes rollout completions through durable delivery authority before spawning', async () => {
+    const source = await readFile(new URL('../../scripts/notify-fallback-watcher.js', import.meta.url), 'utf-8');
+    assert.match(source, /deliverNotifyFallback\(/);
+    assert.match(source, /fallback_notify_claim/);
+    assert.match(source, /authorityDeadlineAtMs/);
+    assert.match(source, /setTimeout\(\(\) => \{ void stopForTimeout\(false\); \}, 10_000\)/);
+    assert.match(source, /compactNotifyFallbackDeliveries\(stateDir\)/);
+    assert.doesNotMatch(source, /spawnSync\(process\.execPath, \[notifyScript/);
+    assert.match(source, /spawn\(process\.execPath, \[notifyScript/);
+    assert.match(source, /SIGTERM/);
+    assert.match(source, /SIGKILL/);
+  });
 });
