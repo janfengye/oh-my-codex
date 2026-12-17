@@ -42,10 +42,11 @@ import {
   resizeTmuxPaneIfCurrent,
   readHudHookHealth,
   readHudLeaderOwnerIdentity,
+  reapDeadHudPanes,
   type ReadHudHookHealthInput,
   type HudHookHealth,
 } from './tmux.js';
-import { OMX_TMUX_HUD_OWNER_ENV, assessOwnedHudLayout, needsHudTopologyRecreate, reconcileHudForPromptSubmit } from './reconcile.js';
+import { OMX_TMUX_HUD_OWNER_ENV, assessOwnedHudLayout, needsHudTopologyRecreate, reapStaleCurrentLeaderHudPanes, reconcileHudForPromptSubmit } from './reconcile.js';
 import { buildHudRuntimeEnv, parseCanonicalTmuxPaneId } from './tmux.js';
 
 export const HUD_USAGE = [
@@ -874,9 +875,26 @@ async function launchTmuxPane(cwd: string, flags: HudFlags): Promise<void> {
   const currentPaneId = envPaneId || readActiveTmuxPaneId() || undefined;
   const leaderPaneId = currentPaneId;
   const sessionId = process.env.OMX_SESSION_ID?.trim() || undefined;
-  const panes = listCurrentWindowPanes(undefined, leaderPaneId);
+  const panelSnapshot = listCurrentWindowPanes(undefined, leaderPaneId);
+  const { reaped: reapedHudPaneIds } = reapDeadHudPanes(panelSnapshot, {
+    killPane: paneId => killTmuxPane(paneId),
+  });
+  const livePanes = reapedHudPaneIds.length > 0
+    ? panelSnapshot.filter(pane => !reapedHudPaneIds.includes(pane.paneId))
+    : panelSnapshot;
+  const staleHudPaneIds = reapStaleCurrentLeaderHudPanes(livePanes, {
+    sessionIds: sessionId ? [sessionId] : [],
+    currentPaneId: leaderPaneId,
+    killPane: paneId => killTmuxPane(paneId),
+  });
+  const panes = staleHudPaneIds.length > 0
+    ? livePanes.filter(pane => !staleHudPaneIds.includes(pane.paneId))
+    : livePanes;
   const existingHudPaneIds = leaderPaneId || sessionId
-    ? findHudWatchPaneIds(panes, leaderPaneId, leaderPaneId ? { leaderPaneId } : { sessionId })
+    ? findHudWatchPaneIds(panes, leaderPaneId, {
+        ...(sessionId ? { sessionId } : {}),
+        ...(leaderPaneId ? { leaderPaneId } : {}),
+      })
     : [];
   const leaderPane = panes.find(pane => pane.paneId === leaderPaneId);
   const keeperPaneId = panes.find(pane => existingHudPaneIds.includes(pane.paneId)

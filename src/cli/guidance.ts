@@ -80,7 +80,7 @@ function inspectOwnershipRecord(
   scope: 'user' | 'project',
 ): string {
   let raw: string | null;
-  try { raw = readCandidate(agentsGuidanceRecordPath(path)); } catch { return 'invalid'; }
+  try { raw = readCandidate(agentsGuidanceRecordPath(path)); } catch { return 'unreadable'; }
   if (raw === null) return 'missing';
   const record = parseAgentsGuidanceRecord(raw, scope);
   if (record === 'invalid') return 'invalid';
@@ -95,12 +95,19 @@ function inspect({ profile, scope, session, team, worker }: ReturnType<typeof se
   function note(id: string, code: string, nextStep: string, severity = 'warning') {
     findings.push({ code, severity, sourceIds: [id], nextStep });
   }
-  let preferences;
+  let preferences: ReturnType<typeof parsePersistedSetupPreferences>;
+  let setupRaw: string | null = null;
   try {
-    const raw = readCandidate(getSetupScopeFilePath(cwd));
-    if (raw !== null) preferences = parsePersistedSetupPreferences(raw);
+    setupRaw = readCandidate(getSetupScopeFilePath(cwd));
   } catch {
     note('setup', 'unreadable', 'Check setup preferences and permissions.', 'error');
+  }
+  if (setupRaw !== null) {
+    try {
+      preferences = parsePersistedSetupPreferences(setupRaw);
+    } catch {
+      note('setup', 'setup-invalid', 'Review or remove .omx/setup-scope.json; setup preferences could not be parsed.');
+    }
   }
   const setup = { scope: preferences?.scope ?? 'unknown', installMode: preferences?.installMode ?? 'unknown', teamMode: preferences?.teamMode ?? 'unknown' };
   let repeatedComponentBytes: number | null = null;
@@ -129,7 +136,9 @@ function inspect({ profile, scope, session, team, worker }: ReturnType<typeof se
         classification,
         origin as 'user' | 'project',
       );
-      if (source.ownershipRecord === 'invalid') {
+      if (source.ownershipRecord === 'unreadable') {
+        note(id, 'ownership-record-unreadable', 'Check ownership record permissions, links, file type, size and UTF-8 encoding.', 'error');
+      } else if (source.ownershipRecord === 'invalid') {
         note(id, 'ownership-record-invalid', 'Review or remove the AGENTS.md ownership record before refreshing.');
       } else if (source.ownershipRecord === 'mismatch') {
         note(id, 'ownership-record-mismatch', 'Back up local edits and reconcile AGENTS.md with its recorded ownership baseline.');
@@ -141,10 +150,19 @@ function inspect({ profile, scope, session, team, worker }: ReturnType<typeof se
     if (classification.policyBlocks.length) {
       note(id, 'policy-present', 'Preserve personal policy separately.', 'info');
     }
+    if (classification.externalPolicyRegions.length) {
+      note(
+        id,
+        'policy-projection',
+        'Edit the external user policy source and refresh instead of editing its projected copy.',
+        'info',
+      );
+    }
     if (
       classification.managedRegionCount === null ||
       classification.policyAmbiguous ||
-      classification.modelsAmbiguous
+      classification.modelsAmbiguous ||
+      classification.projectionAmbiguous
     ) return source;
     source.managedCopies = classification.managedRegionCount;
     if (classification.managedRegionCount) source.reasonCode = 'managed-regions';

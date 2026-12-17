@@ -748,7 +748,13 @@ export function reapDeadHudPanes(
 ): { reaped: string[]; preserved: string[] } {
   const canonicalPanes = canonicalizePaneSnapshotBatch(panes);
   if (!canonicalPanes) return { reaped: [], preserved: panes.map((pane) => pane.paneId) };
-  const livePaneIds = new Set(canonicalPanes.map((pane) => pane.paneId));
+  // A HUD pane cannot be a leader; excluding it prevents orphans whose recorded
+  // leader is another HUD pane from surviving while that HUD is reaped.
+  const livePaneIds = new Set(
+    canonicalPanes
+      .filter((pane) => pane.paneDead !== true && !isHudWatchPane(pane))
+      .map((pane) => pane.paneId),
+  );
   const isLivePane = opts.isLivePane ?? ((paneId: string) => livePaneIds.has(paneId));
   const killPane = opts.killPane ?? ((paneId: string) => killTmuxPane(paneId));
   const reaped: string[] = [];
@@ -769,9 +775,22 @@ export function reapDeadHudPanes(
       continue;
     }
 
+    if (pane.paneDead === true) {
+      if (killPane(pane.paneId)) reaped.push(pane.paneId);
+      else preserved.push(pane.paneId);
+      continue;
+    }
+
     const leaderPaneId = readHudPaneOwner(pane).leaderPaneId;
     if (!leaderPaneId) {
-      preserved.push(pane.paneId);
+      // An explicitly owned HUD cannot name its leader, so it can never be
+      // matched or reconciled. Reap old invalid owners left by launches from
+      // before leader-pane ownership was required.
+      if (hasValidHudOwnerMarker(pane) && killPane(pane.paneId)) {
+        reaped.push(pane.paneId);
+      } else {
+        preserved.push(pane.paneId);
+      }
       continue;
     }
 
@@ -1237,7 +1256,7 @@ export function buildHudLayoutReconcileHookCommand(
     OMX_HUD_WATCH_REPAIR: '1',
     OMX_HUD_WATCH_LEADER_PID: context.leaderPanePid,
     OMX_ENTRY_PATH: omxBin,
-    OMX_SESSION_ID: env.OMX_SESSION_ID,
+    OMX_SESSION_ID: context.ownerId?.trim() || env.OMX_SESSION_ID,
     OMX_ROOT: env.OMX_ROOT,
     OMX_STATE_ROOT: env.OMX_STATE_ROOT,
     OMX_TEAM_STATE_ROOT: env.OMX_TEAM_STATE_ROOT,

@@ -18,6 +18,7 @@ import {
   OMX_MANAGED_AGENTS_END_MARKER,
   OMX_MANAGED_AGENTS_START_MARKER,
   OMX_USER_POLICY_END_MARKER,
+  OMX_USER_POLICY_PROJECTION_START_MARKER,
   OMX_USER_POLICY_START_MARKER,
   managedAgentsDigest,
   serializeAgentsGuidanceRecord,
@@ -138,6 +139,7 @@ describe('omx guidance inspect CLI', () => {
       assert.equal(report.mode, 'observed-files');
       assert.equal(report.totals.generatedFileBytes, output.byteLength);
       assert.equal(report.sources.at(-1).managedCopies, 2);
+      assert.equal(report.sources.at(-1).ownership, 'omx-managed-block');
       const firstCopy = output.subarray(output.indexOf('USER_RULE') + 'USER_RULE'.length, output.indexOf('PROJECT_RULE'));
       assert.equal(report.totals.repeatedComponentBytes, Buffer.byteLength(firstCopy.toString().trim()));
       assert.equal(report.totals.observedInputTokens, null);
@@ -336,6 +338,30 @@ describe('omx guidance inspect CLI', () => {
     }
   });
 
+  it('withholds managed counts and duplicate bytes on malformed external policy projection', async () => {
+    const root = await fixture();
+    try {
+      const team = join(root, 'project', '.omx', 'state', 'team', 'example');
+      await mkdir(team, { recursive: true });
+      const block = [OMX_MANAGED_AGENTS_START_MARKER, 'PRIVATE_RULE', OMX_MANAGED_AGENTS_END_MARKER].join('\n');
+      const text = [block, block, OMX_USER_POLICY_PROJECTION_START_MARKER, 'PRIVATE_PROJECTION'].join('\n');
+      await writeFile(join(team, 'worker-agents.md'), text);
+      const before = await snapshot(root);
+      const result = inspect(root, workerArgs);
+      assert.equal(result.status, 0, result.stderr);
+      const report = JSON.parse(result.stdout);
+      const source = report.sources.at(-1);
+      assert.equal(source.ownership, 'malformed');
+      assert.equal(source.managedCopies, null);
+      assert.equal(report.totals.repeatedComponentBytes, null);
+      assert.deepEqual(report.findings.map((finding: { code: string }) => finding.code), ['ambiguous-projection']);
+      assertPrivate(result.stdout + result.stderr, [root, 'PRIVATE_RULE', 'PRIVATE_PROJECTION']);
+      assert.deepEqual(await snapshot(root), before);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('withholds repeated bytes when distinct worker model tables span managed boundaries', async () => {
     const root = await fixture();
     try {
@@ -507,6 +533,34 @@ describe('omx guidance inspect CLI', () => {
         assert.equal(result.status, 0, result.stderr);
         assert.deepEqual(JSON.parse(result.stdout).setup, { scope: expected, installMode: 'unknown', teamMode: 'disabled' });
       }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('warns without failing when setup preferences contain invalid JSON', async () => {
+    const root = await fixture();
+    try {
+      const state = join(root, 'project', '.omx');
+      await mkdir(state);
+      await writeFile(join(state, 'setup-scope.json'), '{"scope":"project","private":"PRIVATE_SETUP_BODY"');
+      const before = await snapshot(root);
+      const json = inspect(root, ['--scope', 'project', '--json']);
+      const text = inspect(root, ['--scope', 'project']);
+      assert.equal(json.status, 0, json.stderr);
+      assert.equal(text.status, 0, text.stderr);
+      assertPrivate(json.stdout + json.stderr + text.stdout + text.stderr, [root, 'PRIVATE_SETUP_BODY']);
+      const report = JSON.parse(json.stdout);
+      assert.deepEqual(report.setup, { scope: 'unknown', installMode: 'unknown', teamMode: 'unknown' });
+      assert.deepEqual(report.findings, [{
+        code: 'setup-invalid',
+        severity: 'warning',
+        sourceIds: ['setup'],
+        nextStep: 'Review or remove .omx/setup-scope.json; setup preferences could not be parsed.',
+      }]);
+      assert.ok(text.stdout.includes(
+        'warning: setup-invalid (setup) Review or remove .omx/setup-scope.json; setup preferences could not be parsed.'));
+      assert.deepEqual(await snapshot(root), before);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -777,6 +831,32 @@ describe('omx guidance inspect CLI', () => {
     }
   });
 
+  it('ignores inline code marker examples when inspecting project guidance', async () => {
+    const root = await fixture();
+    try {
+      const secret = 'PRIVATE_INLINE_EXAMPLE';
+      const text = [
+        `Literal markers: \`${OMX_MANAGED_AGENTS_START_MARKER}\` and \`${OMX_MANAGED_AGENTS_END_MARKER}\`.`,
+        `Policy example: \`${OMX_USER_POLICY_START_MARKER}\` ${secret} \`${OMX_USER_POLICY_END_MARKER}\`.`,
+        '',
+        '# Local notes',
+      ].join('\n');
+      await writeFile(join(root, 'project', 'AGENTS.md'), text);
+      const before = await snapshot(root);
+      const result = inspect(root, ['--scope', 'project', '--json']);
+      assert.equal(result.status, 0, result.stderr);
+      assertPrivate(result.stdout + result.stderr, [root, secret]);
+      const report = JSON.parse(result.stdout);
+      const project = report.sources.find((source: { id: string }) => source.id === 'project');
+      assert.equal(project.ownership, 'user-owned');
+      assert.equal(project.managedCopies, 0);
+      assert.deepEqual(report.findings, []);
+      assert.deepEqual(await snapshot(root), before);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('reports shared ownership classification and versioned record status read-only', async () => {
     const root = await fixture();
     try {
@@ -823,6 +903,34 @@ describe('omx guidance inspect CLI', () => {
       assert.equal(invalidSource.ownershipRecord, 'invalid');
       assert.ok(invalid.findings.some((finding: { code: string }) => finding.code === 'ownership-record-invalid'));
       assert.deepEqual(await snapshot(root), beforeInvalid);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an unreadable ownership record as an incomplete inspection', async () => {
+    const root = await fixture();
+    try {
+      const agentsPath = join(root, 'project', 'AGENTS.md');
+      await writeFile(agentsPath, '# PRIVATE_AGENTS_BODY\n');
+      const target = join(root, 'PRIVATE_RECORD_TARGET');
+      await writeFile(target, 'PRIVATE_RECORD_CONTENT');
+      const recordPath = agentsGuidanceRecordPath(agentsPath);
+      await mkdir(dirname(recordPath), { recursive: true });
+      await symlink(target, recordPath);
+
+      const before = await snapshot(root);
+      const result = inspect(root, ['--scope', 'project', '--json']);
+      assert.equal(result.status, 1, result.stderr);
+      assertPrivate(result.stdout + result.stderr, [
+        root, 'PRIVATE_RECORD_TARGET', 'PRIVATE_RECORD_CONTENT', 'PRIVATE_AGENTS_BODY',
+      ]);
+      const report = JSON.parse(result.stdout);
+      const source = report.sources.find((entry: { id: string }) => entry.id === 'project');
+      assert.equal(source.ownershipRecord, 'unreadable');
+      assert.ok(report.findings.some((finding: { code: string; severity: string }) =>
+        finding.code === 'ownership-record-unreadable' && finding.severity === 'error'));
+      assert.deepEqual(await snapshot(root), before);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

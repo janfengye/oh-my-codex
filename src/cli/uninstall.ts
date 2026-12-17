@@ -2,7 +2,7 @@
  * omx uninstall - Remove oh-my-codex configuration and installed artifacts
  */
 
-import { chmod, copyFile, lstat, open, readFile, readdir, rename, rm, writeFile, type FileHandle } from "fs/promises";
+import { chmod, copyFile, lstat, open, readFile, readdir, rename, rm, type FileHandle } from "fs/promises";
 
 import { constants, existsSync } from "fs";
 import { join, basename, dirname, isAbsolute, relative } from "path";
@@ -47,6 +47,7 @@ import { withCodexConfigLock } from "../config/config-file.js";
 import { getPackageRoot } from "../utils/package.js";
 import { AGENT_DEFINITIONS } from "../agents/definitions.js";
 import { detectLegacySkillRootOverlap } from "../utils/paths.js";
+import { atomicWriteFile } from "../utils/atomic-file.js";
 import {
   decideWindowsNativeHookShimReference,
   resolveScopeDirectories,
@@ -59,8 +60,6 @@ import {
   agentsGuidanceRecordPath,
   classifyAgentsFile,
   extractUserOmxPolicyBlocks,
-  OMX_MANAGED_AGENTS_END_MARKER,
-  OMX_MANAGED_AGENTS_START_MARKER,
   planGuidanceChange,
   readAgentsGuidanceRecord,
 } from "../utils/agents-md.js";
@@ -824,16 +823,33 @@ async function removeAgentConfigs(
   return removed;
 }
 
+async function ensureAgentsMdSnapshotCurrent(
+  snapshot: FileSnapshot,
+  agentsMdPath: string,
+): Promise<boolean> {
+  try {
+    await assertSnapshotCurrent(snapshot);
+    return true;
+  } catch {
+    console.log(
+      `  Skipped AGENTS.md at ${agentsMdPath}: file changed during uninstall; preserving newer content.`,
+    );
+    return false;
+  }
+}
+
 async function removeAgentsMd(
   agentsMdPath: string,
   scope: SetupScope,
   options: Pick<UninstallOptions, "dryRun" | "verbose">,
 ): Promise<UninstallSummary["agentsMdAction"]> {
   if (!existsSync(agentsMdPath)) return "none";
+  let snapshot: FileSnapshot | undefined;
 
   try {
     // A policy rewrite must not modify guidance shared through a link.
-    const { content } = await readFileSnapshot(agentsMdPath);
+    snapshot = await readFileSnapshot(agentsMdPath);
+    const content = snapshot.content;
     if (content === null) return "none";
     const record = await readAgentsGuidanceRecord(agentsMdPath, scope);
     const classification = classifyAgentsFile(content);
@@ -860,26 +876,52 @@ async function removeAgentsMd(
         console.log("  AGENTS.md is not OMX-generated, skipping.");
       return "none";
     }
-    const hasManagedSection = classification.managedRegions.length > 0;
-    if (hasManagedSection) {
-      const region = classification.managedRegions[0];
-      const startIndex = region.start;
-      const blockEnd = region.end;
-      const bodyStart = startIndex + OMX_MANAGED_AGENTS_START_MARKER.length;
-      const endIndex = blockEnd - OMX_MANAGED_AGENTS_END_MARKER.length;
-      const managed = content.slice(bodyStart, endIndex);
-      const policies = extractUserOmxPolicyBlocks(managed);
-      const before = content.slice(0, startIndex).trimEnd();
-      const after = content.slice(blockEnd).trimStart();
-      const outside = `${before}\n${after}`;
-      const retainedPolicies = policies.filter((policy) => !outside.includes(policy));
-      const preserved = [before, ...retainedPolicies, after].filter(Boolean).join("\n").trim();
+    const ownedRegions: Array<{ start: number; end: number; managed: boolean }> = [];
+    let ownedEnd = -1;
+    for (const region of [
+      ...classification.managedRegions.map((region) => ({ ...region, managed: true })),
+      ...classification.modelRegions.map((region) => ({ ...region, managed: false })),
+      ...classification.externalPolicyRegions.map((region) => ({ ...region, managed: false })),
+    ].sort((left, right) => left.start - right.start || right.end - left.end)) {
+      if (region.start < ownedEnd) continue;
+      ownedRegions.push(region);
+      ownedEnd = region.end;
+    }
+    const wholeGeneratedFile =
+      classification.hasGeneratedMarker && classification.managedRegions.length === 0;
+    if (ownedRegions.length > 0 && !wholeGeneratedFile) {
+      const segments: string[] = [];
+      let cursor = 0;
+      for (const region of ownedRegions) {
+        segments.push(content.slice(cursor, region.start));
+        cursor = region.end;
+      }
+      segments.push(content.slice(cursor));
+      const outside = segments.join("\n");
+      const pieces: string[] = [];
+      for (let index = 0; index < ownedRegions.length; index += 1) {
+        const segment = segments[index] ?? "";
+        const trimmed = index === 0 ? segment.trimEnd() : segment.trim();
+        if (trimmed) pieces.push(trimmed);
+        const region = ownedRegions[index];
+        if (region.managed) {
+          for (const policy of extractUserOmxPolicyBlocks(content.slice(region.start, region.end))) {
+            if (!outside.includes(policy)) pieces.push(policy);
+          }
+        }
+      }
+      const tail = segments[segments.length - 1]?.trimStart() ?? "";
+      if (tail) pieces.push(tail);
+      const preserved = pieces.join("\n").trim();
       if (preserved) {
-        if (!options.dryRun) await writeFile(agentsMdPath, `${preserved}\n`, "utf-8");
+        if (!options.dryRun) {
+          if (!(await ensureAgentsMdSnapshotCurrent(snapshot, agentsMdPath))) return "none";
+          await atomicWriteFile(agentsMdPath, `${preserved}\n`, "utf-8");
+        }
         return "preserve-guidance";
       }
     }
-    if (!classification.hasGeneratedMarker) {
+    if (!classification.hasGeneratedMarker && ownedRegions.length === 0) {
       if (options.verbose)
         console.log("  AGENTS.md is not OMX-generated, skipping.");
       return "none";
@@ -887,7 +929,8 @@ async function removeAgentsMd(
     const policies = extractUserOmxPolicyBlocks(content);
     if (policies.length > 0) {
       if (!options.dryRun) {
-        await writeFile(agentsMdPath, `${policies.join("\n\n")}\n`, "utf-8");
+        if (!(await ensureAgentsMdSnapshotCurrent(snapshot, agentsMdPath))) return "none";
+        await atomicWriteFile(agentsMdPath, `${policies.join("\n\n")}\n`, "utf-8");
       }
       return "preserve-policy";
     }
@@ -896,6 +939,7 @@ async function removeAgentsMd(
   }
 
   if (!options.dryRun) {
+    if (!snapshot || !(await ensureAgentsMdSnapshotCurrent(snapshot, agentsMdPath))) return "none";
     await rm(agentsMdPath, { force: true });
   }
   return "remove";

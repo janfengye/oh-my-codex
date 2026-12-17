@@ -19,11 +19,14 @@ import {
   OMX_MANAGED_AGENTS_START_MARKER,
   OMX_USER_POLICY_END_MARKER,
   OMX_USER_POLICY_START_MARKER,
+  OMX_USER_POLICY_PROJECTION_END_MARKER,
+  OMX_USER_POLICY_PROJECTION_START_MARKER,
   parseAgentsGuidanceRecord,
   planGuidanceChange,
   type OwnershipRecord,
   preserveUserOmxPolicyBlocks,
   serializeAgentsGuidanceRecord,
+  upsertExternalPolicyProjection,
   upsertManagedAgentsBlock,
   userPolicyDelimiterError,
 } from '../agents-md.js';
@@ -450,6 +453,31 @@ describe('agents-md helpers', () => {
     );
   });
 
+  it('plans uninstall removal when the only owned section is a model table', () => {
+    const content = [
+      '# User guidance',
+      '',
+      OMX_MODELS_START_MARKER,
+      '| Model | table |',
+      OMX_MODELS_END_MARKER,
+      '',
+    ].join('\n');
+    const serialized = serializeAgentsGuidanceRecord(content, 'project');
+    assert.ok(serialized);
+    const record = parseAgentsGuidanceRecord(serialized, 'project');
+    assert.notEqual(record, 'invalid');
+    if (record === 'invalid') return;
+
+    const plan = planGuidanceChange({
+      operation: 'uninstall',
+      existing: content,
+      record,
+      scope: 'project',
+    });
+    assert.equal(plan.classification.modelRegionCount, 1);
+    assert.equal(plan.action, 'remove');
+  });
+
   it('excludes standalone user-owned OMX policy block separators from the managed digest', () => {
     const generated = [
       OMX_MANAGED_AGENTS_START_MARKER,
@@ -575,6 +603,171 @@ describe('agents-md helpers', () => {
       [indentedExample, '# Local notes', OMX_MANAGED_AGENTS_START_MARKER, 'NEW_GUIDANCE', OMX_MANAGED_AGENTS_END_MARKER].join('\n'),
     );
   });
+
+  it('ignores inline code marker examples when classifying, hashing and updating managed blocks', () => {
+    const inlineExamples = [
+      `Literal markers: \`${OMX_MANAGED_AGENTS_START_MARKER}\` and \`${OMX_MANAGED_AGENTS_END_MARKER}\`.`,
+      `Policy example: \`${OMX_USER_POLICY_START_MARKER}\` ... \`${OMX_USER_POLICY_END_MARKER}\`.`,
+    ].join('\n');
+    const managed = (example: string) => [
+      '# User wrapper',
+      inlineExamples,
+      OMX_MANAGED_AGENTS_START_MARKER,
+      '# Managed guidance',
+      example,
+      OMX_MANAGED_AGENTS_END_MARKER,
+    ].join('\n');
+    const pristine = managed('ORIGINAL_EXAMPLE');
+    const edited = managed('EDITED_EXAMPLE');
+
+    const classification = classifyAgentsFile(pristine);
+    assert.equal(classification.ownership, 'omx-managed-block');
+    assert.equal(classification.managedRegionCount, 1);
+    assert.equal(classification.delimiterError, undefined);
+    assert.deepEqual(classification.issues, []);
+    assert.deepEqual(classification.policyBlocks, []);
+    assert.equal(managedAgentsDelimiterError(pristine), undefined);
+    assert.equal(userPolicyDelimiterError(pristine), undefined);
+    assert.notEqual(managedAgentsDigest(pristine), managedAgentsDigest(edited));
+
+    const record = parseAgentsGuidanceRecord(
+      serializeAgentsGuidanceRecord(pristine, 'project') ?? '',
+    );
+    assert.notEqual(record, 'invalid');
+    if (record === 'invalid') return;
+    assert.equal(guidanceSectionsMatch(classifyAgentsFile(edited), record), false);
+    const plan = planGuidanceChange({
+      operation: 'refresh',
+      existing: edited,
+      record,
+      scope: 'project',
+    });
+    assert.equal(plan.action, 'conflict');
+    assert.equal(plan.reason, 'record-mismatch');
+
+    assert.equal(
+      upsertManagedAgentsBlock(pristine, 'NEW_GUIDANCE'),
+      [
+        '# User wrapper',
+        inlineExamples,
+        OMX_MANAGED_AGENTS_START_MARKER,
+        'NEW_GUIDANCE',
+        OMX_MANAGED_AGENTS_END_MARKER,
+      ].join('\n'),
+    );
+  });
+
+  it('hashes fenced and indented user policy marker examples as managed content', () => {
+    const examples = [
+      '```md',
+      OMX_USER_POLICY_START_MARKER,
+      'FENCED_EXAMPLE',
+      OMX_USER_POLICY_END_MARKER,
+      '```',
+      `    ${OMX_USER_POLICY_START_MARKER}`,
+      '    INDENTED_EXAMPLE',
+      `    ${OMX_USER_POLICY_END_MARKER}`,
+    ].join('\n');
+    const managed = (example: string) => [
+      OMX_MANAGED_AGENTS_START_MARKER,
+      '# Managed guidance',
+      example,
+      OMX_MANAGED_AGENTS_END_MARKER,
+    ].join('\n');
+    const pristine = managed(examples);
+    const edited = managed(examples
+      .replace('FENCED_EXAMPLE', 'FENCED_EDIT')
+      .replace('INDENTED_EXAMPLE', 'INDENTED_EDIT'));
+
+    assert.equal(classifyAgentsFile(pristine).policyBlocks.length, 0);
+    assert.equal(classifyAgentsFile(edited).policyBlocks.length, 0);
+    assert.notEqual(managedAgentsDigest(pristine), managedAgentsDigest(edited));
+
+    const record = parseAgentsGuidanceRecord(
+      serializeAgentsGuidanceRecord(pristine, 'project') ?? '',
+    );
+    assert.notEqual(record, 'invalid');
+    if (record === 'invalid') return;
+    assert.equal(guidanceSectionsMatch(classifyAgentsFile(edited), record), false);
+    const plan = planGuidanceChange({
+      operation: 'refresh',
+      existing: edited,
+      record,
+      scope: 'project',
+    });
+    assert.equal(plan.action, 'conflict');
+    assert.equal(plan.reason, 'record-mismatch');
+  });
+
+  it('classifies multiple complete managed regions as valid only when the channel allows them', () => {
+    const content = [
+      OMX_MANAGED_AGENTS_START_MARKER,
+      'FIRST_GUIDANCE',
+      OMX_MANAGED_AGENTS_END_MARKER,
+      OMX_MANAGED_AGENTS_START_MARKER,
+      'SECOND_GUIDANCE',
+      OMX_MANAGED_AGENTS_END_MARKER,
+    ].join('\n');
+
+    const singleRegion = classifyAgentsFile(content);
+    assert.equal(singleRegion.ownership, 'malformed');
+    assert.ok(singleRegion.delimiterError);
+    assert.ok(singleRegion.issues.some((issue) => issue.code === 'ambiguous-agents'));
+
+    const workerChannel = classifyAgentsFile(content, { allowMultipleManagedRegions: true });
+    assert.equal(workerChannel.ownership, 'omx-managed-block');
+    assert.equal(workerChannel.delimiterError, undefined);
+    assert.deepEqual(workerChannel.issues, []);
+    assert.equal(workerChannel.managedRegionCount, 2);
+  });
+
+  it('projects an external user policy section and detects projected-copy edits', () => {
+    const managed = [
+      '# Shared AGENTS',
+      OMX_MANAGED_AGENTS_START_MARKER,
+      OMX_GENERATED_AGENTS_MARKER,
+      '# oh-my-codex - Intelligent Multi-Agent Orchestration',
+      OMX_MANAGED_AGENTS_END_MARKER,
+    ].join('\n')
+
+    const projected = upsertExternalPolicyProjection(managed, 'Rule alpha\n')
+    assert.match(projected, new RegExp(OMX_USER_POLICY_PROJECTION_START_MARKER))
+    assert.match(projected, new RegExp(OMX_USER_POLICY_PROJECTION_END_MARKER))
+    assert.match(projected, /Rule alpha/)
+
+    const classification = classifyAgentsFile(projected)
+    assert.equal(classification.delimiterError, undefined)
+    assert.deepEqual(classification.sections.map((section) => section.id), [
+      'managed-agents',
+      'external-policy-projection',
+    ])
+    const serialized = serializeAgentsGuidanceRecord(projected, 'user')
+    assert.ok(serialized)
+    const record = parseAgentsGuidanceRecord(serialized, 'user')
+    assert.notEqual(record, 'invalid')
+    if (record === 'invalid') return
+    assert.ok(guidanceSectionsMatch(classification, record))
+
+    const updated = upsertExternalPolicyProjection(projected, 'Rule beta\n')
+    assert.doesNotMatch(updated, /Rule alpha/)
+    assert.match(updated, /Rule beta/)
+    const updatedClassification = classifyAgentsFile(updated)
+    assert.equal(
+      updatedClassification.sections.find((s) => s.id === 'managed-agents')?.sha256,
+      classification.sections.find((s) => s.id === 'managed-agents')?.sha256,
+    )
+    assert.equal(guidanceSectionsMatch(updatedClassification, record), false)
+
+    const editedCopy = projected.replace('Rule alpha', 'Local projected edit')
+    const editedPlan = planGuidanceChange({
+      operation: 'refresh',
+      existing: editedCopy,
+      record,
+      scope: 'user',
+    })
+    assert.equal(editedPlan.action, 'conflict')
+    assert.equal(editedPlan.reason, 'record-mismatch')
+  })
 
   it('classifies ownership and records per-section digests with versioned metadata', () => {
     const managed = [

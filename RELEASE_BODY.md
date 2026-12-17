@@ -1,25 +1,26 @@
-# oh-my-codex v0.23.0
+# oh-my-codex v0.24.2
 
 Original target date: 2026-12-16
 
 ## Highlights
 
-- Setup refresh, uninstall verification/removal, and read-only `omx guidance inspect` share one AGENTS.md ownership classifier and change-plan contract; versioned per-section ownership records replace the legacy v1 single-digest baseline, and inspect reports source `ownership` and `ownershipRecord` status plus diagnostics without writing (#4611).
-- AGENTS.md classification, user policy extraction, digest boundary lookup, and managed-block upsert ignore marker examples inside fenced Markdown code blocks, so documented marker examples no longer cause malformed/duplicate delimiter reports or target fenced examples (#4615).
-- HUD prompt-submit reconciliation scopes `hud-reconcile.lock` to the selected state root (`OMX_ROOT` / `OMX_STATE_ROOT` / `OMX_TEAM_STATE_ROOT`), keeping isolated state roots from contending and avoiding materializing an unselected project `.omx/state` directory (#4614).
-- Legacy AGENTS.md records remain compatible: single-digest `{version: 1, sha256}` guidance records written by `<= 0.22.73` are recognized at read/parse time, scoped to the owning path scope and matched against the managed-region digest with mismatch detection preserved; setup refresh rewrites them into the versioned per-section schema (#4618).
-- The shared AGENTS.md classifier masks marker examples in both fenced and indented Markdown code blocks (#4615, #4619), and HUD launch/reconcile forward all configured root overrides verbatim instead of selecting only one (#4620).
+- `omx doctor` routes AGENTS.md checks through the shared `classifyAgentsFile` / `planGuidanceChange` contract, warns on malformed external user policy projections and ambiguous guidance boundaries with the existing path and repair message without echoing user text, and warns when managed content differs from its recorded ownership baseline, matching setup refresh and `omx guidance inspect` (#4647).
+- HUD reapers now reap owner-tagged HUD panes whose leader pane identity is missing or empty (`OMX_TMUX_HUD_OWNER=1` without `OMX_TMUX_HUD_LEADER_PANE`), preventing stale HUD panes from accumulating beside new ones while leaving legacy untagged HUD panes and unowned watcher panes untouched (#4648).
+
+## Versioning
+
+Patch bump from `0.24.1` to `0.24.2` per owner directive 2026-12-16. Included PRs: #4647, #4648. Both are user-facing fixes without a new capability surface, so this is a patch release.
 
 ## Compatibility
 
-No manual migration steps. Existing legacy AGENTS.md baselines remain recognized. Run `omx update` to upgrade.
+No migration steps. Run `omx update` to upgrade.
 
 ## Verification
 
-Dev CI passed for candidate `211525d79783e5fde6b42c1557891642a145d9f1`; `release/0.23.0` merges `dev` `211525d79783e5fde6b42c1557891642a145d9f1` (includes #4611, #4614, #4615, #4618, #4619, and #4620) for the eventual merge into `main` `2408b779dc88034d415df982346b93114d29b18c`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.23.0.md`.
+Dev CI passed for candidate `22954783dcf57d186092497c0d4e16fd52b37bfd` (2 merged fixes: #4647, #4648); `release/0.24.2` carries that dev candidate via two-parent merge `ed2349064` on top of `main` `b2f15bd14c8d4926ba3ccc10f9e3ef28da9b736c` (v0.24.1). Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.24.2.md`.
 
 ## Contributors
 
 Thanks to @Yeachan-Heo.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.22.73...v0.23.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.1...v0.24.2
