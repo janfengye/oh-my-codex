@@ -33,14 +33,36 @@ describe('HUD owner liveness', () => {
     let pointerReads = 0;
     const alive = createHudOwnerAliveProbe(env, {
       execTmuxSync: () => { tmuxCalls += 1; throw new Error('whole-server probe should be skipped'); },
-      readPointer: async () => { pointerReads += 1; throw new Error('pointer should be skipped'); },
+      readPointer: async () => { pointerReads += 1; return { status: 'absent' }; },
     });
     assert.equal(await alive('/tmp', [
       { paneId: '%1', currentCommand: 'codex', startCommand: 'codex', paneDead: false },
       { paneId: '%2', currentCommand: 'node', startCommand: 'node omx hud --watch', paneDead: false },
     ]), true);
     assert.equal(tmuxCalls, 0);
-    assert.equal(pointerReads, 0);
+    assert.equal(pointerReads, 1);
+  });
+
+  it('reaps an owned watcher when observed panes are live but its session owner is stale-dead', async () => {
+    for (const [ownerEnv, aliasState] of [
+      [env, state],
+      [
+        { ...env, OMX_SESSION_ID: 'codex-native' },
+        { ...state, session_id: 'omx-canonical', native_session_id: 'codex-native', tmux_pane_id: '%1' },
+      ],
+    ] as const) {
+      let tmuxCalls = 0;
+      const alive = createHudOwnerAliveProbe(ownerEnv, {
+        execTmuxSync: () => { tmuxCalls += 1; throw new Error('whole-server probe should be skipped'); },
+        readPointer: async () => ({ status: 'stale-dead', state: aliasState }),
+        classify: () => 'stale-dead',
+      });
+      assert.equal(await alive('/tmp', [
+        { paneId: '%1', currentCommand: 'codex', startCommand: 'codex', paneDead: false },
+        { paneId: '%2', currentCommand: 'node', startCommand: 'node omx hud --watch', paneDead: false },
+      ]), false);
+      assert.equal(tmuxCalls, 0);
+    }
   });
 
   it('falls back to the whole-server probe when the snapshot does not prove both panes live', async () => {
@@ -139,6 +161,25 @@ describe('HUD owner liveness', () => {
     assert.equal(await alive('/tmp'), true);
     status = 'stale-dead';
     assert.equal(await alive('/tmp'), false);
+  });
+
+  it('recognizes native and owner session aliases when the owner is stale-dead', async () => {
+    for (const aliasState of [
+      { ...state, session_id: 'omx-canonical', native_session_id: 'codex-native', tmux_pane_id: '%1' },
+      { ...state, session_id: 'omx-canonical', codex_session_id: 'codex-native', tmux_pane_id: '%1' },
+      { ...state, session_id: 'omx-canonical', previous_native_session_id: 'codex-native', tmux_pane_id: '%1' },
+      { ...state, session_id: 'omx-canonical', owner_codex_session_id: 'codex-native', tmux_pane_id: '%1' },
+    ]) {
+      const alive = createHudOwnerAliveProbe(
+        { TMUX: 'test', TMUX_PANE: '%2', OMX_TMUX_HUD_OWNER: '1', OMX_TMUX_HUD_LEADER_PANE: '%1', OMX_SESSION_ID: 'codex-native' },
+        {
+          execTmuxSync: () => '%1\t0\n%2\t0',
+          readPointer: async () => ({ status: 'stale-dead', state: aliasState }),
+          classify: () => 'stale-dead',
+        },
+      );
+      assert.equal(await alive('/tmp'), false);
+    }
   });
 
   it('recognizes native session aliases but not foreign leaders or malformed pids', async () => {

@@ -2,6 +2,62 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.24.10] - 2026-12-17
+
+### Fixed
+
+- Managed AGENTS section digests now strip only the structural line ending at each marker boundary, so whitespace and formatting edits made by users inside a managed section remain part of the digest and are detected instead of being trimmed away (#4684).
+- Guidance baseline normalization now rebases legacy model table regions onto the sliced managed section body before normalizing, preventing legacy model cell normalization from shifting or mismatching the managed body digest (#4685).
+- HUD launch now expands verified session aliases from the canonical session binding, reusing a healthy same-leader HUD tagged with a verified native Codex alias instead of reaping and recreating it (#4683).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.9...v0.24.10
+
+## [0.24.9] - 2026-12-17
+
+### Fixed
+
+- Setup rechecks AGENTS.md file identity (device, inode, size, mode, mtime, ctime, and link count) before backup or replacement, and treats a missing planned AGENTS.md as a snapshot so a file created after planning is preserved instead of overwritten (#4679).
+- Repeated Team-enabled legacy setup refresh preserves inline `USER:OMX:POLICY` blocks: a managed AGENTS.md that is already current apart from preserved policy is treated as unchanged, forced rewrites still preserve inline policy blocks, and the recorded baseline hash matches the written content (#4680).
+- HUD reconciliation expands verified session aliases from the canonical session binding when an owned HUD session tag is not in the supplied set, preserving same-leader HUD panes tagged with a verified native Codex alias during watcher self-repair instead of reaping and recreating them (#4681).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.8...v0.24.9
+
+## [0.24.8] - 2026-12-17
+
+### Fixed
+
+- Setup refresh preserves an edited or moved external policy projection when no ownership baseline exists instead of stripping it from the comparison and overwriting the local edits (#4675).
+- Merging AGENTS guidance removes detached OMX-owned model tables before wrapping generated guidance, preventing a second `OMX:MODELS` block from being created (#4677).
+- HUD owner liveness checks stay active when the watch loop observes live leader and HUD panes: the observed snapshot only skips the whole-server tmux probe, so orphaned HUD watchers with a stale session owner are still reaped (#4676).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.7...v0.24.8
+
+## [0.24.7] - 2026-12-17
+
+### Fixed
+
+- Uninstall removes the stale AGENTS guidance ownership baseline after an interrupted rewrite, preventing stale baseline state from surviving the uninstall (#4670).
+- Guidance refresh preserves edited legacy AGENTS model tables when no ownership baseline exists instead of overwriting the local edits (#4671).
+- HUD owner liveness checks match verified session aliases from session binding fields, keeping owned HUD watchers tied correctly to their session (#4672).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.6...v0.24.7
+
 ## [0.24.6] - 2026-12-17
 
 ### Fixed

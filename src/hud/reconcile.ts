@@ -28,7 +28,7 @@ import {
   type HudPaneOwner,
   type TmuxPaneSnapshot,
 } from './tmux.js';
-import { getBaseStateDir } from '../mcp/state-paths.js';
+import { getBaseStateDir, readCanonicalSessionBindingSnapshot } from '../mcp/state-paths.js';
 import { resolveOmxCliEntryPath } from '../utils/paths.js';
 
 export const OMX_TMUX_HUD_OWNER_ENV = 'OMX_TMUX_HUD_OWNER';
@@ -86,6 +86,36 @@ export function assessOwnedHudLayout(
 
 function isExplicitOmxOwnedTmuxEnv(env: NodeJS.ProcessEnv): boolean {
   return env[OMX_TMUX_HUD_OWNER_ENV] === '1';
+}
+
+export function resolveHudStateRootEnv(cwd: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const stateRootEnv = { ...env };
+  // Root overrides are relative to the reconcile cwd, matching the watcher.
+  for (const key of ['OMX_TEAM_STATE_ROOT', 'OMX_ROOT', 'OMX_STATE_ROOT']) {
+    const root = stateRootEnv[key]?.trim();
+    if (root) stateRootEnv[key] = resolve(cwd, root);
+  }
+  return stateRootEnv;
+}
+
+export async function expandHudSessionAliases(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  knownSessionIds: ReadonlySet<string>,
+): Promise<string[]> {
+  const binding = await readCanonicalSessionBindingSnapshot(cwd, resolveHudStateRootEnv(cwd, env)).catch(() => null);
+  const bindingAliases = binding?.state
+    ? Object.values(binding.verifiedAliases).filter((alias): alias is string => Boolean(alias))
+    : [];
+  const bindsKnownSession = bindingAliases.some((alias) => knownSessionIds.has(alias));
+  if (
+    !binding
+    || !bindsKnownSession
+    || (binding.status !== 'usable' && binding.status !== 'stale-dead' && binding.status !== 'identity-indeterminate')
+  ) {
+    return [];
+  }
+  return bindingAliases.filter((alias) => !knownSessionIds.has(alias));
 }
 
 /**
@@ -567,12 +597,7 @@ export async function reconcileHudForPromptSubmit(
   // Layout-change hooks for every OMX pane in a window may fire together. Keep
   // tmux layout mutations serialized, but wait briefly for a fresh holder so a
   // neighboring leader's one-shot hook does not get dropped as concurrent.
-  const stateRootEnv = { ...env };
-  // Root overrides are relative to the reconcile cwd, matching the watcher.
-  for (const key of ['OMX_TEAM_STATE_ROOT', 'OMX_ROOT', 'OMX_STATE_ROOT']) {
-    const root = stateRootEnv[key]?.trim();
-    if (root) stateRootEnv[key] = resolve(cwd, root);
-  }
+  const stateRootEnv = resolveHudStateRootEnv(cwd, env);
   const lockPath = join(getBaseStateDir(cwd, stateRootEnv), 'hud-reconcile.lock');
   const lockDirReady = await mkdir(dirname(lockPath), { recursive: true }).then(() => true).catch(() => false);
   const lock = lockDirReady
@@ -616,6 +641,22 @@ export async function reconcileHudForPromptSubmit(
   }
   if (!watchRepairAuthorized()) {
     return { status: 'skipped_stale_leader_pane', paneId: null, desiredHeight: null, duplicateCount: 0 };
+  }
+
+  // Watcher self-repair passes only OMX_SESSION_ID, not the verified alias list
+  // from the session binding. Resolve aliases before reaping or matching so a
+  // HUD tagged with a native Codex alias is neither reaped as stale nor duplicated.
+  const knownSessionIds = new Set(equivalentSessionIds);
+  const hasUnmatchedOwnedHudSession = panes.some((pane) => {
+    if (!isHudWatchPane(pane) || !hasValidHudOwnerMarker(pane)) return false;
+    const paneOwner = readHudPaneOwner(pane);
+    return Boolean(paneOwner.sessionId) && !knownSessionIds.has(paneOwner.sessionId!);
+  });
+  if (hasUnmatchedOwnedHudSession) {
+    for (const alias of await expandHudSessionAliases(cwd, stateRootEnv, knownSessionIds)) {
+      knownSessionIds.add(alias);
+      equivalentSessionIds.push(alias);
+    }
   }
 
   // Reclaim orphaned HUD panes left behind by a destroyed leader before deciding

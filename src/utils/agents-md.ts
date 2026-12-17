@@ -406,65 +406,80 @@ function offsetBoundaryRegions(
   return regions
 }
 
+// Strip only the structural line ending that separates each marker from its
+// section body so formatting added by users inside the section stays part of
+// the digest.
+function canonicalSectionBytes(content: string): string {
+  let result = content
+  if (result.startsWith('\r\n')) result = result.slice(2)
+  else if (result.startsWith('\n')) result = result.slice(1)
+  if (result.endsWith('\r\n')) result = result.slice(0, -2)
+  else if (result.endsWith('\n')) result = result.slice(0, -1)
+  return result
+}
+
 function digestManagedRegion(region: string): string {
   return createHash('sha256')
     .update(
-      stripUserOmxPolicyBlocks(stripExternalPolicyProjections(region)).trim(),
+      canonicalSectionBytes(
+        stripUserOmxPolicyBlocks(stripExternalPolicyProjections(region)),
+      ),
     )
     .digest('hex')
 }
 
-function withoutManagedModelAndProjectionSections(content: string): string {
-  const visible = maskMarkdownFencedLines(content)
-  const ranges: Array<[number, number]> = []
-  for (const [startMarker, endMarker] of [
-    [OMX_MODELS_START_MARKER, OMX_MODELS_END_MARKER],
-    [OMX_USER_POLICY_PROJECTION_START_MARKER, OMX_USER_POLICY_PROJECTION_END_MARKER],
-  ] as const) {
-    let cursor = 0
-    while (cursor < visible.length) {
-      const start = visible.indexOf(startMarker, cursor)
-      if (start === -1) break
-      const end = visible.indexOf(endMarker, start)
-      if (end === -1) break
-      const blockEnd = end + endMarker.length
-      ranges.push([start, blockEnd])
-      cursor = blockEnd
-    }
+// Model and reasoning cells depend on local config and env; normalize only those
+// cells so stale generated rows still refresh while any other table edit conflicts.
+function normalizeModelTableVariables(
+  content: string,
+  regions: AgentsManagedRegion[],
+): string {
+  let result = content
+  for (const region of [...regions].sort((left, right) => right.start - left.start)) {
+    const block = result.slice(region.start, region.end)
+    const normalized = block.replace(
+      /^(\|[^|\r\n]+\|[^|\r\n]+\|)([^|\r\n]+)(\|)([^|\r\n]+)(\|[^\r\n]*?)(\r?)$/gm,
+      (line, prefix: string, _model: string, separator: string, _effort: string, suffix: string, carriageReturn: string) => {
+        const head = prefix.trim()
+        if (head === '| Role | Tier |' || head === '| --- | --- |') return line
+        return `${prefix}*${separator}*${suffix}${carriageReturn}`
+      },
+    )
+    result = `${result.slice(0, region.start)}${normalized}${result.slice(region.end)}`
   }
-  if (ranges.length === 0) return content
-  ranges.sort((left, right) => left[0] - right[0])
-  let result = ''
-  let cursor = 0
-  for (const [start, end] of ranges) {
-    if (start < cursor) continue
-    result += content.slice(cursor, start)
-    cursor = end
-  }
-  return result + content.slice(cursor)
+  return result
 }
 
 function managedGuidanceContentForBaseline(content: string): string | undefined {
   const classification = classifyAgentsFile(content)
+  // Without a baseline, treat a locally edited or moved external policy
+  // projection conservatively instead of stripping it from the comparison.
   const generated = (text: string): string =>
-    stripUserOmxPolicyBlocks(withoutManagedModelAndProjectionSections(text)).trim()
+    canonicalSectionBytes(stripUserOmxPolicyBlocks(text))
   if (classification.managedRegions.length === 1) {
     const region = classification.managedRegions[0]
-    return generated(
-      content.slice(
-        region.start + OMX_MANAGED_AGENTS_START_MARKER.length,
-        region.end - OMX_MANAGED_AGENTS_END_MARKER.length,
-      ),
-    )
+    const bodyStart = region.start + OMX_MANAGED_AGENTS_START_MARKER.length
+    const bodyEnd = region.end - OMX_MANAGED_AGENTS_END_MARKER.length
+    const body = content.slice(bodyStart, bodyEnd)
+    const modelRegions = classification.modelRegions
+      .filter((model) => model.start >= bodyStart && model.end <= bodyEnd)
+      .map((model) => ({
+        ...model,
+        start: model.start - bodyStart,
+        end: model.end - bodyStart,
+      }))
+    return generated(normalizeModelTableVariables(body, modelRegions))
   }
   if (classification.hasGeneratedMarker && classification.managedRegions.length === 0) {
-    return generated(content)
+    return generated(
+      normalizeModelTableVariables(content, classification.modelRegions),
+    )
   }
   return undefined
 }
 
 function digestPolicyProjection(region: string): string {
-  return createHash('sha256').update(region.trim()).digest('hex')
+  return createHash('sha256').update(canonicalSectionBytes(region)).digest('hex')
 }
 
 export function classifyAgentsFile(
@@ -975,7 +990,9 @@ export function managedAgentsDigest(content: string): string | undefined {
   if (region === undefined) return undefined
   return createHash('sha256')
     .update(
-      stripUserOmxPolicyBlocks(stripExternalPolicyProjections(region)).trim(),
+      canonicalSectionBytes(
+        stripUserOmxPolicyBlocks(stripExternalPolicyProjections(region)),
+      ),
     )
     .digest('hex')
 }
@@ -1122,6 +1139,49 @@ export function removeExternalPolicyProjection(content: string): string {
     before = before.replace(/(?:\r?\n)+$/, '') + lineEnding
   }
   return before + after
+}
+
+// Removing detached OMX-owned model tables before wrapping generated guidance
+// prevents a merge from creating a second OMX:MODELS block inside OMX:AGENTS.
+export function removeDetachedModelTableSections(content: string): string {
+  const classification = classifyAgentsFile(content)
+  if (
+    classification.delimiterError ||
+    classification.issues.length > 0 ||
+    classification.modelsAmbiguous ||
+    classification.modelRegions.length !== 1
+  ) return content
+  const region = classification.modelRegions[0]
+  const nested = classification.managedRegions.some(
+    (managed) => region.start >= managed.start && region.end <= managed.end,
+  )
+  if (nested) return content
+  const startsLine = region.start === 0 || content[region.start - 1] === '\n'
+  const endsLine =
+    region.end === content.length ||
+    content[region.end] === '\n' ||
+    (content[region.end] === '\r' && content[region.end + 1] === '\n')
+  if (!startsLine || !endsLine) return content
+
+  const before = content.slice(0, region.start)
+  const after = content.slice(region.end)
+  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+  const trimmedBefore = before.replace(/(?:\r?\n)+$/, '')
+  const trimmedAfter = after.replace(/^(?:\r?\n)+/, '')
+  if (trimmedBefore === '') {
+    return trimmedAfter === '' ? '' : trimmedAfter
+  }
+  if (trimmedAfter === '') {
+    return /(?:\r?\n)$/.test(content) ? `${trimmedBefore}${eol}` : trimmedBefore
+  }
+  const lineEndingCount = (value: string): number =>
+    value.match(/\r\n|\n/g)?.length ?? 0
+  const beforeLineEndings = lineEndingCount(/(?:\r?\n)+$/.exec(before)?.[0] ?? '')
+  const afterLineEndings = lineEndingCount(/^(?:\r?\n)+/.exec(after)?.[0] ?? '')
+  const separator = eol.repeat(
+    Math.max(1, Math.min(2, Math.max(beforeLineEndings, afterLineEndings))),
+  )
+  return `${trimmedBefore}${separator}${trimmedAfter}`
 }
 
 export async function readExternalUserPolicySource(
