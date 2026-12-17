@@ -2,6 +2,67 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.24.6] - 2026-12-17
+
+### Fixed
+
+- Uninstall preserves CRLF line endings in surviving user AGENTS.md content when removing OMX-managed sections (#4665).
+- Setup dry-run with `--force` predicts the forced AGENTS.md conflict refresh and reports the backup path and warning it would write instead of stopping at the local-edit conflict (#4667).
+- Owned HUD watchers without a session id now close when their leader pane exits instead of remaining alive indefinitely (#4669).
+- Oversized `PostToolUse` hook payloads above the 1 MiB retained stdin cap return an empty hook response in both the native CLI and routed plugin wrapper instead of requesting a stop, while `PreToolUse` denial and unknown-event handling stay unchanged (#4668).
+
+### Contributors
+
+Thanks to @Yeachan-Heo, @wangxingzhen.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.5...v0.24.6
+
+## [0.24.5] - 2026-12-17
+
+### Fixed
+
+- Uninstall preserves the AGENTS.md ownership baseline (`agents-guidance.json`) when purging an existing `.omx/` cache directory, keeping the baseline intact across uninstall (#4660).
+- Merging AGENTS guidance preserves CRLF user text in existing AGENTS.md content instead of normalizing it to LF (#4662).
+- HUD pane owner parsing strips the exact generated bash/zsh rc-source wrapper emitted when `OMX_TMUX_SOURCE_SHELL_RC=1`, including nested shell `-c` arguments, so owned HUD panes remain matched by reconcile and reaping (#4663).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.4...v0.24.5
+
+## [0.24.4] - 2026-12-17
+
+### Fixed
+
+- Tmux literal sends now escape a trailing `;` in direct argv payloads and pass option-safe `--` arguments across hooks, notifications, and team sends, so payloads ending in `;` or starting with `-` arrive intact (#4601).
+- The notify fallback watcher reads its state from the selected team/state root instead of the runtime `.omx/state` directory, keeping watcher state aligned with the selected root (#4654).
+- Setup detects local edits inside an OMX-managed legacy AGENTS.md block before refreshing without an ownership baseline and routes merged refresh output through the change plan, preventing silent overwrites (#4655).
+- Setup rejects an external user policy source that contains live OMX ownership delimiter markers, leaving AGENTS.md unchanged and reporting only the source path while still allowing marker examples inside fenced or inline code (#4656).
+- Setup reports the source path and fails clearly when an external user policy source cannot be verified or read, instead of silently dropping the projected policy (#4657).
+- Legacy AGENTS.md baseline comparison ignores the placement of user OMX policy blocks, preventing spurious conflicts when the projection block moves (#4658).
+- HUD reconciliation reaps session-less owned HUD panes on the current leader before recreating a HUD, preventing duplicate HUD panes when the previous owner has no session id (#4659).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.3...v0.24.4
+
+## [0.24.3] - 2026-12-17
+
+### Fixed
+
+- Inside-tmux HUD launches reap stale-session HUD panes on the current leader pane before choosing a keeper, matching the explicit `omx hud --tmux` launch path so a HUD left by a previous session no longer survives beside a new split (#4650).
+- Setup refresh strips a stale `OMX:USER-POLICY:PROJECTION` block from the refresh base before applying merges or model-table updates when `$CODEX_HOME/omx/user-policy.md` is removed, so the external source stays the single policy source (#4651).
+- Setup treats local edits in an OMX-managed legacy AGENTS.md file without an ownership baseline as a conflict (`unverified-legacy`) instead of overwriting them, preserving the edited file and producing a conflict backup (#4652).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.2...v0.24.3
+
 ## [0.24.2] - 2026-12-16
 
 ### Fixed

@@ -769,6 +769,71 @@ describe('agents-md helpers', () => {
     assert.equal(editedPlan.reason, 'record-mismatch')
   })
 
+  it('preserves CRLF user text when adding and refreshing the external policy projection', () => {
+    const original = '# Personal wrapper\r\n\r\nKeep trailing spaces.  \r\n';
+    const projected = upsertExternalPolicyProjection(original, 'Rule alpha\n');
+    assert.ok(projected.startsWith(original));
+    assert.equal(/(^|[^\r])\n/.test(projected), false);
+    assert.match(projected, /Rule alpha/);
+
+    const refreshed = upsertExternalPolicyProjection(projected, 'Rule beta\n');
+    assert.ok(refreshed.startsWith(original));
+    assert.equal(/(^|[^\r])\n/.test(refreshed), false);
+    assert.match(refreshed, /Rule beta/);
+    assert.doesNotMatch(refreshed, /Rule alpha/);
+  });
+
+  it('preserves CRLF delimiters when updating an existing managed block', () => {
+    const original = [
+      '# Wrapper',
+      OMX_MANAGED_AGENTS_START_MARKER,
+      'OLD_GUIDANCE',
+      OMX_MANAGED_AGENTS_END_MARKER,
+      '',
+    ].join('\r\n');
+    const updated = upsertManagedAgentsBlock(original, 'NEW_GUIDANCE\n');
+    assert.equal(
+      updated,
+      [
+        '# Wrapper',
+        OMX_MANAGED_AGENTS_START_MARKER,
+        'NEW_GUIDANCE',
+        OMX_MANAGED_AGENTS_END_MARKER,
+        '',
+      ].join('\r\n'),
+    );
+  });
+
+  it('ignores inline user policy position when verifying legacy generated baselines', () => {
+    const generated = [
+      OMX_GENERATED_AGENTS_MARKER,
+      '# oh-my-codex - Intelligent Multi-Agent Orchestration',
+      'AGENTS.md is the top-level operating contract for the workspace.',
+      '',
+    ].join('\n');
+    const policy = [
+      OMX_USER_POLICY_START_MARKER,
+      'Keep this personal rule.',
+      OMX_USER_POLICY_END_MARKER,
+    ].join('\n');
+    const legacyWithPolicyAtTop = generated.replace(
+      '# oh-my-codex - Intelligent Multi-Agent Orchestration',
+      `${policy}\n\n# oh-my-codex - Intelligent Multi-Agent Orchestration`,
+    );
+    const incoming = upsertManagedAgentsBlock(legacyWithPolicyAtTop, generated);
+
+    assert.notEqual(legacyWithPolicyAtTop, incoming);
+    const plan = planGuidanceChange({
+      operation: 'refresh',
+      existing: legacyWithPolicyAtTop,
+      incoming,
+      record: 'missing',
+      scope: 'project',
+    });
+    assert.equal(plan.action, 'write');
+    assert.equal(plan.reason, 'refresh');
+  })
+
   it('classifies ownership and records per-section digests with versioned metadata', () => {
     const managed = [
       '# Shared AGENTS',
