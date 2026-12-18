@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.24.19] - 2026-12-18
+
+### Fixed
+
+- `omx guidance inspect --profile worker --team <name> --worker` now applies the same read-only ownership-record, unverified-projection, and legacy-edit checks to `worker-input` sources that main and native-child inspection already reported, so Team worker `AGENTS.md` inputs expose ownership mismatches and missing records without writing files or echoing local edit text (#4719).
+- `omx guidance inspect` now warns on a baseline-less managed `OMX:AGENTS` block that does not match a known pristine rendering by sharing the refresh/doctor managed-section check, while projection-only files remain handled by the existing policy-projection warning (#4720).
+- Launch-time HUD height now derives from the active ultragoal/team/native-agent layout, matching `omx hud --tmux`, and the same bounded height is applied when resizing or re-registering a reused HUD pane, so an active ultragoal launch gets a 3-line split instead of the hardcoded 2-line split (#4721).
+- Team now routes ordinary review and lint tasks to `code-reviewer`, matching the catalog and security review path, uses `code-reviewer` in verification guidance and as the follow-up fallback after `test-engineer` and `verifier`, and leaves explicit role selection and legacy prompt files unchanged (#4723).
+
+### Contributors
+
+Thanks to @Yeachan-Heo and @shenyankm.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.18...v0.24.19
+
+## [0.24.18] - 2026-12-18
+
+### Fixed
+
+- Recordless legacy `AGENTS.md` model-table edits are now detected by `omx guidance inspect`, `omx doctor`, and `omx uninstall`, so edited legacy model tables are flagged and skipped during uninstall instead of being treated as pristine baseline-less files (#4716).
+- Setup now reports an `unverified-projection` conflict instead of silently overwriting a locally edited external policy projection in a recordless `AGENTS.md`, preserving the file, keeping the `.bak` backup, and printing the recovery command across plugin-merge, plugin-default, and legacy paths (#4715).
+- Prompt-submit HUD reconciliation now reaps explicitly owned HUD panes with malformed leader metadata while preserving another session's HUD panes, preventing duplicate HUD strips beside stale panes (#4717).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.17...v0.24.18
+
 ## [0.24.17] - 2026-12-18
 
 ### Fixed
