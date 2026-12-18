@@ -2,6 +2,62 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.24.14] - 2026-12-18
+
+### Fixed
+
+- Notify-hook's non-OMX project guard now also recognizes the selected state root (`OMX_ROOT` / `OMX_STATE_ROOT`) when the cwd has no local `.omx` markers, so root-isolated sessions update `hud-state.json` and `metrics.json` under the selected root while unmanaged projects remain skipped (#4699).
+- AGENTS.md refresh now preserves `USER:OMX:POLICY` block placement relative to its nearest unchanged generated line anchor when regenerated content changes, keeping exact block bytes and order instead of appending them at the end (#4700).
+- Uninstall now skips recordless legacy `AGENTS.md` content with `unverified-legacy` unless it matches a known pristine rendering after removing user policy blocks, projections, and variable model cells, preserving locally edited files without an ownership baseline (#4701).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.13...v0.24.14
+
+## [0.24.13] - 2026-12-18
+
+### Fixed
+
+- Setup refresh now preserves the bytes and placement of inline `USER:OMX:POLICY` blocks in an otherwise unchanged managed `AGENTS.md` instead of relocating them to the end of the file (#4695).
+- Model table refresh now ignores fenced, indented, and inline `OMX:MODELS` / `OMX:AGENTS` marker examples in user-authored `AGENTS.md` content, updating only live managed markers and choosing model-table-only refresh from the live managed block (#4696).
+- HUD metrics reading and notify-hook metrics writing now resolve `metrics.json` through the selected OMX root (`OMX_ROOT` / `OMX_STATE_ROOT`), matching session metric resets for root-isolated sessions (#4697).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.12...v0.24.13
+
+## [0.24.12] - 2026-12-18
+
+### Fixed
+
+- Uninstall now preserves CRLF line endings for retained inline `USER:OMX:POLICY` blocks in standalone `AGENTS.md` files, using the target file's detected line ending for separators and the trailing newline (#4691).
+- HUD reconcile now reaps sessionless, explicitly owned HUD panes whose recorded leader pane is no longer live, preventing dead-leader HUD strips from stacking alongside a fresh HUD (#4693).
+- `omx doctor` now warns on unverified external policy projections when the AGENTS.md ownership baseline is missing or the external source is invalid, matching setup and uninstall guard behavior (#4692).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.11...v0.24.12
+
+## [0.24.11] - 2026-12-17
+
+### Fixed
+
+- Uninstall now verifies an `OMX:USER-POLICY:PROJECTION` block against its external source when the AGENTS.md ownership baseline is missing, skipping removal when the source is unreadable or the projection differs, while still removing pristine verified projections (#4687).
+- External policy projection now normalizes the source line endings to the target AGENTS.md file's detected line ending before rendering the projection block, preventing mixed line endings while preserving the external source byte-for-byte (#4688).
+- HUD reconcile now reaps sessionless, leaderless owned HUD panes before HUD selection, matching launch-time cleanup and preventing duplicate HUD panes from accumulating (#4689).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.10...v0.24.11
+
 ## [0.24.10] - 2026-12-17
 
 ### Fixed

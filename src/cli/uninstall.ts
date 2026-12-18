@@ -50,6 +50,7 @@ import { detectLegacySkillRootOverlap } from "../utils/paths.js";
 import { atomicWriteFile } from "../utils/atomic-file.js";
 import {
   decideWindowsNativeHookShimReference,
+  renderAgentsTemplate,
   resolveScopeDirectories,
   type SetupScope,
 } from "./setup.js";
@@ -57,11 +58,15 @@ import {
 import { resolveCodexHookFeatureFlagForCli } from "./codex-feature-probe.js";
 import { readPersistedSetupScope } from "./index.js";
 import {
+  addGeneratedAgentsMarker,
   agentsGuidanceRecordPath,
   classifyAgentsFile,
+  externalPolicyProjectionMatchesSource,
   extractUserOmxPolicyBlocks,
+  isKnownPristineLegacyAgentsGuidance,
   planGuidanceChange,
   readAgentsGuidanceRecord,
+  readExternalUserPolicySource,
 } from "../utils/agents-md.js";
 import { OMX_FIRST_PARTY_MCP_SERVER_NAMES } from "../config/omx-first-party-mcp.js";
 import TOML from "@iarna/toml";
@@ -851,9 +856,39 @@ function agentsMdRemoval(
   return { action, preserveGuidanceRecord };
 }
 
+async function matchesKnownPristineLegacyAgentsGuidance(
+  content: string,
+  scope: SetupScope,
+  pkgRoot: string,
+): Promise<boolean> {
+  let template: string;
+  try {
+    template = await readFile(join(pkgRoot, "templates", "AGENTS.md"), "utf-8");
+  } catch {
+    return false;
+  }
+  const candidates: string[] = [];
+  for (const installMode of ["legacy", "plugin"] as const) {
+    for (const teamMode of ["enabled", "disabled"] as const) {
+      try {
+        candidates.push(
+          addGeneratedAgentsMarker(
+            renderAgentsTemplate(template, scope, installMode, teamMode).markdown,
+          ),
+        );
+      } catch {
+        // A template rendering error for one mode cannot establish pristine ownership.
+      }
+    }
+  }
+  return isKnownPristineLegacyAgentsGuidance(content, candidates);
+}
+
 async function removeAgentsMd(
   agentsMdPath: string,
   scope: SetupScope,
+  codexHomeDir: string,
+  pkgRoot: string,
   options: Pick<UninstallOptions, "dryRun" | "verbose">,
 ): Promise<AgentsMdRemoval> {
   if (!existsSync(agentsMdPath)) return agentsMdRemoval("none");
@@ -866,16 +901,47 @@ async function removeAgentsMd(
     if (content === null) return agentsMdRemoval("none", true);
     const record = await readAgentsGuidanceRecord(agentsMdPath, scope);
     const classification = classifyAgentsFile(content);
+    let legacyPristine: boolean | undefined;
+    if (record === "missing" && classification.sections.length > 0) {
+      legacyPristine = await matchesKnownPristineLegacyAgentsGuidance(
+        content,
+        scope,
+        pkgRoot,
+      );
+    }
+    let externalPolicyProjectionVerified: boolean | undefined;
+    if (
+      record === "missing" &&
+      classification.externalPolicyRegions.length > 0
+    ) {
+      externalPolicyProjectionVerified = false;
+      if (scope === "user") {
+        try {
+          const source = await readExternalUserPolicySource(codexHomeDir);
+          externalPolicyProjectionVerified = externalPolicyProjectionMatchesSource(
+            content,
+            source,
+          );
+        } catch {
+          externalPolicyProjectionVerified = false;
+        }
+      }
+    }
     const plan = planGuidanceChange({
       operation: "uninstall",
       existing: content,
       record,
       scope,
+      externalPolicyProjectionVerified,
+      legacyPristine,
     });
     if (plan.action === "skip") {
       const recordPath = agentsGuidanceRecordPath(agentsMdPath);
       const detail =
-        plan.reason === "malformed" || plan.reason === "ambiguous"
+        plan.reason === "malformed" ||
+        plan.reason === "ambiguous" ||
+        plan.reason === "unverified-projection" ||
+        plan.reason === "unverified-legacy"
           ? plan.message
           : `${plan.message ?? "OMX-generated content differs from its recorded baseline."} ` +
             `Back up local edits, then restore the generated region or remove ${recordPath} to allow uninstall.`;
@@ -956,11 +1022,18 @@ async function removeAgentsMd(
     }
     const policies = extractUserOmxPolicyBlocks(content);
     if (policies.length > 0) {
+      const newlineIndex = content.indexOf("\n");
+      const eol =
+        newlineIndex > 0 && content[newlineIndex - 1] === "\r" ? "\r\n" : "\n";
       if (!options.dryRun) {
         if (!(await ensureAgentsMdSnapshotCurrent(snapshot, agentsMdPath))) {
           return agentsMdRemoval("none", true);
         }
-        await atomicWriteFile(agentsMdPath, `${policies.join("\n\n")}\n`, "utf-8");
+        await atomicWriteFile(
+          agentsMdPath,
+          `${policies.join(`${eol}${eol}`)}${eol}`,
+          "utf-8",
+        );
       }
       return agentsMdRemoval("preserve-policy");
     }
@@ -2241,10 +2314,13 @@ export async function uninstall(options: UninstallOptions = {}): Promise<void> {
     scope === "project"
       ? join(projectRoot, "AGENTS.md")
       : join(scopeDirs.codexHomeDir, "AGENTS.md");
-  const removal = await removeAgentsMd(agentsMdPath, scope, {
-    dryRun,
-    verbose,
-  });
+  const removal = await removeAgentsMd(
+    agentsMdPath,
+    scope,
+    scopeDirs.codexHomeDir,
+    pkgRoot,
+    { dryRun, verbose },
+  );
   summary.agentsMdAction = removal.action;
   const guidanceRecordPath = agentsGuidanceRecordPath(agentsMdPath);
   if (!removal.preserveGuidanceRecord && existsSync(guidanceRecordPath)) {

@@ -407,6 +407,51 @@ describe('agents-md helpers', () => {
     assert.match(result, /# New defaults\n\n<!-- USER:OMX:POLICY:START -->\nKeep durable operator guidance\.\n<!-- USER:OMX:POLICY:END -->\n$/);
   });
 
+  it('preserves the placement of user-owned policy blocks when regenerated content changes', () => {
+    const policyBlock = [
+      OMX_USER_POLICY_START_MARKER,
+      'Keep durable operator guidance.',
+      OMX_USER_POLICY_END_MARKER,
+    ].join('\n');
+    const existing = [
+      OMX_GENERATED_AGENTS_MARKER,
+      '# Shared heading',
+      '',
+      policyBlock,
+      '',
+      'Old generated body',
+      '',
+      '## Tail section',
+      '',
+    ].join('\n');
+    const regenerated = [
+      OMX_GENERATED_AGENTS_MARKER,
+      '# Shared heading',
+      '',
+      'New generated body',
+      '',
+      '## Tail section',
+      '',
+    ].join('\n');
+
+    const result = preserveUserOmxPolicyBlocks(existing, regenerated);
+
+    assert.equal(
+      result,
+      [
+        OMX_GENERATED_AGENTS_MARKER,
+        '# Shared heading',
+        '',
+        policyBlock,
+        '',
+        'New generated body',
+        '',
+        '## Tail section',
+        '',
+      ].join('\n'),
+    );
+  });
+
   it('does not duplicate a user-owned OMX policy block already present', () => {
     const policyBlock = [
       OMX_USER_POLICY_START_MARKER,
@@ -798,6 +843,55 @@ describe('agents-md helpers', () => {
     })
     assert.equal(editedPlan.action, 'conflict')
     assert.equal(editedPlan.reason, 'record-mismatch')
+
+    const unverifiedRefresh = planGuidanceChange({
+      operation: 'refresh',
+      existing: editedCopy,
+      record: 'missing',
+      scope: 'user',
+      externalPolicyProjectionVerified: false,
+    })
+    assert.equal(unverifiedRefresh.action, 'conflict')
+    assert.equal(unverifiedRefresh.reason, 'unverified-projection')
+
+    const verifiedRefresh = planGuidanceChange({
+      operation: 'refresh',
+      existing: projected,
+      record: 'missing',
+      scope: 'user',
+      externalPolicyProjectionVerified: true,
+    })
+    assert.equal(verifiedRefresh.action, 'write')
+    assert.equal(verifiedRefresh.reason, 'refresh')
+
+    const unverifiedUninstall = planGuidanceChange({
+      operation: 'uninstall',
+      existing: projected,
+      record: 'missing',
+      scope: 'user',
+    })
+    assert.equal(unverifiedUninstall.action, 'skip')
+    assert.equal(unverifiedUninstall.reason, 'unverified-projection')
+
+    const unverifiedLegacyUninstall = planGuidanceChange({
+      operation: 'uninstall',
+      existing: projected,
+      record: 'missing',
+      scope: 'user',
+      externalPolicyProjectionVerified: true,
+    })
+    assert.equal(unverifiedLegacyUninstall.action, 'skip')
+    assert.equal(unverifiedLegacyUninstall.reason, 'unverified-legacy')
+
+    const verifiedUninstall = planGuidanceChange({
+      operation: 'uninstall',
+      existing: projected,
+      record: 'missing',
+      scope: 'user',
+      externalPolicyProjectionVerified: true,
+      legacyPristine: true,
+    })
+    assert.equal(verifiedUninstall.action, 'remove')
   })
 
   it('preserves CRLF user text when adding and refreshing the external policy projection', () => {
@@ -812,6 +906,20 @@ describe('agents-md helpers', () => {
     assert.equal(/(^|[^\r])\n/.test(refreshed), false);
     assert.match(refreshed, /Rule beta/);
     assert.doesNotMatch(refreshed, /Rule alpha/);
+  });
+
+  it('normalizes multi-line external policy source line endings to the target AGENTS.md file', () => {
+    const crlfTarget = '# Personal wrapper\r\n\r\nKeep trailing spaces.  \r\n';
+    const projectedCrlf = upsertExternalPolicyProjection(crlfTarget, 'Rule alpha\nRule beta\n');
+    assert.ok(projectedCrlf.startsWith(crlfTarget));
+    assert.equal(/(^|[^\r])\n/.test(projectedCrlf), false);
+    assert.match(projectedCrlf, /Rule alpha\r\nRule beta/);
+
+    const lfTarget = '# Personal wrapper\n\nKeep trailing spaces.  \n';
+    const projectedLf = upsertExternalPolicyProjection(lfTarget, 'Rule alpha\r\nRule beta\r\n');
+    assert.ok(projectedLf.startsWith(lfTarget));
+    assert.equal(projectedLf.includes('\r'), false);
+    assert.match(projectedLf, /Rule alpha\nRule beta/);
   });
 
   it('preserves CRLF delimiters when updating an existing managed block', () => {
@@ -851,9 +959,13 @@ describe('agents-md helpers', () => {
       '# oh-my-codex - Intelligent Multi-Agent Orchestration',
       `${policy}\n\n# oh-my-codex - Intelligent Multi-Agent Orchestration`,
     );
+    assert.equal(
+      managedAgentsDigest(legacyWithPolicyAtTop),
+      managedAgentsDigest(generated),
+    );
     const incoming = upsertManagedAgentsBlock(legacyWithPolicyAtTop, generated);
 
-    assert.notEqual(legacyWithPolicyAtTop, incoming);
+    assert.equal(legacyWithPolicyAtTop, incoming);
     const plan = planGuidanceChange({
       operation: 'refresh',
       existing: legacyWithPolicyAtTop,
@@ -861,8 +973,8 @@ describe('agents-md helpers', () => {
       record: 'missing',
       scope: 'project',
     });
-    assert.equal(plan.action, 'write');
-    assert.equal(plan.reason, 'refresh');
+    assert.equal(plan.action, 'unchanged');
+    assert.equal(plan.reason, 'content-current');
   })
 
   it('normalizes legacy model cells without shifting managed-region offsets', () => {

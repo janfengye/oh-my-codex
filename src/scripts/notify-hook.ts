@@ -37,6 +37,7 @@ import {
   type ResolvedPromptTurnContext,
 } from '../hooks/prompt-session-provenance.js';
 import { readTeamModeConfig } from '../config/team-mode.js';
+import { omxRoot } from '../utils/paths.js';
 
 import { safeString, asNumber } from './notify-hook/utils.js';
 import {
@@ -138,8 +139,8 @@ function hasOmxRuntimeStateMarker(value: Record<string, unknown> | null): boolea
     || typeof value.run_outcome === 'string';
 }
 
-async function hasManagedTeamStateTree(cwd: string): Promise<boolean> {
-  const teamStateRoot = join(cwd, '.omx', 'state', 'team');
+async function hasManagedTeamStateTree(stateDir: string): Promise<boolean> {
+  const teamStateRoot = join(stateDir, 'team');
   if (!existsSync(teamStateRoot)) return false;
   let entries: string[] = [];
   try {
@@ -157,12 +158,8 @@ async function hasManagedTeamStateTree(cwd: string): Promise<boolean> {
   return false;
 }
 
-async function isOmxManagedCwd(cwd: string): Promise<boolean> {
-  const trustedInternalCwd = safeString(process.env.OMX_NOTIFY_HOOK_TRUSTED_MANAGED_CWD || '').trim();
-  if (trustedInternalCwd && sameFilePath(trustedInternalCwd, cwd)) return true;
-  if (existsSync(join(cwd, '.omx', 'setup-scope.json'))) return true;
-  if (existsSync(join(cwd, '.omx', 'managed'))) return true;
-  const sessionStatePath = join(cwd, '.omx', 'state', 'session.json');
+async function hasManagedStateMarkersAt(stateDir: string, cwd: string): Promise<boolean> {
+  const sessionStatePath = join(stateDir, 'session.json');
   if (existsSync(sessionStatePath)) {
     try {
       const sessionState = JSON.parse(await readFile(sessionStatePath, 'utf-8'));
@@ -171,11 +168,28 @@ async function isOmxManagedCwd(cwd: string): Promise<boolean> {
       // Continue checking other managed markers.
     }
   }
-  const teamState = await readJsonFileIfObject(join(cwd, '.omx', 'state', 'team-state.json'));
+  const teamState = await readJsonFileIfObject(join(stateDir, 'team-state.json'));
   if (hasOmxRuntimeStateMarker(teamState)) return true;
-  const hudState = await readJsonFileIfObject(join(cwd, '.omx', 'state', 'hud-state.json'));
+  const hudState = await readJsonFileIfObject(join(stateDir, 'hud-state.json'));
   if (hudState && (typeof hudState.last_turn_at === 'string' || typeof hudState.turn_count === 'number')) return true;
-  if (await hasManagedTeamStateTree(cwd)) return true;
+  return hasManagedTeamStateTree(stateDir);
+}
+
+async function isOmxManagedCwd(cwd: string): Promise<boolean> {
+  const trustedInternalCwd = safeString(process.env.OMX_NOTIFY_HOOK_TRUSTED_MANAGED_CWD || '').trim();
+  if (trustedInternalCwd && sameFilePath(trustedInternalCwd, cwd)) return true;
+  if (existsSync(join(cwd, '.omx', 'setup-scope.json'))) return true;
+  if (existsSync(join(cwd, '.omx', 'managed'))) return true;
+  const cwdStateDir = join(cwd, '.omx', 'state');
+  if (await hasManagedStateMarkersAt(cwdStateDir, cwd)) return true;
+  let selectedStateDir: string | null = null;
+  try {
+    selectedStateDir = getBaseStateDir(cwd);
+  } catch {
+    // Fall through to the remaining managed-cwd checks.
+  }
+  if (selectedStateDir && resolve(selectedStateDir) !== resolve(cwdStateDir)
+    && await hasManagedStateMarkersAt(selectedStateDir, cwd)) return true;
   const teamWorkerEnv = safeString(process.env.OMX_TEAM_INTERNAL_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
   if (teamWorkerEnv) {
     const [teamName = '', workerName = ''] = teamWorkerEnv.split('/');
@@ -659,7 +673,6 @@ async function main() {
   if (isTeamWorker && !workerStateRootResolved) return;
   const stateDir = resolvedWorkerStateDir || getBaseStateDir(cwd);
   const logsDir = join(cwd, '.omx', 'logs');
-  const omxDir = join(cwd, '.omx');
   const leaderWriteDecision = isTeamWorker
     ? null
     : await resolveLeaderNotifyWriteDecision(cwd, stateDir, rawPayloadSessionId);
@@ -837,7 +850,7 @@ async function main() {
 
   // 3. Track subagent metrics (lead session only)
   if (!isTeamWorker) {
-    const metricsPath = join(omxDir, 'metrics.json');
+    const metricsPath = join(omxRoot(cwd), 'metrics.json');
     try {
       let metrics = {
         total_turns: 0,
