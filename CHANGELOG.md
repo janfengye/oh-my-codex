@@ -2,6 +2,48 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.24.17] - 2026-12-18
+
+### Fixed
+
+- HUD watch ownership now resolves verified session aliases before comparing leader pane ownership, keeping reused same-leader HUD panes alive and using the canonical owner id for leader-owner probes, hook health, mutation authority, and repair children (#4711).
+- Setup refresh now recognizes pristine legacy `AGENTS.md` files without an ownership baseline and refreshes them on upstream guidance changes instead of reporting a false local-edit conflict, while edited model tables and unverified external policy projections still conflict (#4712).
+- Model-table-only legacy `AGENTS.md` files without an ownership baseline now preserve local edits during setup refresh and report the `legacy-guidance-unverified` warning in `omx guidance inspect`, while older hand-migrated table shapes remain refreshable (#4713).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.16...v0.24.17
+
+## [0.24.16] - 2026-12-18
+
+### Fixed
+
+- `omx guidance inspect` now reports a `legacy-guidance-unverified` warning for baseline-less legacy generated `AGENTS.md` files whose content no longer matches a known pristine rendering, mirroring doctor, setup, and uninstall while keeping pristine files warning-free, remaining read-only, and never echoing local edit bytes (#4707).
+- Setup refresh now preserves the `GuidanceChangePlan` across plugin-merge, plugin-default, and legacy `AGENTS.md` conflict paths and reports the actual conflict reason for `invalid-record`, `scope-mismatch`, and `unverified-projection` cases instead of the generic local-edits warning when incoming content also changed (#4708).
+- Notify hook structured logs now resolve through `omxLogsDir(cwd)` instead of `<cwd>/.omx/logs`, keeping logs under the selected `OMX_ROOT`/`OMX_STATE_ROOT` for isolated sessions without materializing an unselected project log directory, including the fatal-error fallback logger (#4709).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.15...v0.24.16
+
+## [0.24.15] - 2026-12-18
+
+### Fixed
+
+- `omx guidance inspect` now reports a `policy-projection-unverified` warning for baseline-less external policy projections that do not match their current source, mirroring doctor, setup, and uninstall while remaining read-only and not echoing policy bytes (#4704).
+- HUD reconcile now reaps Windows (PowerShell) owned HUD panes whose `OMX_TMUX_HUD_LEADER_PANE` assignment is empty by normalizing empty ownership values to missing, matching POSIX parsing and preventing duplicate HUD panes (#4703).
+- `omx doctor` now warns on recordless legacy `AGENTS.md` files with local edits and no ownership baseline, sharing the pristine legacy classification with setup and uninstall and printing the `omx setup --scope <scope> --force` recovery path (#4705).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.14...v0.24.15
+
 ## [0.24.14] - 2026-12-18
 
 ### Fixed

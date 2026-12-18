@@ -144,11 +144,14 @@ import {
 	isOmxGeneratedAgentsMd,
 	managedAgentsDelimiterError,
 	managedAgentsDigest,
+	isKnownPristineLegacyAgentsGuidance,
+	modelTableSectionsMatch,
 	planGuidanceChange,
 	preserveUserOmxPolicyBlocks,
 	type GuidanceChangePlan,
 	readAgentsGuidanceRecord,
 	readExternalUserPolicySource,
+	externalPolicyProjectionMatchesSource,
 	externalPolicySourceMarkerError,
 	removeDetachedModelTableSections,
 	removeExternalPolicyProjection,
@@ -209,6 +212,7 @@ async function resolveStatusLinePresetForSetup(
 }
 import {
 	resolveAgentsModelTableContext,
+	renderAgentsModelTableBlock,
 	upsertAgentsModelTable,
 } from "../utils/agents-model-table.js";
 
@@ -528,6 +532,64 @@ export function renderAgentsTemplate(
 	const rendered = team ? tokenized : tokenized.replace(/(?:\r?\n){3,}/g, newline.repeat(2));
 	validateAgentsTemplateReferences(rendered, scope, installMode, teamMode);
 	return { markdown: rendered, included };
+}
+
+async function legacyAgentsGuidancePristine(
+	content: string,
+	scope: SetupScope,
+	pkgRoot: string,
+	modelTableContext: ReturnType<typeof resolveAgentsModelTableContext>,
+	codexHomeOverride: string,
+	externalPolicyProjectionVerified: boolean,
+): Promise<true | undefined> {
+	const classification = classifyAgentsFile(content);
+	if (classification.sections.length === 0) return undefined;
+	if (
+		classification.externalPolicyRegions.length > 0 &&
+		!externalPolicyProjectionVerified
+	) return undefined;
+	if (!(await matchesKnownPristineLegacyAgentsGuidance(content, scope, pkgRoot))) {
+		return undefined;
+	}
+	const modelTablePristine = (["enabled", "disabled"] as const).some((teamMode) =>
+		modelTableSectionsMatch(
+			content,
+			renderAgentsModelTableBlock(
+				modelTableContext,
+				getAgentsModelTableDefinitionsForTeamMode(teamMode),
+				{ codexHomeOverride },
+			),
+		),
+	);
+	return modelTablePristine ? true : undefined;
+}
+
+export async function matchesKnownPristineLegacyAgentsGuidance(
+	content: string,
+	scope: SetupScope,
+	pkgRoot: string,
+): Promise<boolean> {
+	let template: string;
+	try {
+		template = await readFile(join(pkgRoot, "templates", "AGENTS.md"), "utf-8");
+	} catch {
+		return false;
+	}
+	const candidates: string[] = [];
+	for (const installMode of ["legacy", "plugin"] as const) {
+		for (const teamMode of ["enabled", "disabled"] as const) {
+			try {
+				candidates.push(
+					addGeneratedAgentsMarker(
+						renderAgentsTemplate(template, scope, installMode, teamMode).markdown,
+					),
+				);
+			} catch {
+				// A template rendering error for one mode cannot establish pristine ownership.
+			}
+		}
+	}
+	return isKnownPristineLegacyAgentsGuidance(content, candidates);
 }
 
 export function getAgentsModelTableDefinitionsForTeamMode(teamMode: SetupTeamMode) {
@@ -5450,6 +5512,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 					const canApplyManagedAgentsMerge = mergedAgentsContent !== existing;
 					let guidanceBoundaryError: string | undefined;
 					let localEditsConflict = false;
+					let conflictPlan: GuidanceChangePlan | undefined;
 					if (!delimiterError && canApplyManagedAgentsMerge) {
 						const plan = planGuidanceChange({
 							operation: "refresh",
@@ -5457,9 +5520,25 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 							incoming: mergedAgentsContent,
 							record: await readAgentsGuidanceRecord(pluginAgentsMdDst, resolvedScope.scope),
 							scope: resolvedScope.scope,
+							legacyPristine: await legacyAgentsGuidancePristine(
+								existing,
+								resolvedScope.scope,
+								pkgRoot,
+								modelTableContext,
+								scopeDirs.codexHomeDir,
+								resolvedScope.scope === "user" &&
+									externalPolicyProjectionMatchesSource(existing, externalUserPolicySource),
+							),
+							externalPolicyProjectionVerified: resolvedScope.scope === "user" &&
+								externalPolicyProjectionMatchesSource(existing, externalUserPolicySource)
+								? true
+								: undefined,
 						});
 						if (plan.action === "skip") guidanceBoundaryError = plan.message;
-						else if (plan.action === "conflict") localEditsConflict = true;
+						else if (plan.action === "conflict") {
+							localEditsConflict = true;
+							conflictPlan = plan;
+						}
 					}
 					const blockingGuidanceError = delimiterError ?? guidanceBoundaryError;
 					if (blockingGuidanceError) {
@@ -5469,7 +5548,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 						await reportAgentsGuidanceConflict(pluginAgentsMdDst, summary.agentsMd, {
 							dryRun,
 							scope: resolvedScope.scope,
-						});
+						}, conflictPlan);
 					} else if (
 						resolvedScope.scope === "project" &&
 						sessionIsActive &&
@@ -5551,6 +5630,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 					: true;
 				let guidanceBoundaryError: string | undefined;
 				let localEditsConflict = false;
+				let conflictPlan: GuidanceChangePlan | undefined;
 				if (!delimiterError && pluginAgentsMdExists && defaultWouldChange) {
 					const plan = planGuidanceChange({
 						operation: "refresh",
@@ -5558,9 +5638,25 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 						incoming: pluginAgentsMdContent,
 						record: await readAgentsGuidanceRecord(pluginAgentsMdDst, resolvedScope.scope),
 						scope: resolvedScope.scope,
+						legacyPristine: await legacyAgentsGuidancePristine(
+							existingPluginAgentsMd,
+							resolvedScope.scope,
+							pkgRoot,
+							modelTableContext,
+							scopeDirs.codexHomeDir,
+							resolvedScope.scope === "user" &&
+								externalPolicyProjectionMatchesSource(existingPluginAgentsMd, externalUserPolicySource),
+						),
+						externalPolicyProjectionVerified: resolvedScope.scope === "user" &&
+							externalPolicyProjectionMatchesSource(existingPluginAgentsMd, externalUserPolicySource)
+							? true
+							: undefined,
 					});
 					if (plan.action === "skip") guidanceBoundaryError = plan.message;
-					else if (plan.action === "conflict") localEditsConflict = true;
+					else if (plan.action === "conflict") {
+						localEditsConflict = true;
+						conflictPlan = plan;
+					}
 				}
 				const blockingGuidanceError = delimiterError ?? guidanceBoundaryError;
 				if (blockingGuidanceError) {
@@ -5570,7 +5666,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 					await reportAgentsGuidanceConflict(pluginAgentsMdDst, summary.agentsMd, {
 						dryRun,
 						scope: resolvedScope.scope,
-					});
+					}, conflictPlan);
 				} else if (
 					resolvedScope.scope === "project" &&
 					sessionIsActive &&
@@ -5712,6 +5808,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 			let delimiterError: string | undefined;
 			let guidanceBoundaryError: string | undefined;
 			let localEditsConflict = false;
+			let conflictPlan: GuidanceChangePlan | undefined;
 			let plannedExisting = MISSING_PLANNED_FILE_SNAPSHOT;
 			let existingAgentsContent = "";
 			let fullRewriteContent = rewritten;
@@ -5806,11 +5903,25 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 								: fullRewriteContent,
 						record,
 						scope: resolvedScope.scope,
+						legacyPristine: await legacyAgentsGuidancePristine(
+							existing,
+							resolvedScope.scope,
+							pkgRoot,
+							modelTableContext,
+							scopeDirs.codexHomeDir,
+							resolvedScope.scope === "user" &&
+								externalPolicyProjectionMatchesSource(existing, externalUserPolicySource),
+						),
+						externalPolicyProjectionVerified: resolvedScope.scope === "user" &&
+							externalPolicyProjectionMatchesSource(existing, externalUserPolicySource)
+							? true
+							: undefined,
 					});
 					if (plan.action === "skip") {
 						guidanceBoundaryError = plan.message;
 					} else if (plan.action === "conflict") {
 						localEditsConflict = true;
+						conflictPlan = plan;
 					}
 				}
 			}
@@ -5823,7 +5934,7 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 				await reportAgentsGuidanceConflict(agentsMdDst, summary.agentsMd, {
 					dryRun,
 					scope: resolvedScope.scope,
-				});
+				}, conflictPlan);
 			} else if (
 				resolvedScope.scope === "project" &&
 				sessionIsActive &&
@@ -6658,13 +6769,18 @@ async function reportAgentsGuidanceConflict(
 	conflict?: Pick<GuidanceChangePlan, "reason" | "message">,
 ): Promise<void> {
 	summary.skipped += 1;
-	console.log(
+	const message = conflict?.message;
+	if (
 		conflict?.reason === "invalid-record" ||
-			conflict?.reason === "scope-mismatch" ||
-			conflict?.reason === "unverified-legacy"
-			? `  WARNING: ${conflict.message} (${agentsMdDst}).`
-			: `  WARNING: Local edits detected inside the OMX-managed AGENTS.md region at ${agentsMdDst}.`,
-	);
+		conflict?.reason === "scope-mismatch" ||
+		conflict?.reason === "unverified-projection"
+	) {
+		console.log(`  WARNING: ${message} (${agentsMdDst}).`);
+	} else {
+		console.log(
+			`  WARNING: Local edits detected inside the OMX-managed AGENTS.md region at ${agentsMdDst}.`,
+		);
+	}
 	const backupPath = await writeAgentsGuidanceConflictBackup(agentsMdDst, options);
 	if (!backupPath) {
 		console.log(
