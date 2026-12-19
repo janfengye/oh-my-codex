@@ -1,30 +1,27 @@
-# oh-my-codex v0.25.0
+# oh-my-codex v0.25.2
 
 Original target date: 2026-12-19
 
 ## Highlights
 
-- **Opt-in isolated state roots for standard launches:** Standard `omx` and `omx launch` sessions can opt in once with `[omx.stateIsolation] parent = "~/.omx/instances"` in project `.omx/config.toml`, `omx.toml`, or user `~/.omx/config.toml`; each new interactive conversation allocates a unique child root and prints the selected root with state path and cleanup guidance, while explicit `OMX_ROOT`/`OMX_STATE_ROOT`, resume, nested/session-scoped, worktree, and Madmax launches keep their existing routing (#4733).
-- **Detached launch HUD follows the active roster:** Detached `--tmux` launches re-resolve HUD height after the detached leader pane is captured and apply it to the bootstrap split and finalize resize hooks, probing window geometry when the pane snapshot lacks it, so active team/native-agent rosters get the bounded taller split instead of the 3-line fallback (#4730).
-- **Uninstall removes verified policy projections without a baseline:** `omx uninstall` now removes a verified external `OMX:USER-POLICY:PROJECTION` section from an `AGENTS.md` without an ownership baseline, including wrapper-only and projection-only files, while unverified projections still skip (#4728).
-- **Scope-mismatched baselines are reported distinctly:** `omx guidance inspect` now reports a persisted ownership baseline written for another scope as `scope-mismatch` with `ownership-record-scope-mismatch` recovery guidance instead of a generic invalid record (#4729).
-- **Team and Ralph auto-discovery honors the installable catalog:** Automatic agent discovery now exposes only the 18 catalog-installable roles while preserving explicitly requested legacy roles and custom prompts; Team output and saved state share one staffing plan and resume honors saved worker roles (#4738).
-- **Public agent reference matches definitions:** The public agent reference now matches `AGENT_DEFINITIONS` default reasoning efforts for all installable agents, labels the columns "Default reasoning effort", and shows `N/A` for `team-orchestrator` (#4737).
+- **Enabling Team mode refreshes generated Team guidance:** Legacy setup previously selected model-table-only refresh whenever Team mode was enabled, even for generated `AGENTS.md` files and files with explicit `OMX:AGENTS` boundaries, leaving the generated Team guidance missing after enabling Team mode; model-table-only refresh is now restricted to user-authored files that have neither a generated marker nor an `OMX:AGENTS` boundary, so generated and bounded guidance refreshes through the shared managed-content and ownership-plan path and a repeated non-interactive setup reports up to date instead of falling through to the overwrite prompt (#4746).
+- **`omx hud --tmux` no longer steals leader focus:** The new HUD split previously omitted `-d`, so tmux switched the active pane to the watcher pane; `omx hud --tmux` now creates its new HUD split detached through the shared `buildTmuxSplitArgs` argv, keeping the user in the leader pane and matching the other HUD pane creation paths (#4747).
+- **Offline progressive AGENTS.md measurement script:** Added `scripts/progressive-guidance/measure.mjs` to measure the canonical template, plugin mirror, module byte partition, and all eight production `scope x installMode x teamMode` renders using the built render functions, plus `scripts/progressive-guidance/RESULTS.md` with the current-dev baseline and an execution test; no runtime path, default delivery channel, dependency, or ownership behavior changed (#4745).
 
 ## Versioning
 
-Minor bump from `0.24.20` to `0.25.0` per owner directives 2026-12-16. Included PRs: #4728, #4729, #4730, #4733, #4737, #4738, #4739. #4733 adds a new user-facing capability (opt-in isolated state roots via the new `[omx.stateIsolation]` config section and standard launch root allocation plus CLI output), so this is a minor bump rather than a patch; #4739 is test-only.
+Patch bump from `0.25.1` to `0.25.2` per owner directives 2026-12-16. Included PRs: #4745, #4746, #4747. #4746 and #4747 are fixes to setup refresh and HUD tmux focus without a new configuration source or CLI behavior, and #4745 is a documentation/research measurement script adding no runtime, CLI, dependency, or user-facing capability, so this is a patch release.
 
 ## Compatibility
 
-No dependency changes in this release. State isolation is opt-in and leaves existing launches unchanged unless configured. Run `omx update` to upgrade.
+No migration steps. Run `omx update` to upgrade.
 
 ## Verification
 
-Dev CI passed for candidate `6f3346863455fa403c274e39316b57c58a313878` (run `50429995130`, 20 success/9 skipped, 7 merged PRs: #4728, #4729, #4730, #4733, #4737, #4738, #4739); `release/0.25.0` carries that dev candidate via two-parent merge on top of `main` `e9b2ccb3ff5c57d694f0fcf5e2f9d0bdd9fea9a3` (v0.24.20). Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.25.0.md`.
+Dev CI passed for candidate `a8109b5ebf008c8bba14d4f52ed194ade1719ac0` (run `50459294926`, 19 success/10 skipped, 3 merged changes: #4745, #4746, #4747); `release/0.25.2` carries that dev candidate via two-parent merge on top of `main` `39b219fab8d711dd2f4fa1aa196367f8b6f1fec3` (v0.25.1). Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.25.2.md`.
 
 ## Contributors
 
-Thanks to @Yeachan-Heo and @shenyankm.
+Thanks to @Yeachan-Heo.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.20...v0.25.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.25.1...v0.25.2

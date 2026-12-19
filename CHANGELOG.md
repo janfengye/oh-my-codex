@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.25.2] - 2026-12-19
+
+Patch release per owner directives 2026-12-16: fixes to setup refresh and HUD tmux focus plus documentation-only research tooling, with no new user-facing capability, configuration source, CLI surface, or file/section.
+
+### Fixed
+
+- Legacy setup now refreshes generated Team guidance when Team mode is enabled after a Team-disabled install: model-table-only refresh is restricted to user-authored files that have neither a generated marker nor an `OMX:AGENTS` boundary, so generated and bounded `AGENTS.md` files go through the shared managed-content and ownership-plan path and repeat non-interactive setup reports up to date instead of falling through to the overwrite prompt (#4746).
+- `omx hud --tmux` now creates its new HUD split detached with `-d` through the shared `buildTmuxSplitArgs` argv, so tmux keeps the user in the leader pane instead of switching focus to the watcher pane, matching the other HUD pane creation paths (#4747).
+
+### Changed
+
+- Added the offline, read-only progressive `AGENTS.md` loading measurement script (`scripts/progressive-guidance/measure.mjs`), its static baseline results (`scripts/progressive-guidance/RESULTS.md`), and an execution test; no runtime path, default delivery channel, dependency, or ownership behavior changed (#4745).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.25.1...v0.25.2
+
+## [0.25.1] - 2026-12-19
+
+Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
+
+### Fixed
+
+- `omx doctor` no longer reports `Local edits detected inside an OMX-managed AGENTS.md file` for a wrapper-only `AGENTS.md` whose `OMX:USER-POLICY:PROJECTION` region exactly matches its `$CODEX_HOME/omx/user-policy.md` source and has no ownership baseline; the legacy pristine check is skipped when no generated marker, managed region, or model table is present, so verified projection-only wrappers fall through to the normal missing-contract diagnostic while unverified projections still report the unverified-projection conflict (#4740).
+- Plugin-mode `AGENTS.md` defaults refresh now updates only the explicit `OMX:AGENTS` managed block when the existing file has a managed layout, preserving surrounding user text such as wrappers and footers, while honoring conflict/force backup behavior and keeping whole-file replacement for unmarked plugin defaults (#4742).
+- `omx hud --tmux` now registers its bounded resize hook on the newly split HUD pane at the resolved launch height, matching the reused-pane and inside-tmux paths, so later client resizes are corrected back to the active HUD height (#4741).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.25.0...v0.25.1
+
 ## [0.25.0] - 2026-12-19
 
 Minor release per owner directives 2026-12-16: includes user-facing capability #4733 (opt-in isolated state roots for standard launches) alongside fixes #4728, #4729, #4730, #4738 and documentation update #4737.
