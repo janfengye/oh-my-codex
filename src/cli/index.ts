@@ -123,6 +123,10 @@ import {
   isUnsupportedRootReasoningEffort,
   normalizeUnsupportedRootReasoningEffort,
 } from "../config/models.js";
+import {
+  allocateIsolatedStateRoot,
+  resolveStateIsolationConfig,
+} from "../config/state-isolation.js";
 
 
 export {
@@ -3898,6 +3902,53 @@ function hasExplicitOmxRootEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   );
 }
 
+function hasSessionScopedLaunchEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return [
+    "OMX_SESSION_ID",
+    "CODEX_SESSION_ID",
+    "OMX_CODEX_LAUNCH_ID",
+    "OMX_TEAM_WORKER",
+    "OMX_TEAM_INTERNAL_WORKER",
+    "OMX_TEAM_LEADER_CWD",
+    "OMX_TEAM_STATE_ROOT",
+    "OMXBOX_ACTIVE",
+  ].some((key) => typeof env[key] === "string" && env[key]!.trim() !== "");
+}
+
+/**
+ * Opt-in state isolation for ordinary interactive launches. A configured
+ * `[omx.stateIsolation] parent` allocates a fresh child root for each new
+ * conversation. Explicit roots, resume, nested/session-scoped launches, and
+ * worktree launches keep their existing fail-closed routing.
+ */
+function applyConfiguredStateIsolationForLaunch(options: {
+  launchCwd: string;
+  env?: NodeJS.ProcessEnv;
+  resumeLaunch: boolean;
+  worktreeLaunch: boolean;
+}): void {
+  const env = options.env ?? process.env;
+  if (options.resumeLaunch || options.worktreeLaunch) return;
+  if (hasExplicitOmxRootEnv(env) || hasSessionScopedLaunchEnv(env)) return;
+
+  const config = resolveStateIsolationConfig({ cwd: options.launchCwd });
+  if (!config) return;
+
+  let isolatedRoot: string;
+  try {
+    isolatedRoot = allocateIsolatedStateRoot(config.parent);
+  } catch (error) {
+    throw new Error(
+      `[omx] state isolation: could not create isolated state root under ${config.parent} (configured in ${config.sourcePath}): ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  env.OMX_ROOT = isolatedRoot;
+  process.stderr.write(
+    `[omx] isolated state root: ${isolatedRoot} (configured in ${config.sourcePath}; state: ${join(isolatedRoot, ".omx", "state")}; remove this directory after the session exits)\n`,
+  );
+}
+
 /**
  * A launch worktree is an isolated checkout, so it also gets an isolated OMX
  * state root: the worktree path itself. Sharing the source repo root made two
@@ -5579,6 +5630,12 @@ export async function launchWithAuthHotswap(args: string[]): Promise<void> {
   clearInheritedMadmaxRootForDisposableWorktreeLaunch(parsedWorktree.remainingArgs);
   applyDisposableWorktreeOmxRootForLaunch(ensuredLaunchWorktree);
   applyWorktreeToolContextForLaunch(cwd, ensuredLaunchWorktree);
+  applyConfiguredStateIsolationForLaunch({
+    launchCwd,
+    env: process.env,
+    resumeLaunch: isResumeCodexLaunch(hotswapArgs),
+    worktreeLaunch: parsedWorktree.mode.enabled,
+  });
 
   try {
     await maybeCheckAndPromptUpdate(cwd);
@@ -5702,6 +5759,13 @@ export async function launchWithHud(args: string[]): Promise<void> {
       throw new Error(`[omx] resume refused because the selected session pointer is ${selected.status}. No new OMX runtime was started and the pointer was preserved. Inspect recoverability with omx session pointer recover --json; never delete an uncertain owner's pointer.`);
     }
   }
+
+  applyConfiguredStateIsolationForLaunch({
+    launchCwd,
+    env: process.env,
+    resumeLaunch: isResumeCodexLaunch(normalizedArgs),
+    worktreeLaunch: parsedWorktree.mode.enabled,
+  });
 
   const sessionId = `omx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
@@ -7366,7 +7430,11 @@ export function buildDetachedSessionBootstrapSteps(
     shouldAttach: true,
   },
   controlPlane?: DetachedLaunchControlPlane,
+  hudHeightLines: number = HUD_TMUX_HEIGHT_LINES,
 ): DetachedSessionTmuxStep[] {
+  const hudHeight = Number.isFinite(hudHeightLines) && hudHeightLines > 0
+    ? Math.floor(hudHeightLines)
+    : HUD_TMUX_HEIGHT_LINES;
   const detachedLeaderCmd = nativeWindows
     ? buildDetachedWindowsLeaderCommand(
         cwd, sessionName, codexCmd, sessionId, codexHomeOverride,
@@ -7409,7 +7477,7 @@ export function buildDetachedSessionBootstrapSteps(
     "split-window",
     "-v",
     "-l",
-    String(HUD_TMUX_HEIGHT_LINES),
+    String(hudHeight),
     "-d",
     "-t",
     sessionName,
@@ -7469,7 +7537,11 @@ export function buildDetachedSessionFinalizeSteps(
   nativeWindows = false,
   attachSession = true,
   leaderPaneId: string | null = null,
+  hudHeightLines: number = HUD_TMUX_HEIGHT_LINES,
 ): DetachedSessionTmuxStep[] {
+  const hudHeight = Number.isFinite(hudHeightLines) && hudHeightLines > 0
+    ? Math.floor(hudHeightLines)
+    : HUD_TMUX_HEIGHT_LINES;
   const steps: DetachedSessionTmuxStep[] = [];
   if (!nativeWindows && leaderPaneId) {
     steps.push({
@@ -7504,7 +7576,7 @@ export function buildDetachedSessionFinalizeSteps(
         hookTarget,
         hookName,
         hudPaneId,
-        HUD_TMUX_HEIGHT_LINES,
+        hudHeight,
       ),
     });
     steps.push({
@@ -7513,7 +7585,7 @@ export function buildDetachedSessionFinalizeSteps(
         hookTarget,
         clientAttachedHookName,
         hudPaneId,
-        HUD_TMUX_HEIGHT_LINES,
+        hudHeight,
       ),
     });
     steps.push({
@@ -7521,12 +7593,12 @@ export function buildDetachedSessionFinalizeSteps(
       args: buildScheduleDelayedHudResizeArgs(
         hudPaneId,
         undefined,
-        HUD_TMUX_HEIGHT_LINES,
+        hudHeight,
       ),
     });
     steps.push({
       name: "reconcile-hud-resize",
-      args: buildReconcileHudResizeArgs(hudPaneId, HUD_TMUX_HEIGHT_LINES),
+      args: buildReconcileHudResizeArgs(hudPaneId, hudHeight),
     });
   }
 
@@ -8345,6 +8417,39 @@ async function runCodex(
     return { postLaunchHandledExternally: false };
   }
 
+  const resolveLaunchHudHeight = async (
+    hudPane?: string | null,
+    leaderPaneId: string | undefined = currentPaneId,
+  ): Promise<number> => {
+    const layout = await readHudLayoutProjection(cwd).catch(() => ({
+      ultragoalActive: false,
+      teamWorkerCount: 0,
+      nativeAgentCount: 0,
+    }));
+    const requestedHeight = (layout.ultragoalActive ? HUD_TMUX_ULTRAGOAL_HEIGHT_LINES : HUD_TMUX_HEIGHT_LINES)
+      + layout.teamWorkerCount
+      + (layout.nativeAgentCount ?? 0);
+    let panes = leaderPaneId ? listCurrentWindowPanes(undefined, leaderPaneId) : [];
+    const observedLeader = leaderPaneId ? panes.find((pane) => pane.paneId === leaderPaneId) : undefined;
+    // Detached launch resolves height before the session exists, then again from
+    // the created leader pane. Fall back to a direct size probe when the pane
+    // snapshot cannot provide geometry, so active rosters are not clamped to 3.
+    if (leaderPaneId && (!observedLeader || observedLeader.windowHeight === undefined)) {
+      const windowSize = readCurrentWindowSize(undefined, leaderPaneId);
+      if (windowSize.height !== null) {
+        const fallbackLeader = {
+          ...(observedLeader ?? {}),
+          paneId: leaderPaneId,
+          currentCommand: observedLeader?.currentCommand ?? "",
+          startCommand: observedLeader?.startCommand ?? "",
+          windowHeight: windowSize.height,
+        };
+        panes = [...panes.filter((pane) => pane.paneId !== leaderPaneId), fallbackLeader];
+      }
+    }
+    return boundHudHeight(requestedHeight, panes, leaderPaneId, hudPane ?? undefined);
+  };
+
   if (launchPolicy === "inside-tmux") {
     // Already in tmux: launch codex in current pane, HUD in bottom split
     const currentWindowPanes = currentPaneId ? listCurrentWindowPanes(undefined, currentPaneId) : [];
@@ -8380,18 +8485,6 @@ async function runCodex(
       killTmuxPane(paneId);
     }
 
-    const resolveLaunchHudHeight = async (hudPane?: string | null): Promise<number> => {
-      const layout = await readHudLayoutProjection(cwd).catch(() => ({
-        ultragoalActive: false,
-        teamWorkerCount: 0,
-        nativeAgentCount: 0,
-      }));
-      const requestedHeight = (layout.ultragoalActive ? HUD_TMUX_ULTRAGOAL_HEIGHT_LINES : HUD_TMUX_HEIGHT_LINES)
-        + layout.teamWorkerCount
-        + (layout.nativeAgentCount ?? 0);
-      const panes = currentPaneId ? listCurrentWindowPanes(undefined, currentPaneId) : [];
-      return boundHudHeight(requestedHeight, panes, currentPaneId, hudPane ?? undefined);
-    };
     if (keeperHudPaneId) {
       hudPaneId = keeperHudPaneId;
       try {
@@ -8529,6 +8622,7 @@ async function runCodex(
       let detachedLeaderOwnerTagInstalled = false;
       const bootstrapLeader = async (): Promise<void> => {
         if (!nativeWindows) detachedParentEnvFilePath = writeDetachedSessionParentEnvFile(cwd, sessionId, codexEnvWithNotify);
+        let hudHeightLines = await resolveLaunchHudHeight();
         const bootstrapSteps = buildDetachedSessionBootstrapSteps(
           sessionName, cwd, nativeWindows && detachedWindowsCodexCmd ? detachedWindowsCodexCmd : codexCmd,
           hudCmd, workerLaunchArgs, codexHomeOverride, notifyTempContractRaw, nativeWindows, sessionId,
@@ -8542,6 +8636,7 @@ async function runCodex(
             shouldAttach: detachedPreflight.shouldAttach,
           },
           detachedControlPlane,
+          hudHeightLines,
         );
         for (const step of bootstrapSteps) {
           try {
@@ -8585,12 +8680,14 @@ async function runCodex(
             const updatedHudCmd = buildDetachedHudWatchCommand(
               hudRuntimeEnv, omxBin, detachedLeaderPaneId, nativeWindows,
             );
+            hudHeightLines = await resolveLaunchHudHeight(undefined, detachedLeaderPaneId);
             const updatedSplitArgs = [...step.args.slice(0, -1), updatedHudCmd];
+            updatedSplitArgs[3] = String(hudHeightLines);
             detachedHudAuthority = runDetachedLeaderSplit(authority, updatedSplitArgs);
             tagDetachedHudPane(authority, detachedHudAuthority, sessionId);
             for (const finalizeStep of buildDetachedSessionFinalizeSteps(
               authority.sessionName, detachedHudAuthority.paneId, authority.windowIndex, process.env.OMX_MOUSE !== "0",
-              nativeWindows, detachedPreflight.shouldAttach, authority.paneId,
+              nativeWindows, detachedPreflight.shouldAttach, authority.paneId, hudHeightLines,
             )) {
               if (finalizeStep.name === "attach-session") { attachStep = finalizeStep; continue; }
               if (finalizeStep.name === "sanitize-copy-mode-style") continue;

@@ -1,28 +1,30 @@
-# oh-my-codex v0.24.19
+# oh-my-codex v0.25.0
 
-Original target date: 2026-12-18
+Original target date: 2026-12-19
 
 ## Highlights
 
-- **Guidance inspection covers Team worker inputs:** `omx guidance inspect --profile worker --team <name> --worker` now runs the same read-only ownership-record, unverified-projection, and legacy-edit checks on `worker-input` sources that main and native-child inspection already reported, so worker `AGENTS.md` inputs expose ownership mismatches and missing records without writing files or echoing local edit text (#4719).
-- **Inspect warns on unverified managed `AGENTS.md` edits:** `omx guidance inspect` now shares the baseline-less managed-section check used by refresh and doctor, warning when an `OMX:AGENTS` managed block lacks an ownership baseline and does not match a known pristine rendering, while projection-only files remain handled by the existing policy-projection warning (#4720).
-- **Launch-time HUD split follows active state:** Launch-time HUD height now derives from the active ultragoal/team/native-agent layout, matching `omx hud --tmux`, and the same bounded height is applied when resizing or registering a reused HUD pane, so an active ultragoal launch gets a 3-line split instead of the hardcoded 2-line split (#4721).
-- **Team routes review tasks to `code-reviewer`:** Team now selects `code-reviewer` for ordinary review and lint tasks, matching the catalog and the existing security review path, uses the same role in verification guidance and as the follow-up fallback after `test-engineer` and `verifier`, and leaves explicit role selection and legacy prompt files unchanged (#4723).
+- **Opt-in isolated state roots for standard launches:** Standard `omx` and `omx launch` sessions can opt in once with `[omx.stateIsolation] parent = "~/.omx/instances"` in project `.omx/config.toml`, `omx.toml`, or user `~/.omx/config.toml`; each new interactive conversation allocates a unique child root and prints the selected root with state path and cleanup guidance, while explicit `OMX_ROOT`/`OMX_STATE_ROOT`, resume, nested/session-scoped, worktree, and Madmax launches keep their existing routing (#4733).
+- **Detached launch HUD follows the active roster:** Detached `--tmux` launches re-resolve HUD height after the detached leader pane is captured and apply it to the bootstrap split and finalize resize hooks, probing window geometry when the pane snapshot lacks it, so active team/native-agent rosters get the bounded taller split instead of the 3-line fallback (#4730).
+- **Uninstall removes verified policy projections without a baseline:** `omx uninstall` now removes a verified external `OMX:USER-POLICY:PROJECTION` section from an `AGENTS.md` without an ownership baseline, including wrapper-only and projection-only files, while unverified projections still skip (#4728).
+- **Scope-mismatched baselines are reported distinctly:** `omx guidance inspect` now reports a persisted ownership baseline written for another scope as `scope-mismatch` with `ownership-record-scope-mismatch` recovery guidance instead of a generic invalid record (#4729).
+- **Team and Ralph auto-discovery honors the installable catalog:** Automatic agent discovery now exposes only the 18 catalog-installable roles while preserving explicitly requested legacy roles and custom prompts; Team output and saved state share one staffing plan and resume honors saved worker roles (#4738).
+- **Public agent reference matches definitions:** The public agent reference now matches `AGENT_DEFINITIONS` default reasoning efforts for all installable agents, labels the columns "Default reasoning effort", and shows `N/A` for `team-orchestrator` (#4737).
 
 ## Versioning
 
-Patch bump from `0.24.18` to `0.24.19` per owner directives 2026-12-16. Included PRs: #4719, #4720, #4721, #4723. All are fixes to guidance inspection, launch-time HUD split sizing, and Team review routing without a new configuration source, new CLI surface, or new file/section, so this is a patch release.
+Minor bump from `0.24.20` to `0.25.0` per owner directives 2026-12-16. Included PRs: #4728, #4729, #4730, #4733, #4737, #4738, #4739. #4733 adds a new user-facing capability (opt-in isolated state roots via the new `[omx.stateIsolation]` config section and standard launch root allocation plus CLI output), so this is a minor bump rather than a patch; #4739 is test-only.
 
 ## Compatibility
 
-No migration steps. Run `omx update` to upgrade.
+No dependency changes in this release. State isolation is opt-in and leaves existing launches unchanged unless configured. Run `omx update` to upgrade.
 
 ## Verification
 
-Dev CI passed for candidate `61cea9645fe67a477e2b4e1c53af4c27b7763ae3` (run `50358165702`, 4 merged fixes: #4719, #4720, #4721, #4723); `release/0.24.19` carries that dev candidate via two-parent merge on top of `main` `9120c92aff5b7686a3c2cac8697bf154fed41b3b` (v0.24.18). Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.24.19.md`.
+Dev CI passed for candidate `6f3346863455fa403c274e39316b57c58a313878` (run `50429995130`, 20 success/9 skipped, 7 merged PRs: #4728, #4729, #4730, #4733, #4737, #4738, #4739); `release/0.25.0` carries that dev candidate via two-parent merge on top of `main` `e9b2ccb3ff5c57d694f0fcf5e2f9d0bdd9fea9a3` (v0.24.20). Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.25.0.md`.
 
 ## Contributors
 
 Thanks to @Yeachan-Heo and @shenyankm.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.18...v0.24.19
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.24.20...v0.25.0
