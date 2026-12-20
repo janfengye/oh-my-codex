@@ -5317,6 +5317,70 @@ describe("codex native hook dispatch", { concurrency: false }, () => {
     });
   }
 
+  it("tracks a direct native Planner child when SubagentStart carries the Main thread_id", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "omx-native-subagent-main-thread-"));
+    try {
+      const canonical = "omx-leader-session";
+      const root = "codex-root";
+      const child = "codex-child";
+      await writeSessionStart(cwd, canonical, { nativeSessionId: root, pid: process.pid });
+      const transcript = join(cwd, "planner-child.jsonl");
+      await writeFile(transcript, `${JSON.stringify({ type: "session_meta", payload: {
+        id: child, session_id: root,
+        source: { subagent: { thread_spawn: { parent_thread_id: root, agent_nickname: "Planner", agent_role: "planner" } } },
+      } })}\n`);
+
+      await dispatchCodexNativeHook({
+        hook_event_name: "SubagentStart", cwd, session_id: root, thread_id: root,
+        agent_id: child, agent_type: "planner", transcript_path: transcript, turn_id: "planner-start",
+      }, { cwd });
+      const started = (await readSubagentTrackingState(cwd)).sessions[canonical]?.threads[child];
+      assert.ok(started?.native_started_at);
+      assert.equal(started?.direct_child_root_id, root);
+      assert.equal(started?.direct_child_parent_id, root);
+      assert.equal(started?.mode, "planner");
+      assert.equal(started?.agent_nickname, "Planner");
+
+      await dispatchCodexNativeHook({
+        hook_event_name: "SubagentStop", cwd, session_id: root, thread_id: root,
+        agent_id: child, agent_type: "planner", turn_id: "planner-stop",
+      }, { cwd });
+      const completed = (await readSubagentTrackingState(cwd)).sessions[canonical]?.threads[child];
+      assert.ok(completed?.completed_at);
+      assert.equal(completed?.status, "closed");
+
+      const legacyChild = "codex-legacy-child";
+      const legacyTranscript = join(cwd, "legacy-planner-child.jsonl");
+      await writeFile(legacyTranscript, `${JSON.stringify({ type: "session_meta", payload: {
+        id: legacyChild,
+        source: { subagent: { thread_spawn: { parent_thread_id: root, agent_role: "planner" } } },
+      } })}\n`);
+      await dispatchCodexNativeHook({
+        hook_event_name: "SubagentStart", cwd, session_id: legacyChild, thread_id: root,
+        agent_id: legacyChild, agent_type: "planner", transcript_path: legacyTranscript, turn_id: "legacy-start",
+      }, { cwd });
+      const legacyStarted = (await readSubagentTrackingState(cwd)).sessions[canonical]?.threads[legacyChild];
+      assert.ok(legacyStarted?.native_started_at);
+      assert.equal(legacyStarted?.direct_child_root_id, undefined);
+
+      const conflicting = "codex-conflicting-child";
+      const conflictingTranscript = join(cwd, "conflicting-child.jsonl");
+      await writeFile(conflictingTranscript, `${JSON.stringify({ type: "session_meta", payload: {
+        id: conflicting, session_id: root,
+        source: { subagent: { thread_spawn: { parent_thread_id: root, agent_role: "planner" } } },
+      } })}\n`);
+      await dispatchCodexNativeHook({
+        hook_event_name: "SubagentStart", cwd, session_id: root, thread_id: "foreign-thread",
+        agent_id: conflicting, agent_type: "planner", transcript_path: conflictingTranscript,
+      }, { cwd });
+      const rejected = (await readSubagentTrackingState(cwd)).sessions[canonical]?.threads[conflicting];
+      assert.equal(rejected?.native_started_at, undefined);
+      assert.equal(rejected?.direct_child_root_id, undefined);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("reopens the same direct child across fresh OMX resume launches and completion", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "omx-native-subagent-resume-lineage-"));
     const root = "codex-stable-root";
@@ -6905,6 +6969,22 @@ export function onHookEvent(event) {
       assert.match(additionalContext, /attached tmux runtime/);
       assert.match(additionalContext, /omx team, omx hud, and omx quest(?:ion) are directly usable in this session/);
       assert.match(additionalContext, /visible temporary renderer available from the current pane; primary success JSON is answers\[\]/);
+      assert.match(
+        additionalContext,
+        /After a successful structured question answer, give the user a short receipt before continuing or handing off/,
+      );
+      assert.match(
+        additionalContext,
+        /no decision was made when the answer is descriptive or insufficient/,
+      );
+      assert.match(
+        additionalContext,
+        /Never acknowledge missing, cancelled, malformed, or failed results as successful/,
+      );
+      assert.match(
+        additionalContext,
+        /keep answers\[\] as the source of truth and never type answer text or Enter into a return pane\/composer/,
+      );
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
@@ -11011,6 +11091,24 @@ ${JSON.stringify({
 				/structured question chain, not a one-question gate/,
 			);
 			assert.match(message, /This turn is a marked omx question answer/);
+			assert.match(
+				message,
+				/Before continuing or re-scoring, give the user a short receipt/,
+			);
+			assert.match(
+				message,
+				/confirm the received option\(s\) or faithful free-text summary/,
+			);
+			assert.match(
+				message,
+				/explicitly say no decision was made for descriptive\/insufficient answers/,
+			);
+			assert.match(message, /what changes in plan\/scope\/next step/);
+			assert.match(message, /surface unresolved ambiguity or conflict/);
+			assert.match(
+				message,
+				/Never acknowledge missing, cancelled, or malformed results as successful/,
+			);
 			assert.match(message, /then re-score/);
 			assert.match(message, /write interview_complete evidence and hand off/);
 			assert.match(
@@ -11096,12 +11194,83 @@ ${JSON.stringify({
 				/Deep-interview is active, but this session is not attached to tmux/,
 			);
 			assert.match(message, /native structured question tool when available/);
+			assert.match(
+				message,
+				/After a successful structured question answer, give the user a short receipt before continuing or handing off/,
+			);
+			assert.match(
+				message,
+				/Never acknowledge missing, cancelled, malformed, or failed results as successful/,
+			);
 			assert.doesNotMatch(
 				message,
 				/detected workflow keyword "\$ralplan" -> ralplan/,
 			);
 			assert.equal(existsSync(join(sessionDir, "ralplan-state.json")), false);
 		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("adds answer receipt guidance to attached-tmux deep-interview omx question activation", async () => {
+		const cwd = await mkdtemp(
+			join(tmpdir(), "omx-native-hook-deep-interview-receipt-"),
+		);
+		const previousTmux = process.env.TMUX;
+		const previousTmuxPane = process.env.TMUX_PANE;
+		process.env.TMUX = "/tmp/tmux-receipt";
+		process.env.TMUX_PANE = "%11";
+		try {
+			await mkdir(join(cwd, ".omx", "state"), { recursive: true });
+			const result = await dispatchCodexNativeHook(
+				{
+					hook_event_name: "UserPromptSubmit",
+					cwd,
+					session_id: "sess-deep-interview-receipt",
+					thread_id: "thread-deep-interview-receipt",
+					turn_id: "turn-deep-interview-receipt",
+					prompt: "$deep-interview clarify requirements",
+				},
+				{ cwd },
+			);
+
+			assert.equal(result.omxEventName, "keyword-detector");
+			assert.equal(result.skillState?.skill, "deep-interview");
+			const message = String(
+				(
+					result.outputJson as {
+						hookSpecificOutput?: { additionalContext?: string };
+					}
+				)?.hookSpecificOutput?.additionalContext || "",
+			);
+			assert.match(message, /Deep-interview must ask each interview round via `omx question`/);
+			assert.match(
+				message,
+				/After a successful structured question answer, give the user a short receipt before continuing or handing off/,
+			);
+			assert.match(
+				message,
+				/confirm the selected option\(s\) or a faithful free-text summary/,
+			);
+			assert.match(
+				message,
+				/name the project\/workflow decision or explicitly say no decision was made when the answer is descriptive or insufficient/,
+			);
+			assert.match(message, /what changes in plan\/scope\/next step/);
+			assert.match(message, /surface unresolved ambiguity or conflict/);
+			assert.match(
+				message,
+				/Never acknowledge missing, cancelled, malformed, or failed results as successful/,
+			);
+			assert.match(
+				message,
+				/keep answers\[\] as the source of truth and never type answer text or Enter into a return pane\/composer/,
+			);
+		} finally {
+			if (previousTmux === undefined) delete process.env.TMUX;
+			else process.env.TMUX = previousTmux;
+			if (previousTmuxPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = previousTmuxPane;
 			await rm(cwd, { recursive: true, force: true });
 		}
 	});

@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.27.1] - 2026-12-20
+
+Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
+
+### Fixed
+
+- `omx session compare` now shares turn-boundary matching with `omx session turns`, so unrelated start and end IDs can no longer cancel each other out; unmatched, duplicate, ambiguous, and malformed turn boundaries are surfaced as assessment gaps while preserving the existing fallback for missing IDs and avoiding rescanning prior starts on each duplicate (#4773).
+- `omx session friction` now counts mirrored transcript messages once by matching legacy message events to response items in either order, preserving repeated requests, accounting for multipart messages and ordered images, and bounding pending fingerprints for older transcripts (#4774).
+- `omx session friction` now includes custom tool calls and outputs in existing tool rankings, ratio, and risk thresholds without exposing input or output bodies (#4775).
+- `SubagentStart` events that carry the spawning root or parent thread in `thread_id` no longer conflict with the child `agent_id`, so direct native subagent children (including Planner) are tracked and retained in the HUD native agent roster for that parent thread while foreign thread aliases remain rejected (#4776).
+
+### Contributors
+
+Thanks to @shenyankm and @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.27.0...v0.27.1
+
+## [0.27.0] - 2026-12-20
+
+Minor release per owner directives 2026-12-16: includes user-facing capability #4767 (structured question answer receipts in leader and deep-interview guidance) alongside documentation-only #4766 (Arabic README translation).
+
+### Added
+
+- After a successful `omx question` structured result (`answers[]`), Codex native-hook execution guidance, deep-interview skill guidance, and AGENTS templates now require the main leader to give a short user-facing receipt before continuing or handing off: confirm the received option(s) or faithfully summarize free-text input, state the interpretation, name the project/workflow decision made (or explicitly say no decision was made for descriptive or insufficient answers), state what changes in plan/scope/next step, and surface unresolved ambiguity or conflict; missing, cancelled, aborted, errored, or malformed results must not be acknowledged as successful, and `answers[]` remains the source of truth (#4767).
+
+### Documentation
+
+- Added an Arabic README translation (`docs/readme/README.ar.md`) and linked it from the root README, language index, and translated READMEs (#4766).
+
+### Contributors
+
+Thanks to @Yeachan-Heo and @moamen-ui.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.26.2...v0.27.0
+
 ## [0.26.2] - 2026-12-20
 
 Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
