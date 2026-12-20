@@ -2,6 +2,52 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.26.2] - 2026-12-20
+
+Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
+
+### Fixed
+
+- The Codex native PreToolUse hook now emits the `omx question` leader-pane return-target warning only for invocations that launch the question renderer; help-only (`--help`, `-h`, `help`), bare, and non-renderer `--answer-question-id` invocations no longer trigger the warning, while renderer invocations (`--ui` or question input payloads) still require `OMX_QUESTION_RETURN_PANE` (#4763).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.26.1...v0.26.2
+
+## [0.26.1] - 2026-12-19
+
+Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
+
+### Fixed
+
+- Codex native Stop hooks now suppress identical `in_progress` team worker Stop replay loops, including same-turn replays, while still re-blocking fresh turns and task-state changes; live-task progress is tracked per session with a turn-aware signature, stale progress is cleared when the live guard no longer applies, and repeated unchanged fresh turns escalate to the team leader after the third attempt (#4760).
+
+### Contributors
+
+Thanks to @Yeachan-Heo.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.26.0...v0.26.1
+
+## [0.26.0] - 2026-12-19
+
+Minor release per owner directives 2026-12-16: includes user-facing capability #4731 (Throng read-only advisor) alongside test-only CI teardown fix #4758.
+
+### Added
+
+- `omx ask` now supports `throng` as a read-only provider advisor alongside Claude and Gemini: `omx ask throng "<prompt>"` runs a local Throng binary in plan mode with the prompt on stdin so option-like task text cannot change Throng flags, and `omx ask throng --via-mise "<prompt>"` explicitly fetches and runs pinned Throng 0.5.20 via mise/Aqua with project mise config disabled; both paths preserve `--agent-prompt` role resolution, provider exit status, and local prompt/output artifacts (#4731).
+
+### Fixed
+
+- Dispatcher caller test fixture cleanup now removes the `fixture-active` marker, waits for tracked runner, intermediate, and descendant heartbeat PIDs to exit (SIGKILL fallback), and retries directory removal so descendant heartbeats cannot race recursive deletion on CI (#4758).
+
+### Contributors
+
+Thanks to @Yeachan-Heo and @Mattbusel.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.25.3...v0.26.0
+
 ## [0.25.3] - 2026-12-19
 
 Patch release per owner directives 2026-12-16: fixes-only release with no new user-facing capability, configuration source, CLI surface, or file/section.
