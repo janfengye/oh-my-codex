@@ -6,8 +6,10 @@ import { it } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createHookPluginTmuxApi } from '../../hooks/extensibility/sdk/tmux.js';
 import { sendToWorker } from '../../team/tmux-session.js';
+import { notifyWorkerPaneOutcome } from '../../team/scaling.js';
 import { isTmuxAvailable, readReplyPaneIdentity, sendToPane } from '../tmux-detector.js';
 import { queuePaneInput, sendPaneInput } from '../../scripts/notify-hook/team-tmux-guard.js';
+import { buildSendKeysArgv } from '../../scripts/tmux-hook-engine.js';
 
 const requiresTmux = {
   skip: process.platform !== 'linux' || !isTmuxAvailable() ? 'requires Linux and tmux' : false,
@@ -104,6 +106,20 @@ it('idle worker sends a literal bullet with one Claude submit vs two Codex submi
   assert.equal(bytes, '- review; now\r- review; now\r\ra;\rEND');
 });
 
+it('tmux hook literal argv keeps option-like prompts and trailing semicolons', requiresTmux, async () => {
+  const bytes = await recordInput(async (pane, root) => {
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-S', join(root, 'socket'), ...args], {
+      encoding: 'utf8', timeout: 3000,
+    });
+    for (const text of ['- review this', 'review;']) {
+      const argvs = buildSendKeysArgv({ paneTarget: pane, prompt: text, dryRun: false });
+      assert.ok(argvs);
+      for (const argv of [argvs.typeArgv, ...argvs.submitArgv]) tmux(...argv);
+    }
+  });
+  assert.equal(bytes, '- review this\r\rreview;\r\rEND');
+});
+
 it('hook SDK marks each insertion but submits only the second payload', requiresTmux, async () => {
   const bytes = await recordInput(async (paneId, cwd) => {
     const sdk = createHookPluginTmuxApi({
@@ -130,6 +146,27 @@ it('hook SDK never submits a pending draft alone when inserting a Markdown bulle
     assert.ok(bullet.ok, bullet.error ?? bullet.reason);
   });
   assert.equal(bytes, 'pending [OMX_TMUX_INJECT]- review this [OMX_TMUX_INJECT]\r\rEND');
+});
+
+it('scaling guarded send-keys preserves leading dashes and trailing separators', requiresTmux, async () => {
+  const messages = ['- review; now', 'select 1;', '--', ';'];
+  const bytes = await recordInput(async (pane, root) => {
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-S', join(root, 'socket'), ...args], {
+      encoding: 'utf8', timeout: 3000,
+    }).trim();
+    tmux('set-option', '-p', '-t', pane, '@omx_team_pane_owner_id', 'probe');
+    const [pidText, sessionName, sessionId, windowId] = tmux(
+      'display-message', '-p', '-t', pane, '#{pane_pid}\t#{session_name}\t#{session_id}\t#{window_id}',
+    ).split('\t');
+    assert.ok(pidText && sessionName && sessionId && windowId);
+    for (const message of messages) {
+      const outcome = await notifyWorkerPaneOutcome(
+        sessionName, message, pane, Number(pidText), 'probe', sessionId, windowId,
+      );
+      assert.ok(outcome.ok, `${message}: ${outcome.reason}`);
+    }
+  });
+  assert.equal(bytes, '- review; now\rselect 1;\r--\r;\rEND');
 });
 
 it('Team keeps a multiline draft inside paste brackets without submitting', requiresTmux, async () => {
