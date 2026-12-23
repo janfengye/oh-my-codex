@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.28.2] - 2026-12-23
+
+Patch release per owner directives 2026-12-16: fixes guidance inspection, tmux separator buffering, watcher compaction cadence, managed-digest block stripping, and Team worker instruction-override warnings without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Changed
+
+- Progressive guidance static measurement (epic #4578 slice S6) is rebased onto current `dev` after template compaction and native `SessionStart` delivery, updating `scripts/progressive-guidance/RESULTS.md`, the measurement script, and its tests (#4821; #4524).
+
+### Fixed
+
+- Direct tmux argv encoding now preserves a trailing `;` separator for `team set-buffer` as well as `send-keys` literal payloads (#4822; #4330).
+- The notify fallback watcher rate-limits delivery-store compaction to once per hour per process instead of compacting on every watcher cycle (#4824; #4326).
+- Managed-digest stripping no longer removes a previous blank line when a standalone policy block without a trailing blank is followed by more content (#4825; #4523).
+- `omx guidance inspect --profile worker` now warns that an active `OMX_MODEL_INSTRUCTIONS_FILE` override (with `OMX_BYPASS_DEFAULT_SYSTEM_PROMPT` not set to `0`) was not inspected (#4826; #4578).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.1...v0.28.2
+
+## [0.28.1] - 2026-12-23
+
+Patch release per owner directives 2026-12-16: fixes existing HUD session duration rounding display without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- HUD session duration now rounds elapsed time to whole minutes once before splitting into hours and minutes, so 59m40s renders `session:1h0m` instead of `session:60m` and 2h59m40s renders `session:3h0m` instead of `session:2h60m` (#4819).
+
+### Contributors
+
+Thanks to @SwastikTripathi.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.0...v0.28.1
+
 ## [0.28.0] - 2026-12-23
 
 Minor release per owner directives 2026-12-16: #4808 changes user-visible launch and session-context behavior (removes default `-c model_instructions_file` injection and delivers OMX leader context solely through native `SessionStart` hooks), and #4814 adds native Ralplan dispatch telemetry with a replacement advisory and structured replacement-reason recording, alongside HUD lifecycle fixes #4815 and Ralplan test/doc waves #4811 and #4816.

@@ -1,28 +1,29 @@
-# oh-my-codex v0.28.0
+# oh-my-codex v0.28.2
 
 Original target date: 2026-12-23
 
 ## Highlights
 
-- **Native SessionStart hooks as the single leader session-context channel:** default `-c model_instructions_file` injection is removed so Codex keeps its own base prompt and shared background server; the native `SessionStart` hook now delivers standing directives, active modes, priority notes, project memory, native subagent routing, Team overlay, Ralph Ralplan-First Gate, compaction protocol, launch appendix, and dirty-worktree guidance across `startup`, `resume`, `clear`, `compact`, and `fork` (#4808).
-- **Native hook readiness and managed-hook upgrades:** managed `SessionStart` matchers cover all five sources, context-capable hooks set `additionalContextLimit: 0` so large directives and Team overlays are not spilled, and launches warn when native session-context hooks are missing, disabled, incomplete, or untrusted with guidance to run `omx setup` (#4808).
-- **Ralplan dispatch telemetry and replacement advisory:** native Autopilot/Ralplan dispatch decisions are recorded in existing tracker state and hook logs without prompts or task text, unexplained Architect/Critic replacements emit a visible non-blocking advisory, and leaders can record `requirements_changed` or `continuation_unavailable` through `omx state write` (#4814, #4816; #4811 adds the contract and regression coverage).
-- **HUD native child lifecycle:** `SubagentStart` accepts top-level and nested parent-thread transcript metadata with `agent-<last-8-of-id>` fallback, completion preserves `native_started_at`, and trailing notify turn-complete events no longer resurrect completed native children (#4815; fixes #4813).
+- **Progressive guidance baseline:** the static measurement for #4524 / epic #4578 slice S6 is rebased onto current `dev`, reporting the canonical template and all eight production renders after template compaction and native `SessionStart` delivery (#4821).
+- **Team tmux separator encoding:** direct tmux argv encoding now preserves trailing `;` separators for `team set-buffer` payloads as well as `send-keys` (#4822).
+- **Watcher compaction cadence:** the notify fallback watcher rate-limits delivery-store compaction to once per hour per process instead of on every cycle (#4824).
+- **Managed digest policy blocks:** stripping standalone policy blocks without a trailing blank no longer drops a preceding blank line when more content follows (#4825).
+- **Team worker override warning:** `omx guidance inspect --profile worker` flags an active `OMX_MODEL_INSTRUCTIONS_FILE` override whose target was not inspected (#4826).
 
 ## Versioning
 
-Minor bump from `0.27.9` to `0.28.0` per owner directives 2026-12-16 (decide version from actual change content, not conventional-commit prefix). Included PRs: #4808, #4811, #4814, #4815, #4816. #4808 changes user-visible launch and session-context behavior (removes default `model_instructions_file` injection, makes native `SessionStart` hooks the sole session-context channel, updates managed hooks and launch warnings), and #4814 adds a user-facing Ralplan replacement advisory with structured reason recording plus persisted dispatch telemetry, so this is a minor release rather than a patch; #4811 and #4816 are tests/docs and hardening for #4809, and #4815 is a HUD fix.
+Patch bump from `0.28.1` to `0.28.2` per owner directives 2026-12-16 (decide version from actual change content, not conventional-commit prefix). Included PRs: #4821, #4822, #4824, #4825, #4826. All fix existing behavior or rebase measurement documentation without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
 
 ## Compatibility
 
-Run `omx update` and rerun `omx setup` to upgrade managed hooks: the managed `SessionStart` matcher now covers `startup|resume|clear|compact|fork` and context-capable hooks set `additionalContextLimit: 0`. Pre-existing installations warn about missing coverage (`compact`, `fork`) until setup reruns. `OMX_STARTUP_MODEL_INSTRUCTIONS_FILE` is retired for leader launches; explicit user `-c model_instructions_file=...` still passes through, while `OMX_MODEL_INSTRUCTIONS_FILE` and `OMX_BYPASS_DEFAULT_SYSTEM_PROMPT` remain internal Team worker/bootstrap surfaces. Session context no longer includes the session timestamp or codebase map, and priority notes, directives, Team overlay, and Ralph/launch content are no longer arbitrarily truncated. No new ledger file, hard gate, lock, retry mechanism, or configuration was added for Ralplan telemetry.
+No changes to configuration schemas, CLI surface, hooks, or persisted state. The new guidance inspect warning is informational only and does not alter inspection targets.
 
 ## Verification
 
-`release/v0.28.0` carries `dev` `f68e18ac6098542ecf52d25fc2084fceff87ea3c` (PRs #4808, #4811, #4814, #4815, #4816) on top of `main` `5ddf3c0d504dfb3f49b473926d1b65187225cd38` (v0.27.9). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.28.0`, and `RELEASE_BODY.md` carries the v0.28.0 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.28.0.md`.
+`release/v0.28.2` carries `dev` `ab06512c6d17989c63776dc62f6b1582907af469` (PRs #4821, #4822, #4824, #4825, #4826) merged on top of `main` `7d3aa4f8228820d53e21825eb56cec58e91007cf` (v0.28.1). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.28.2`, and `RELEASE_BODY.md` carries the v0.28.2 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.28.2.md`.
 
 ## Contributors
 
-Thanks to @Yeachan-Heo.
+Thanks to Bellman.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.27.9...v0.28.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.1...v0.28.2
