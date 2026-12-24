@@ -22,7 +22,7 @@ It uses empty `config.toml` input, an empty environment override, and a
 nonexistent `codexHome` path for deterministic built-in model defaults. It only
 reads files and reports.
 
-## Baseline (`dev` `8ad67e6aa778abd01467aa0e0cc5d73feac3c5c1`, 2026-12-23)
+## Baseline (`dev` `09ae9ba0442af66fac855d51ea97b3e71d2408c6`, 2026-12-24)
 
 - `templates/AGENTS.md`: **19,476 bytes** (19.476 KB), 207 lines, sha256
   `f728fa47fb2681754c1f173712615aa459b7434b83259d47b713be53093a4333`.
@@ -53,7 +53,13 @@ model table is 18,223–20,562 B. Byte targets alone do not decide acceptance.
 
 `rendered` is `renderAgentsTemplate` output before adding the generated marker
 and live model table. `output` is the setup-shaped result after
-`addGeneratedAgentsMarker` and `upsertAgentsModelTable`.
+`addGeneratedAgentsMarker` and `upsertAgentsModelTable`. Each render entry also
+reports static `invariants` presence checks: anchor resolution (the canonical
+link plus its heading target), approval boundaries, cancellation scope,
+verification evidence and native delegation must be present in all eight
+outputs, while claim-before-work and the Team protocol appear only when Team
+mode is enabled. These are static content checks, not runtime invariant
+verification.
 
 | Scope | Install | Team | Rendered bytes | Model-table bytes | Output bytes |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -108,23 +114,24 @@ returned as `hookSpecificOutput.additionalContext`; launch-only state is
 persisted once and replayed on startup/resume/clear/compact/fork. This is a
 separate delivery channel from the installed `AGENTS.md` measured above.
 
-Native subagent `SessionStart` events skip canonical context
-(`skipCanonicalSessionStartContext` in `src/scripts/codex-native-hook.ts`), and
-workers use the separate worker composition path. Verified authoritative
-Team-worker `SessionStart` events currently do not set that skip flag, so the
-canonical builder still runs and delivers the fixed fragments whose conditions
-match; this static measurement does not change that runtime behavior.
+Canonical `SessionStart` context is skipped for unverified Team-worker and
+native subagent `SessionStart` events that do not belong to the canonical
+session (`skipCanonicalSessionStartContext` in
+`src/scripts/codex-native-hook.ts`). It is delivered to root/leader sessions,
+verified Team-worker sessions, and native subagent `SessionStart` events whose
+parent belongs to the canonical session; workers use the separate worker
+composition path.
 
-Fixed fragments measured from production `dist/hooks/session-context.js` and
-`prompts/team-orchestrator.md` (byte counts include the delivered section
-headers):
+Fixed fragments measured from production `dist/hooks/session-context.js`
+(including `readTeamOrchestratorOverlay()`; byte counts include the delivered
+section headers):
 
 | Fragment | Bytes | Condition |
 | --- | ---: | --- |
-| native-subagent-routing | 709 | root/leader SessionStart and verified Team-worker SessionStart |
-| compaction-protocol | 384 | root/leader SessionStart and verified Team-worker SessionStart |
-| dirty-worktree-guidance | 350 | root/leader SessionStart when the launch worktree was dirty |
-| team-orchestrator-overlay | 713 | root/leader SessionStart when Team mode is active |
+| native-subagent-routing | 709 | root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart |
+| compaction-protocol | 384 | root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart |
+| dirty-worktree-guidance | 321 | root/leader SessionStart on startup, when the session launch worktree was dirty and the current worktree is not confirmed clean |
+| team-orchestrator-overlay | 713 | root/leader SessionStart, when Team mode is active for the session |
 
 The full `SessionStart` `additionalContext` also includes dynamic sections
 (execution environment, active modes, standing directives, project memory,
@@ -151,12 +158,12 @@ experiments outside this static slice:
   are **not measured**.
 - Run the eight setup combinations from #4522 and preserve anchor resolution,
   approval boundaries, claim-before-work, cancellation scope and evidence
-  requirements: only the eight static renders are measured; no runtime
-  invariant verification has run.
+  requirements: all eight static renders are measured and checked for static
+  presence of those markers, but no runtime invariant verification has run.
 - Agree acceptable task-success and retrieval-cost differences before trials:
   **not decided**. Byte targets alone do not decide acceptance.
 
-The staged (8–12 KB) and L0-only (5–8 KB) candidates do not exist yet; they
-depend on generation, ownership and worker-duplication decisions in #4522,
-#4523 and #4521. The ordinary-session delivery channel changed in #4808, and
-the broader channel question remains tracked in #4310.
+The staged (8–12 KB) and L0-only (5–8 KB) candidates do not exist yet and are
+not part of this slice. The generation, ownership and worker-duplication
+tickets #4522, #4523 and #4521 and the compaction/channel research #4310 are
+closed; #4524 remains the evaluation/design gate.

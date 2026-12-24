@@ -143,6 +143,18 @@ it('hook SDK marks each insertion but submits only the second payload', requires
   assert.equal(bytes, 'draft; [OMX_TMUX_INJECT]review this [OMX_TMUX_INJECT]\r\rEND');
 });
 
+it('keeps LF and lone CR out of hook SDK direct drafts without submitting', requiresTmux, async () => {
+  const bytes = await recordInput(async (paneId, cwd) => {
+    const sdk = createHookPluginTmuxApi({
+      cwd, pluginName: 'composer-probe', sideEffectsEnabled: true,
+      event: { schema_version: '1', event: 'session-start', timestamp: new Date().toISOString(), source: 'native', context: {} },
+    });
+    const draft = await sdk.sendKeys({ paneId, text: 'sdk\rdraft\nline\r\nend', submit: false, cooldownMs: 0 });
+    assert.ok(draft.ok, draft.error ?? draft.reason);
+  });
+  assert.equal(bytes, 'sdk draft line end [OMX_TMUX_INJECT]END');
+});
+
 it('hook SDK never submits a pending draft alone when inserting a Markdown bullet', requiresTmux, async () => {
   const bytes = await recordInput(async (paneId, cwd) => {
     const sdk = createHookPluginTmuxApi({
@@ -176,6 +188,24 @@ it('scaling guarded send-keys preserves leading dashes and trailing separators',
     }
   });
   assert.equal(bytes, '- review; now\rselect 1;\r--\r;\rEND');
+});
+
+it('scaling guarded send-keys keeps CR/LF out of the literal composer payload', requiresTmux, async () => {
+  const bytes = await recordInput(async (pane, root) => {
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-S', join(root, 'socket'), ...args], {
+      encoding: 'utf8', timeout: 3000,
+    }).trim();
+    tmux('set-option', '-p', '-t', pane, '@omx_team_pane_owner_id', 'probe');
+    const [pidText, sessionName, sessionId, windowId] = tmux(
+      'display-message', '-p', '-t', pane, '#{pane_pid}\t#{session_name}\t#{session_id}\t#{window_id}',
+    ).split('\t');
+    assert.ok(pidText && sessionName && sessionId && windowId);
+    const outcome = await notifyWorkerPaneOutcome(
+      sessionName, 'first\r\nsecond\nthird\rfourth\n', pane, Number(pidText), 'probe', sessionId, windowId,
+    );
+    assert.ok(outcome.ok, outcome.reason);
+  });
+  assert.equal(bytes, 'first second third fourth \rEND');
 });
 
 it('Team keeps a multiline draft inside paste brackets without submitting', requiresTmux, async () => {

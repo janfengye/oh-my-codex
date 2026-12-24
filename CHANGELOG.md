@@ -2,6 +2,79 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.28.9] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: fixes progressive-guidance measurement documentation, lock-free canonical team reads in the notify watcher, CR/LF handling in guarded tmux literal composer payloads, padded policy block handling in pristine legacy guidance checks, and Team orchestrator overlay delivery to native subagents without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- The progressive-guidance measurement harness now describes the dirty-worktree current-check behavior in `RESULTS.md` and `measure.mjs` (#4871; #4524).
+- The notify watcher now reads canonical team manifests through lock-free snapshots so active-team discovery does not take membership locks (#4874; #4326).
+- Guarded literal tmux composer payloads now normalize CR, LF, and CRLF to spaces before sending so newlines cannot act as submit keypresses (#4875; #4330).
+- Pristine legacy guidance checks now accept files containing multiple independently padded policy blocks and compare managed/model-only baselines against all known variants (#4876; #4578).
+- The Team orchestrator session-context overlay is withheld from native subagent sessions (#4872; #4863).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.8...v0.28.9
+
+## [0.28.8] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: fixes MCP notepad section mapping, Rust direct-literal newline handling, measurement anchor verification, managed digest separator matching, leader git probe overhead, agent TOML escaping, plugin AGENTS model-table refresh, SessionStart worktree guidance, and wiki YAML flow array parsing without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- `notepad_read` / notepad section operations now map `working` to the `WORKING MEMORY` heading and match Markdown section headers on whole lines (#4857).
+- Rust direct literal tmux sends now replace CR, LF, and CRLF with spaces, matching the TypeScript transport (#4858; #4330).
+- The progressive-guidance measurement harness now verifies the durable runtime invariants anchor heading target as well as the canonical link and supports a `--template` override (#4859; #4524).
+- Managed digest baseline matching now normalizes whitespace-padded policy separators into canonical blank-line variants (#4861; #4578).
+- The notify fallback watcher and leader activity checks now skip leader branch git probes when HUD or leader runtime activity is already fresh (#4862; #4326).
+- Generated native agent TOML now escapes backslashes and control characters in basic and multi-line strings (#4866).
+- Setup now auto-refreshes generated-only plugin `AGENTS.md` drift limited to the model capability table (#4867; #4865).
+- `SessionStart` now re-checks current worktree dirtiness before emitting persisted dirty-worktree guidance (#4868; #4864).
+- Dirty-worktree guidance is now scoped to root startup sessions and tells agents to preserve user changes rather than committing, stashing, or discarding them (#4869; #4863).
+- Wiki YAML flow-array parsing now respects quoted boundaries, escapes, and doubled single quotes when splitting entries (#4870).
+
+### Contributors
+
+Thanks to Bellman and 程序员青戈.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.7...v0.28.8
+
+## [0.28.7] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: keeps CR/LF out of direct tmux literal send argv, matches managed baselines containing multiple padded policy blocks, skips the idle team dispatch lock preflight, and checks static render invariants in the progressive-guidance measurement harness without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Direct tmux `send-keys` literal argv now replaces CR, LF, and CRLF with spaces before encoding so newlines cannot act as submit keypresses (#4853; #4330).
+- Managed baseline matching now handles files containing multiple independently padded user policy blocks by raising the bounded standalone-block variant state limit (#4854; #4523).
+- Team dispatch now skips the locked preflight for idle teams when there are no runtime finalizations, no dispatch lock, and no pending local dispatch requests (#4855; #4326).
+- Progressive-guidance measurement now records static render invariants for rendered output and reads the team orchestrator overlay through the session context (#4856; #4524).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.6...v0.28.7
+
+## [0.28.6] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: corrects progressive-guidance measurement attribution for canonical-session subagent `SessionStart` fragments and reuses the read-only process observation cache in the notify fallback watcher without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Progressive-guidance measurement now attributes `SessionStart` fragments delivered to belonging native subagent sessions to the canonical leader session, and `RESULTS.md` documents that delivery condition (#4850; #4524).
+- The notify fallback watcher now enables the read-only process observation cache at startup, reusing matching live process observations across cycles for the 30s TTL instead of re-running platform process-identity probes every tick (#4851; #4326).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.5...v0.28.6
+
 ## [0.28.5] - 2026-12-24
 
 Patch release per owner directives 2026-12-16: updates the analyze skill to preserve source-provided forms verbatim, fixes HUD/watcher leader-activity and pane-probe reuse, fixes progressive-guidance measurement attribution, normalizes lone CR in tmux composer insertion, and ignores padded user policy blocks in the managed digest and baselines without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.

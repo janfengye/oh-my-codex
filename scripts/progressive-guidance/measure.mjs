@@ -6,13 +6,29 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..', '..');
 const args = process.argv.slice(2);
-const usage = 'Usage: node scripts/progressive-guidance/measure.mjs [--json]';
+const usage = 'Usage: node scripts/progressive-guidance/measure.mjs [--json] [--template <path>]';
 
 if (args.includes('--help') || args.includes('-h')) {
   console.log(usage);
   process.exit(0);
 }
-const unknown = args.filter((arg) => arg !== '--json');
+const unknown = [];
+let templateOverride;
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index];
+  if (arg === '--json') continue;
+  if (arg === '--template') {
+    const value = args[index + 1];
+    if (!value || value.startsWith('--')) {
+      console.error(`Missing value for --template\n${usage}`);
+      process.exit(1);
+    }
+    templateOverride = value;
+    index += 1;
+    continue;
+  }
+  unknown.push(arg);
+}
 if (unknown.length > 0) {
   console.error(`Unknown argument: ${unknown[0]}\n${usage}`);
   process.exit(1);
@@ -37,7 +53,8 @@ const lineCount = (value) => {
   return value.endsWith('\n') ? newlines : newlines + 1;
 };
 
-const templatePath = join(repoRoot, 'templates', 'AGENTS.md');
+const defaultTemplatePath = join(repoRoot, 'templates', 'AGENTS.md');
+const templatePath = templateOverride ? resolve(templateOverride) : defaultTemplatePath;
 const mirrorPath = join(repoRoot, 'plugins', 'oh-my-codex', 'templates', 'AGENTS.md');
 const templateBuffer = readFileSync(templatePath);
 const mirrorBuffer = readFileSync(mirrorPath);
@@ -69,6 +86,21 @@ const PROPOSED_PLACEMENT = {
 
 function slugify(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+function renderInvariants(content) {
+  return {
+    anchorResolution: content.includes('](#durable-runtime-invariants-canonical-ssot)')
+      && /(?:^|\r?\n)## Durable Runtime Invariants \(canonical SSOT\)(?:\r?\n|$)/.test(content),
+    approvalBoundaries: content.includes('ASK only when blocked')
+      && content.includes('Ask-vs-proceed is defined once below'),
+    claimBeforeWork: content.includes('claim before work'),
+    cancellationScope: content.includes('Cancellation parses and validates arguments before mutation'),
+    evidenceRequirements: content.includes('Verify before claiming completion')
+      && content.includes('report evidence'),
+    nativeDelegation: content.includes('Codex native subagents'),
+    teamProtocol: content.includes('### Team protocol'),
+  };
 }
 
 function measureModules(content) {
@@ -157,32 +189,33 @@ for (const scope of ['user', 'project']) {
         productionOutputBytes: byteLength(productionOutput),
         productionOutputLines: lineCount(productionOutput),
         productionOutputSha256: sha256(productionOutput),
+        invariants: renderInvariants(productionOutput),
       });
     }
   }
 }
 
-const teamOrchestratorOverlay = readFileSync(join(repoRoot, 'prompts', 'team-orchestrator.md'), 'utf8').trim();
+const teamOrchestratorOverlay = await sessionContext.readTeamOrchestratorOverlay();
 const fixedSessionContextFragments = [
   {
     id: 'native-subagent-routing',
     bytes: byteLength(`**Native Subagent Routing:**\n${sessionContext.getNativeSubagentRoutingInstructions()}`),
-    condition: 'root/leader SessionStart and verified Team-worker SessionStart',
+    condition: 'root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart',
   },
   {
     id: 'compaction-protocol',
     bytes: byteLength(`**Compaction Protocol:**\n${sessionContext.getCompactionInstructions()}`),
-    condition: 'root/leader SessionStart and verified Team-worker SessionStart',
+    condition: 'root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart',
   },
   {
     id: 'dirty-worktree-guidance',
     bytes: byteLength(sessionContext.DIRTY_WORKTREE_GUIDANCE),
-    condition: 'root/leader SessionStart when the launch worktree was dirty',
+    condition: 'root/leader SessionStart on startup, when the session launch worktree was dirty and the current worktree is not confirmed clean',
   },
   {
     id: 'team-orchestrator-overlay',
     bytes: byteLength(`**Orchestration Mode:** team\n${teamOrchestratorOverlay}`),
-    condition: 'root/leader SessionStart when Team mode is active',
+    condition: 'root/leader SessionStart, when Team mode is active for the session',
   },
 ];
 const templateBytes = templateBuffer.byteLength;
@@ -196,7 +229,7 @@ const report = {
   mode: 'offline-static-measurement',
   scope: 'Template, production-generated renders and fixed SessionStart fragments only; no model calls, task trials or runtime instrumentation.',
   template: {
-    path: 'templates/AGENTS.md',
+    path: templatePath === defaultTemplatePath ? 'templates/AGENTS.md' : templatePath,
     bytes: templateBuffer.byteLength,
     lines: lineCount(template),
     sha256: sha256(templateBuffer),

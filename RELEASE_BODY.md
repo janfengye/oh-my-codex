@@ -1,29 +1,29 @@
-# oh-my-codex v0.28.5
+# oh-my-codex v0.28.9
 
 Original target date: 2026-12-24
 
 ## Highlights
 
-- **Analyze skill source-form preservation:** the analyze skill now preserves source-provided forms verbatim (#4837).
-- **HUD/watcher leader-activity and pane-probe reuse:** the notify fallback watcher reuses the active-team worker pane probe from resolved team state (#4839), the HUD reuses the tick's validated pane snapshot for authority liveness checks (#4842), and leader-activity checks read session-scoped HUD state before falling back to the legacy root file (#4848; #4326).
-- **Progressive-guidance measurement attribution:** measurement now scopes `SessionStart` fragments to root sessions (#4840), attributes Team-worker fragments correctly (#4843), and scopes conditional fragment attribution (#4846; #4524).
-- **Tmux composer CR normalization:** lone CR is normalized to a space alongside LF and CRLF before tmux composer insertion so carriage returns cannot act as submit keypresses (#4844; #4330).
-- **Managed digest and baseline padding:** managed-digest stripping ignores blank-padded user policy at the start of the digest (#4841), ignores multi-blank policy padding (#4845), and baseline matching handles padded policy blocks (#4847; #4578).
+- **Measurement harness dirty-worktree docs:** the progressive-guidance measurement harness now documents and describes the dirty-worktree current-check behavior in `RESULTS.md` and `measure.mjs` (#4871; #4524).
+- **Lock-free canonical team reads:** notify active-team discovery now reads canonical team manifests through lock-free snapshots instead of taking membership locks (#4874; #4326).
+- **Guarded literal composer CR/LF handling:** guarded literal tmux composer payloads now normalize CR, LF, and CRLF to spaces so newlines cannot act as submit keypresses (#4875; #4330).
+- **Padded policy blocks in pristine legacy checks:** pristine legacy guidance checks now accept files containing multiple independently padded policy blocks, and managed/model-only baselines compare against all known variants (#4876; #4578).
+- **Team overlay scoped off native subagents:** the Team orchestrator overlay is now withheld from native subagent sessions (#4872; #4863).
 
 ## Versioning
 
-Patch bump from `0.28.4` to `0.28.5` per owner directives 2026-12-16 (decide version from actual change content, not conventional-commit prefix). Included PRs: #4837, #4839, #4840, #4841, #4842, #4843, #4844, #4845, #4846, #4847, #4848. All fix existing behavior or update skill documentation without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+Patch bump from `0.28.8` to `0.28.9` per owner directives 2026-12-16 (decide version from actual change content, not conventional-commit prefix). Included PRs: #4871, #4874, #4875, #4876, #4872. All fix existing measurement harness documentation, watcher team reads, guarded tmux literal composer handling, pristine legacy guidance matching, or session-context overlay delivery without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
 
 ## Compatibility
 
-No changes to configuration schemas, CLI surface, hooks, or persisted state.
+No changes to configuration schemas, CLI surface, hooks, runtime delivery behavior, or persisted state.
 
 ## Verification
 
-`release/v0.28.5` carries `dev` `e61320e8e10eba74bd1ad8beaebda87d2396a5fb` (PRs #4837, #4839, #4840, #4841, #4842, #4843, #4844, #4845, #4846, #4847, #4848) merged on top of `main` `94561357a392beafce08dfbd10b47a2529f4a963` (v0.28.4). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.28.5`, and `RELEASE_BODY.md` carries the v0.28.5 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.28.5.md`.
+`release/v0.28.9` carries `dev` `f21f5f51a16cbe785ee53f08a2861403a0472a8b` (PRs #4871, #4874, #4875, #4876, #4872) merged on top of `main` `7524c542abc258b11ed050cf22ed1482c332b7c2` (v0.28.8). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.28.9`, and `RELEASE_BODY.md` carries the v0.28.9 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.28.9.md`.
 
 ## Contributors
 
-Thanks to Bellman and Valeriy Pavlovich.
+Thanks to Bellman.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.4...v0.28.5
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.8...v0.28.9

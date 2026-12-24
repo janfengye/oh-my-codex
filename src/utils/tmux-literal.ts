@@ -16,6 +16,13 @@ export function encodeTmuxLiteralText(text: string): string {
   return text.endsWith(';') ? `${text.slice(0, -1)}\\;` : text;
 }
 
+export function normalizeTmuxLiteralLinebreaks(text: string): string {
+  // `send-keys -l` without bracketed paste treats CR/LF as submit keys, both
+  // in direct argv and in single-quoted guarded command strings.
+  return text.replace(/\r\n?|\n/g, ' ');
+}
+
 export function buildTmuxLiteralSendKeysArgv(target: string, text: string): string[] {
-  return ['send-keys', '-t', target, '-l', '--', encodeTmuxLiteralText(text)];
+  const safe = normalizeTmuxLiteralLinebreaks(text);
+  return ['send-keys', '-t', target, '-l', '--', encodeTmuxLiteralText(safe)];
 }

@@ -12,6 +12,7 @@ import {
   DIRTY_WORKTREE_GUIDANCE,
   getCompactionInstructions,
   getNativeSubagentRoutingInstructions,
+  readTeamOrchestratorOverlay,
   writeSessionLaunchContext,
 } from '../../hooks/session-context.js';
 import { syncCanonicalSkillStateForMode } from '../../state/skill-active.js';
@@ -19,8 +20,8 @@ import { syncCanonicalSkillStateForMode } from '../../state/skill-active.js';
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const script = join(repoRoot, 'scripts', 'progressive-guidance', 'measure.mjs');
 
-function runMeasure(): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, [script, '--json'], {
+function runMeasure(extraArgs: string[] = []): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(process.execPath, [script, '--json', ...extraArgs], {
     cwd: repoRoot,
     encoding: 'utf8',
     timeout: 30_000,
@@ -30,7 +31,7 @@ function runMeasure(): { status: number | null; stdout: string; stderr: string }
 }
 
 describe('progressive guidance offline measurement', () => {
-  it('measures template, eight production renders and module bytes without writing files', () => {
+  it('measures template, eight production renders and module bytes without writing files', async () => {
     const templatePath = join(repoRoot, 'templates', 'AGENTS.md');
     const mirrorPath = join(repoRoot, 'plugins', 'oh-my-codex', 'templates', 'AGENTS.md');
     const watched = [templatePath, mirrorPath];
@@ -133,10 +134,7 @@ describe('progressive guidance offline measurement', () => {
       assert.ok(fragment.condition.length > 0);
       return fragment.bytes;
     };
-    const teamOrchestratorOverlay = readFileSync(
-      join(repoRoot, 'prompts', 'team-orchestrator.md'),
-      'utf8',
-    ).trim();
+    const teamOrchestratorOverlay = await readTeamOrchestratorOverlay();
     assert.equal(
       sessionFragment('native-subagent-routing'),
       Buffer.byteLength(`**Native Subagent Routing:**\n${getNativeSubagentRoutingInstructions()}`, 'utf8'),
@@ -161,6 +159,77 @@ describe('progressive guidance offline measurement', () => {
       })),
       before,
     );
+  });
+
+  it('verifies #4524 static guidance invariants in all eight production renders', () => {
+    const result = runMeasure();
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout) as {
+      renders: Array<{
+        scope: string;
+        installMode: string;
+        teamMode: string;
+        invariants?: {
+          anchorResolution?: boolean;
+          approvalBoundaries?: boolean;
+          claimBeforeWork?: boolean;
+          cancellationScope?: boolean;
+          evidenceRequirements?: boolean;
+          nativeDelegation?: boolean;
+          teamProtocol?: boolean;
+        };
+      }>;
+    };
+    assert.equal(report.renders.length, 8);
+    for (const entry of report.renders) {
+      const label = `${entry.scope}/${entry.installMode}/${entry.teamMode}`;
+      assert.ok(entry.invariants, `missing static invariant checks for ${label}`);
+      const teamEnabled = entry.teamMode === 'enabled';
+      assert.equal(entry.invariants.anchorResolution, true, `anchor resolution missing in ${label}`);
+      assert.equal(entry.invariants.approvalBoundaries, true, `approval boundary missing in ${label}`);
+      assert.equal(entry.invariants.cancellationScope, true, `cancellation scope missing in ${label}`);
+      assert.equal(entry.invariants.evidenceRequirements, true, `evidence requirement missing in ${label}`);
+      assert.equal(entry.invariants.nativeDelegation, true, `native delegation missing in ${label}`);
+      assert.equal(entry.invariants.claimBeforeWork, teamEnabled, `claim-before-work attribution wrong in ${label}`);
+      assert.equal(entry.invariants.teamProtocol, teamEnabled, `Team protocol attribution wrong in ${label}`);
+    }
+  });
+
+  it('reports a broken durable-runtime anchor when the target heading is missing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'omx-progressive-guidance-anchor-'));
+    try {
+      const templatePath = join(repoRoot, 'templates', 'AGENTS.md');
+      const template = readFileSync(templatePath, 'utf8');
+      const broken = template.replace(
+        '\n## Durable Runtime Invariants (canonical SSOT)\n',
+        '\n',
+      );
+      assert.notEqual(broken, template, 'fixture must remove the canonical anchor heading');
+      const fixturePath = join(root, 'AGENTS.md');
+      await writeFile(fixturePath, broken);
+
+      const result = runMeasure(['--template', fixturePath]);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const report = JSON.parse(result.stdout) as {
+        renders: Array<{
+          scope: string;
+          installMode: string;
+          teamMode: string;
+          invariants: { anchorResolution: boolean };
+        }>;
+      };
+      assert.equal(report.renders.length, 8);
+      for (const entry of report.renders) {
+        const label = `${entry.scope}/${entry.installMode}/${entry.teamMode}`;
+        assert.equal(
+          entry.invariants.anchorResolution,
+          false,
+          `anchorResolution must fail when the target heading is missing in ${label}`,
+        );
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('scopes fixed SessionStart fragments to root/leader sessions', async () => {
@@ -234,6 +303,169 @@ describe('progressive guidance offline measurement', () => {
     } finally {
       await rm(rootDir, { recursive: true, force: true });
       await rm(childDir, { recursive: true, force: true });
+    }
+  });
+
+  it('delivers dirty-worktree guidance only for root startup while the current worktree is dirty', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'omx-progressive-guidance-dirty-'));
+    const dirtyFile = join(root, 'dirty.txt');
+    try {
+      const init = spawnSync('git', ['init', '-q'], { cwd: root, encoding: 'utf8' });
+      assert.equal(init.status, 0, init.stderr || init.stdout);
+      await writeFile(dirtyFile, 'local change\n');
+      await dispatchCodexNativeHook(
+        { hook_event_name: 'SessionStart', cwd: root, session_id: 'dirty-root-native' },
+        { cwd: root, sessionOwnerPid: process.pid },
+      );
+      await writeSessionLaunchContext(root, 'dirty-root-native', {
+        version: 1,
+        dirtyWorktree: true,
+      });
+
+      const contextFor = async (source: string): Promise<string> => {
+        const result = await dispatchCodexNativeHook(
+          { hook_event_name: 'SessionStart', cwd: root, session_id: 'dirty-root-native', source },
+          { cwd: root, sessionOwnerPid: process.pid },
+        );
+        return String(
+          (result.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
+            ?.hookSpecificOutput?.additionalContext ?? '',
+        );
+      };
+
+      const dirtyStartup = await contextFor('startup');
+      assert.ok(
+        dirtyStartup.includes(DIRTY_WORKTREE_GUIDANCE),
+        'root startup with a dirty current worktree must receive guidance',
+      );
+      const resume = await contextFor('resume');
+      assert.ok(
+        !resume.includes(DIRTY_WORKTREE_GUIDANCE),
+        'resume must not repeat dirty-worktree guidance',
+      );
+
+      await rm(dirtyFile, { force: true });
+      const cleanStartup = await contextFor('startup');
+      assert.ok(
+        !cleanStartup.includes(DIRTY_WORKTREE_GUIDANCE),
+        'clean current worktree must suppress dirty-worktree guidance',
+      );
+
+      const result = runMeasure();
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const report = JSON.parse(result.stdout) as {
+        sessionContext: {
+          fixedFragments: Array<{ id: string; condition: string }>;
+        };
+      };
+      const fragment = report.sessionContext.fixedFragments.find(
+        (entry) => entry.id === 'dirty-worktree-guidance',
+      );
+      assert.ok(fragment, 'missing dirty-worktree-guidance fragment');
+      assert.ok(fragment.condition.includes('startup'), fragment.condition);
+      assert.ok(
+        fragment.condition.includes('current worktree is not confirmed clean'),
+        `dirty-worktree-guidance condition must describe the current-worktree re-check: ${fragment.condition}`,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reports canonical-session subagent SessionStart fragment delivery accurately', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'omx-progressive-guidance-subagent-'));
+    try {
+      await mkdir(join(root, '.omx', 'state'), { recursive: true });
+      await dispatchCodexNativeHook(
+        { hook_event_name: 'SessionStart', cwd: root, session_id: 'root-native' },
+        { cwd: root, sessionOwnerPid: process.pid },
+      );
+      await writeSessionLaunchContext(root, 'root-native', {
+        version: 1,
+        dirtyWorktree: true,
+      });
+      await syncCanonicalSkillStateForMode({
+        cwd: root,
+        mode: 'team',
+        active: true,
+        sessionId: 'root-native',
+        currentPhase: 'executing',
+      });
+
+      const transcriptPath = join(root, 'agent-child.jsonl');
+      await writeFile(
+        transcriptPath,
+        `${JSON.stringify({
+          type: 'session_meta',
+          payload: {
+            id: 'child-native',
+            source: {
+              subagent: {
+                thread_spawn: { parent_thread_id: 'root-native', agent_role: 'explorer' },
+              },
+            },
+          },
+        })}\n`,
+      );
+      const childResult = await dispatchCodexNativeHook(
+        {
+          hook_event_name: 'SessionStart',
+          cwd: root,
+          session_id: 'child-native',
+          source: 'startup',
+          transcript_path: transcriptPath,
+        },
+        { cwd: root, sessionOwnerPid: process.pid },
+      );
+      const childContext = String(
+        (childResult.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
+          ?.hookSpecificOutput?.additionalContext ?? '',
+      );
+      const teamOrchestratorOverlay = await readTeamOrchestratorOverlay();
+      const observations = [
+        {
+          id: 'native-subagent-routing',
+          delivered: childContext.includes(`**Native Subagent Routing:**\n${getNativeSubagentRoutingInstructions()}`),
+        },
+        {
+          id: 'compaction-protocol',
+          delivered: childContext.includes(`**Compaction Protocol:**\n${getCompactionInstructions()}`),
+        },
+        {
+          id: 'dirty-worktree-guidance',
+          delivered: childContext.includes(DIRTY_WORKTREE_GUIDANCE),
+        },
+        {
+          id: 'team-orchestrator-overlay',
+          delivered: childContext.includes(`**Orchestration Mode:** team\n${teamOrchestratorOverlay}`),
+        },
+      ];
+      for (const observation of observations) {
+        assert.equal(
+          observation.delivered,
+          observation.id === 'native-subagent-routing' || observation.id === 'compaction-protocol',
+          `canonical-session subagent SessionStart ${observation.id} delivery`,
+        );
+      }
+
+      const result = runMeasure();
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const report = JSON.parse(result.stdout) as {
+        sessionContext: {
+          fixedFragments: Array<{ id: string; condition: string }>;
+        };
+      };
+      for (const observation of observations) {
+        const fragment = report.sessionContext.fixedFragments.find((entry) => entry.id === observation.id);
+        assert.ok(fragment, `missing SessionStart fragment ${observation.id}`);
+        assert.equal(
+          fragment.condition.includes('native subagent'),
+          observation.delivered,
+          `${observation.id} condition must match canonical-session subagent delivery: ${fragment.condition}`,
+        );
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -325,6 +557,7 @@ describe('progressive guidance offline measurement', () => {
         (workerResult.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
           ?.hookSpecificOutput?.additionalContext ?? '',
       );
+      const teamOrchestratorOverlay = await readTeamOrchestratorOverlay();
       const observations = [
         {
           id: 'native-subagent-routing',
@@ -340,7 +573,7 @@ describe('progressive guidance offline measurement', () => {
         },
         {
           id: 'team-orchestrator-overlay',
-          delivered: workerContext.includes('**Orchestration Mode:** team'),
+          delivered: workerContext.includes(`**Orchestration Mode:** team\n${teamOrchestratorOverlay}`),
         },
       ];
       assert.equal(

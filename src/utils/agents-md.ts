@@ -239,6 +239,10 @@ function stripLineEnding(line: string): string {
   return line.replace(/\r?\n$/, '')
 }
 
+function canonicalBlankSeparator(line: string, eol: string): string {
+  return stripLineEnding(line).trim() === '' ? eol : line
+}
+
 function stripStandaloneMarkedBlocks(
   content: string,
   startMarker: string,
@@ -247,7 +251,10 @@ function stripStandaloneMarkedBlocks(
   return stripStandaloneMarkedBlocksVariants(content, startMarker, endMarker)[0] ?? ''
 }
 
-const MAX_STANDALONE_BLOCK_VARIANTS = 16
+// Each independently padded policy block can contribute two stripped variants
+// (separator preserved or dropped). Keep enough bounded state for realistic
+// multi-block files without allowing unbounded growth.
+const MAX_STANDALONE_BLOCK_VARIANTS = 256
 
 interface StrippedLineState {
   visible: string[]
@@ -324,6 +331,12 @@ function stripStandaloneMarkedBlocksVariants(
         blankBefore(state.visible[state.visible.length - 1 - beforeBlankCount])
       ) beforeBlankCount += 1
       const hasPrevContent = state.visible.length > beforeBlankCount
+      const baseVisible = beforeBlankCount > 0
+        ? state.visible.slice(0, state.visible.length - beforeBlankCount)
+        : state.visible
+      const baseMasked = beforeBlankCount > 0
+        ? state.visibleMasked.slice(0, state.visibleMasked.length - beforeBlankCount)
+        : state.visibleMasked
       // A standalone block replaces its surrounding line separators, including
       // any blank-line padding. Keep one separator only between surrounding
       // generated content, and leave a single recovered separator blank behind.
@@ -342,28 +355,46 @@ function stripStandaloneMarkedBlocksVariants(
             masked: maskedLines[end + 1],
           }
         : undefined
-      const baseVisible = beforeBlankCount > 0
-        ? state.visible.slice(0, state.visible.length - beforeBlankCount)
-        : state.visible
-      const baseMasked = beforeBlankCount > 0
-        ? state.visibleMasked.slice(0, state.visibleMasked.length - beforeBlankCount)
-        : state.visibleMasked
-      nextStates.push({
-        visible: separator ? [...baseVisible, separator.raw] : [...baseVisible],
-        visibleMasked: separator
-          ? [...baseMasked, separator.masked]
-          : [...baseMasked],
-      })
+      const separatorVariants: Array<{ raw: string; masked: string }> = []
+      if (separator) {
+        const previousContent = baseVisible[baseVisible.length - 1] ?? ''
+        const preferredEol = previousContent.endsWith('\r\n') ? '\r\n' : '\n'
+        const normalized = {
+          raw: canonicalBlankSeparator(separator.raw, preferredEol),
+          masked: canonicalBlankSeparator(separator.masked, preferredEol),
+        }
+        separatorVariants.push(normalized)
+        if (normalized.raw !== separator.raw || normalized.masked !== separator.masked) {
+          separatorVariants.push(separator)
+        }
+      }
       const reservedForRemainingStates = states.length - 1 - stateIndex
-      if (
-        separator &&
-        nextStates.length + 1 + reservedForRemainingStates <=
-          MAX_STANDALONE_BLOCK_VARIANTS
-      ) {
+      if (separatorVariants.length === 0) {
         nextStates.push({
           visible: [...baseVisible],
           visibleMasked: [...baseMasked],
         })
+      } else {
+        for (const [variantIndex, variant] of separatorVariants.entries()) {
+          if (
+            variantIndex > 0 &&
+            nextStates.length + 1 + reservedForRemainingStates >
+              MAX_STANDALONE_BLOCK_VARIANTS
+          ) continue
+          nextStates.push({
+            visible: [...baseVisible, variant.raw],
+            visibleMasked: [...baseMasked, variant.masked],
+          })
+        }
+        if (
+          nextStates.length + 1 + reservedForRemainingStates <=
+            MAX_STANDALONE_BLOCK_VARIANTS
+        ) {
+          nextStates.push({
+            visible: [...baseVisible],
+            visibleMasked: [...baseMasked],
+          })
+        }
       }
     }
     const seenStates = new Set<string>()
@@ -621,12 +652,16 @@ export function modelTableSectionsMatch(
     existingSections.every((section, index) => section === incomingSections[index])
 }
 
-function managedGuidanceContentForBaseline(content: string): string | undefined {
+function guidanceBaselineVariants(text: string): string[] {
+  return stripUserOmxPolicyBlocksVariants(text).map((variant) =>
+    canonicalSectionBytes(variant),
+  )
+}
+
+function managedGuidanceContentForBaseline(content: string): string[] | undefined {
   const classification = classifyAgentsFile(content)
   // Without a baseline, treat a locally edited or moved external policy
   // projection conservatively instead of stripping it from the comparison.
-  const generated = (text: string): string =>
-    canonicalSectionBytes(stripUserOmxPolicyBlocks(text))
   if (classification.managedRegions.length === 1) {
     const region = classification.managedRegions[0]
     const bodyStart = region.start + OMX_MANAGED_AGENTS_START_MARKER.length
@@ -639,10 +674,12 @@ function managedGuidanceContentForBaseline(content: string): string | undefined 
         start: model.start - bodyStart,
         end: model.end - bodyStart,
       }))
-    return generated(normalizeModelTableVariables(body, modelRegions))
+    return guidanceBaselineVariants(
+      normalizeModelTableVariables(body, modelRegions),
+    )
   }
   if (classification.hasGeneratedMarker && classification.managedRegions.length === 0) {
-    return generated(
+    return guidanceBaselineVariants(
       normalizeModelTableVariables(content, classification.modelRegions),
     )
   }
@@ -652,7 +689,7 @@ function managedGuidanceContentForBaseline(content: string): string | undefined 
 function modelOnlyGuidanceContentForBaseline(
   content: string,
   classification: AgentsFileClassification,
-): string | undefined {
+): string[] | undefined {
   if (
     classification.managedRegions.length !== 0 ||
     classification.hasGeneratedMarker ||
@@ -661,11 +698,17 @@ function modelOnlyGuidanceContentForBaseline(
   if (!hasCurrentModelTableHeader(content, classification.modelRegions[0])) {
     return undefined
   }
-  return canonicalSectionBytes(
-    stripUserOmxPolicyBlocks(
-      normalizeModelTableVariables(content, classification.modelRegions),
-    ),
+  return guidanceBaselineVariants(
+    normalizeModelTableVariables(content, classification.modelRegions),
   )
+}
+
+function guidanceBaselineVariantsMatch(
+  existing: string[],
+  incoming: string[],
+): boolean {
+  const incomingSet = new Set(incoming)
+  return existing.some((variant) => incomingSet.has(variant))
 }
 
 const PRISTINE_MODEL_BLOCK_PATTERN = new RegExp(
@@ -673,7 +716,7 @@ const PRISTINE_MODEL_BLOCK_PATTERN = new RegExp(
   'g',
 )
 
-function pristineGuidanceComparisonContent(content: string): string | undefined {
+function pristineGuidanceComparisonContents(content: string): string[] | undefined {
   const classification = classifyAgentsFile(content)
   if (classification.delimiterError || classification.issues.length > 0) {
     return undefined
@@ -693,15 +736,24 @@ function pristineGuidanceComparisonContent(content: string): string | undefined 
   } else {
     return undefined
   }
-  const stripped = stripStandaloneMarkedBlocks(
-    stripUserOmxPolicyBlocks(generated),
-    OMX_USER_POLICY_PROJECTION_START_MARKER,
-    OMX_USER_POLICY_PROJECTION_END_MARKER,
-  ).replace(
-    PRISTINE_MODEL_BLOCK_PATTERN,
-    `${OMX_MODELS_START_MARKER}${OMX_MODELS_END_MARKER}`,
-  )
-  return canonicalSectionBytes(stripped).replace(/\r\n/g, '\n')
+  const results = new Set<string>()
+  for (const withoutPolicy of stripUserOmxPolicyBlocksVariants(generated)) {
+    for (const withoutProjection of stripStandaloneMarkedBlocksVariants(
+      withoutPolicy,
+      OMX_USER_POLICY_PROJECTION_START_MARKER,
+      OMX_USER_POLICY_PROJECTION_END_MARKER,
+    )) {
+      results.add(
+        canonicalSectionBytes(
+          withoutProjection.replace(
+            PRISTINE_MODEL_BLOCK_PATTERN,
+            `${OMX_MODELS_START_MARKER}${OMX_MODELS_END_MARKER}`,
+          ),
+        ).replace(/\r\n/g, '\n'),
+      )
+    }
+  }
+  return results.size > 0 ? [...results] : undefined
 }
 
 // A legacy file without an ownership record can be removed only when its
@@ -710,10 +762,13 @@ export function isKnownPristineLegacyAgentsGuidance(
   content: string,
   knownRenderedContents: readonly string[],
 ): boolean {
-  const actual = pristineGuidanceComparisonContent(content)
+  const actual = pristineGuidanceComparisonContents(content)
   if (actual === undefined) return false
-  return knownRenderedContents.some(
-    (candidate) => pristineGuidanceComparisonContent(candidate) === actual,
+  const actualSet = new Set(actual)
+  return knownRenderedContents.some((candidate) =>
+    pristineGuidanceComparisonContents(candidate)?.some((variant) =>
+      actualSet.has(variant),
+    ) ?? false,
   )
 }
 
@@ -1217,7 +1272,7 @@ export function planGuidanceChange(
       if (
         existingManaged !== undefined &&
         incomingManaged !== undefined &&
-        existingManaged !== incomingManaged
+        !guidanceBaselineVariantsMatch(existingManaged, incomingManaged)
       ) {
         return {
           ...base,
@@ -1229,7 +1284,7 @@ export function planGuidanceChange(
       if (
         existingModelOnly !== undefined &&
         incomingModelOnly !== undefined &&
-        existingModelOnly !== incomingModelOnly
+        !guidanceBaselineVariantsMatch(existingModelOnly, incomingModelOnly)
       ) {
         return {
           ...base,
