@@ -603,6 +603,18 @@ describe("native SessionStart session context", () => {
     }
   });
 
+  it("frames compaction guidance for the next compaction on post-compact SessionStart", async () => {
+    const cwd = await makeTempDir();
+    try {
+      const context = await sessionContext(cwd, "post-compact-session", "compact");
+      assert.match(context, /\*\*Compaction Protocol:\*\*/);
+      assert.match(context, /Before the next context compaction, preserve critical state:/);
+      assert.doesNotMatch(context, /Before context compaction,/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("writes, reads, and removes the launch context artifact without touching project AGENTS.md", async () => {
     const cwd = await makeTempDir();
     try {
@@ -625,6 +637,88 @@ describe("native SessionStart session context", () => {
       assert.equal(await readSessionLaunchContext(cwd, "session-c"), null);
       await assert.rejects(access(writtenPath));
       assert.equal(await readFile(projectAgentsMd, "utf-8"), projectContent);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("withholds leader-only ralph gate and launch appendix from native explorer children", async () => {
+    const cwd = await makeTempDir();
+    try {
+      const rootSessionId = "root-native";
+      await sessionContext(cwd, rootSessionId, "startup");
+      await writeSkillActive(cwd, rootSessionId, [
+        { skill: "team", phase: "running" },
+        { skill: "ralph", phase: "starting" },
+      ]);
+      await writeFile(
+        join(cwd, ".omx", "project-memory.json"),
+        JSON.stringify({
+          techStack: "CHILD_VISIBLE_MEMORY",
+          directives: [{
+            directive: "Keep leader scope",
+            priority: "high",
+            timestamp: new Date().toISOString(),
+          }],
+        }),
+      );
+      await writeFile(
+        join(cwd, ".omx", "notepad.md"),
+        "## PRIORITY\nCHILD_VISIBLE_PRIORITY\n",
+      );
+      const appendix = "LEADER_ONLY_LAUNCH_APPENDIX";
+      await writeSessionLaunchContext(cwd, rootSessionId, {
+        version: 1,
+        launchAppendix: appendix,
+        dirtyWorktree: true,
+      });
+
+      const rootContext = await sessionContext(cwd, rootSessionId, "startup");
+      assert.ok(rootContext.includes(appendix));
+      assert.match(rootContext, /\*\*Ralph Ralplan-First Gate:\*\*/);
+      assert.match(rootContext, /\*\*Orchestration Mode:\*\* team/);
+
+      const transcriptPath = join(cwd, "agent-child.jsonl");
+      await writeFile(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "child-native",
+            source: {
+              subagent: {
+                thread_spawn: { parent_thread_id: rootSessionId, agent_role: "explorer" },
+              },
+            },
+          },
+        })}\n`,
+      );
+      const childResult = await dispatchCodexNativeHook(
+        {
+          hook_event_name: "SessionStart",
+          cwd,
+          session_id: "child-native",
+          source: "startup",
+          transcript_path: transcriptPath,
+        },
+        { cwd, sessionOwnerPid: process.pid },
+      );
+      const childContext = String(
+        (childResult.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
+          ?.hookSpecificOutput?.additionalContext ?? "",
+      );
+
+      assert.match(childContext, /\*\*Native Subagent Routing:\*\*/);
+      assert.match(childContext, /\*\*Standing Directives:\*\*/);
+      assert.match(childContext, /Keep leader scope/);
+      assert.match(childContext, /\[Project memory\]/);
+      assert.match(childContext, /CHILD_VISIBLE_MEMORY/);
+      assert.match(childContext, /\[Priority notes\]/);
+      assert.match(childContext, /CHILD_VISIBLE_PRIORITY/);
+      assert.equal(childContext.includes(appendix), false);
+      assert.equal(childContext.includes("Ralph Ralplan-First Gate"), false);
+      assert.equal(childContext.includes("**Orchestration Mode:** team"), false);
+      assert.equal(childContext.includes(DIRTY_WORKTREE_GUIDANCE), false);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

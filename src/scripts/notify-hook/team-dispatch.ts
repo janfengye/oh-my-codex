@@ -721,10 +721,23 @@ function resolveWorkerCliForRequest(request, config) {
   return 'codex';
 }
 
+function capturedComposerDraftRegion(captured) {
+  // Trigger evidence must come from the active composer, not earlier
+  // transcript/scrollback lines that can echo the same trigger text and
+  // otherwise cause duplicate submit retries after an active task starts.
+  const lines = String(captured ?? '').replace(/\r/g, '').split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (/^\s*[›❯>]\s*/u.test(lines[index] ?? '')) {
+      return lines.slice(index).join('\n');
+    }
+  }
+  return String(captured ?? '');
+}
+
 function capturedPaneContainsTrigger(captured, trigger) {
   if (!captured || !trigger) return false;
   const normalizeForDraftMatch = (value) => normalizeTmuxCapture(value).replace(/-\s+/g, '-');
-  return normalizeForDraftMatch(captured).includes(normalizeForDraftMatch(trigger));
+  return normalizeForDraftMatch(capturedComposerDraftRegion(captured)).includes(normalizeForDraftMatch(trigger));
 }
 
 function capturedPaneContainsTriggerNearTail(captured, trigger, nonEmptyTailLines = 24) {
@@ -732,7 +745,7 @@ function capturedPaneContainsTriggerNearTail(captured, trigger, nonEmptyTailLine
   const normalizeForDraftMatch = (value) => normalizeTmuxCapture(value).replace(/-\s+/g, '-');
   const normalizedTrigger = normalizeForDraftMatch(trigger);
   if (!normalizedTrigger) return false;
-  const lines = safeString(captured)
+  const lines = safeString(capturedComposerDraftRegion(captured))
     .split('\n')
     .map((line) => line.replace(/\r/g, '').trim())
     .filter((line) => line.length > 0);
@@ -948,6 +961,7 @@ async function injectDispatchRequest(request, config, cwd, stateDir) {
             submitKeyPresses,
             submitKey: 'Enter',
             typePrompt: false,
+            queueFirstSubmit: leaderTargeted,
           });
           if (!retrySend.ok && retrySend.reason === EXACT_PANE_UNAVAILABLE_REASON) {
             return exactPaneFailure({ reason: retrySend.reason, proof: retrySend.exactPaneProof }, true);
@@ -1242,12 +1256,12 @@ export async function drainPendingTeamDispatch({
           if (request.to_worker === 'leader-fixed' && !resolveLeaderPaneId(config) && !explicitPaneIdentity(request.pane_id).provided) {
             const nowIso = new Date().toISOString();
             const alreadyDeferred = safeString(request.last_reason).trim() === LEADER_PANE_MISSING_DEFERRED_REASON;
-            request.updated_at = nowIso;
-            request.last_reason = LEADER_PANE_MISSING_DEFERRED_REASON;
-            request.status = 'pending';
             skipped += 1;
-            mutated = true;
             if (!alreadyDeferred) {
+              request.updated_at = nowIso;
+              request.last_reason = LEADER_PANE_MISSING_DEFERRED_REASON;
+              request.status = 'pending';
+              mutated = true;
               await appendDispatchLog(logsDir, {
                 type: 'dispatch_deferred',
                 team: teamName,

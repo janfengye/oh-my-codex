@@ -22,15 +22,17 @@ It uses empty `config.toml` input, an empty environment override, and a
 nonexistent `codexHome` path for deterministic built-in model defaults. It only
 reads files and reports.
 
-## Baseline (`dev` `09ae9ba0442af66fac855d51ea97b3e71d2408c6`, 2026-12-24)
+## Baseline (`dev` `6bc87035a5477bf5deba56726f74ceccf0a3dea2`, 2026-12-25)
 
-- `templates/AGENTS.md`: **19,476 bytes** (19.476 KB), 207 lines, sha256
-  `f728fa47fb2681754c1f173712615aa459b7434b83259d47b713be53093a4333`.
+- `templates/AGENTS.md`: **18,971 bytes** (18.971 KB), 205 lines, sha256
+  `27b0bc27f21e42011f9ca8f0c20522f89c5aa4edf296fc8038068b3aba83505c`.
 - Plugin mirror: byte-identical.
-- #4795 reduced the canonical template from 26,192 bytes at
-  `c57a42666e7365be28c42ef46eb9d62bcf7d7546` by 6,716 bytes (-25.6%) and moved
+- #4795 reduced the canonical template from 27,023 bytes at
+  `7383fcdceb58b12b751df3e892ddff6c6556cce4` by 7,547 bytes (-27.9%) and moved
   Team model-resolution, composition and pipeline detail into
-  `docs/shared/agent-tiers.md` and the installed Team skill.
+  `docs/shared/agent-tiers.md` and the installed Team skill. Later compactions
+  (#4886, #4878, #4898) bring the current baseline to 18,971 bytes, 8,052 bytes
+  (-29.8%) below that revision.
 
 ### #4524 provisional targets
 
@@ -40,14 +42,14 @@ statuses from the canonical template only; a target with no candidate yet is
 
 | Target | Range | Measured | Status |
 | --- | --- | ---: | --- |
-| Canonical bootstrap template | 15–18 KB (15,000–18,000 B) | 19,476 B | **Not met** — 1,476 B above the 18 KB upper bound |
+| Canonical bootstrap template | 15–18 KB (15,000–18,000 B) | 18,971 B | **Not met** — 971 B above the 18 KB upper bound |
 | Staged template after workflow/role activation | 8–12 KB (8,000–12,000 B) | none | **Blocked / no candidate** |
 | L0 core alone (subset) | 5–8 KB (5,000–8,000 B) | none | **Blocked / no candidate** |
 
 For context, the production render before the generated marker/model table is
-15,561–17,770 B (inside the 15–18 KB range for rendered outputs), but the
-canonical template itself is 19,476 B and the full production output with the
-model table is 18,223–20,562 B. Byte targets alone do not decide acceptance.
+15,077–17,323 B (inside the 15–18 KB range for rendered outputs), but the
+canonical template itself is 18,971 B and the full production output with the
+model table is 17,739–20,115 B. Byte targets alone do not decide acceptance.
 
 ### Production renders
 
@@ -63,14 +65,14 @@ verification.
 
 | Scope | Install | Team | Rendered bytes | Model-table bytes | Output bytes |
 | --- | --- | --- | ---: | ---: | ---: |
-| user | legacy | enabled | 17,597 | 2,845 | 20,389 |
-| user | legacy | disabled | 15,561 | 2,715 | 18,223 |
-| user | plugin | enabled | 17,704 | 2,845 | 20,496 |
-| user | plugin | disabled | 15,668 | 2,715 | 18,330 |
-| project | legacy | enabled | 17,597 | 2,845 | 20,389 |
-| project | legacy | disabled | 15,561 | 2,715 | 18,223 |
-| project | plugin | enabled | 17,770 | 2,845 | 20,562 |
-| project | plugin | disabled | 15,734 | 2,715 | 18,396 |
+| user | legacy | enabled | 17,150 | 2,845 | 19,942 |
+| user | legacy | disabled | 15,077 | 2,715 | 17,739 |
+| user | plugin | enabled | 17,257 | 2,845 | 20,049 |
+| user | plugin | disabled | 15,184 | 2,715 | 17,846 |
+| project | legacy | enabled | 17,150 | 2,845 | 19,942 |
+| project | legacy | disabled | 15,077 | 2,715 | 17,739 |
+| project | plugin | enabled | 17,323 | 2,845 | 20,115 |
+| project | plugin | disabled | 15,250 | 2,715 | 17,912 |
 
 ### Current template module bytes
 
@@ -83,23 +85,23 @@ mixed sections.
 
 | Module | Bytes | Proposed placement |
 | --- | ---: | --- |
-| autonomy-directive | 566 | L0: one decision boundary for proceeding, asking and stopping |
+| autonomy-directive | 568 | L0: one decision boundary for proceeding, asking and stopping |
 | intro | 1,238 | L0: identity, discovery and required anchors |
-| guidance_schema_contract | 366 | L0: retain machine markers and required anchors; move maintainer instructions to schema docs |
+| guidance_schema_contract | 306 | L0: retain machine markers and required anchors; move maintainer instructions to schema docs |
 | authority | 474 | L0: RFC 2119 terms and authority boundary; operating principles nested below |
-| operating_principles | 2,153 | L0: shared principles once |
+| operating_principles | 1,947 | L0: shared principles once |
 | roles | 8 | L0/L2 container: role boundaries at L0; specialist detail at L2 (child modules below) |
 | child_agent_protocol | 640 | L0/L2: role limits at L0; worker-specific execution at L2 |
 | model_routing | 323 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
 | specialist_routing | 1,698 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
 | agent_catalog | 245 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
 | workflows | 12 | L0/L1 container: workflow selection at L0; workflow procedures at L1 (child modules below) |
-| delegation_rules | 2,823 | L0/L2: mode choice and leader accountability at L0; worker details at L2 |
-| keyword_detection | 1,070 | L0/L1: explicit invocation, hook priority and fallback at L0; workflow prerequisites at L1 |
+| delegation_rules | 2,862 | L0/L2: mode choice and leader accountability at L0; worker details at L2 |
+| keyword_detection | 1,015 | L0/L1: explicit invocation, hook priority and fallback at L0; workflow prerequisites at L1 |
 | skills | 637 | L0: skill discovery and loading boundary; workflow details in installed skills |
-| verification | 997 | L0/L1: one evidence loop at L0; stage checks at L1 |
+| verification | 1,048 | L0/L1: one evidence loop at L0; stage checks at L1 |
 | execution_protocols | 465 | L0: mode selection, stop/escalate, output and continuation rules |
-| working-agreements | 1,453 | L0/L1: shared change and cleanup principles at L0; refactor procedure at L1 |
+| working-agreements | 1,177 | L0/L1: shared change and cleanup principles at L0; refactor procedure at L1 |
 | cancellation | 241 | L0/L1: stop and ownership boundary at L0; cancellation procedure at L1 |
 | state_management | 197 | L0/L1: stop and ownership boundary at L0; pointer to canonical invariants |
 | durable-runtime-invariants-canonical-ssot | 3,768 | L0: keep the canonical section and anchor intact for the first experiment |
@@ -129,7 +131,7 @@ section headers):
 | Fragment | Bytes | Condition |
 | --- | ---: | --- |
 | native-subagent-routing | 709 | root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart |
-| compaction-protocol | 384 | root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart |
+| compaction-protocol | 393 | root/leader SessionStart, verified Team-worker SessionStart, and belonging native subagent SessionStart |
 | dirty-worktree-guidance | 321 | root/leader SessionStart on startup, when the session launch worktree was dirty and the current worktree is not confirmed clean |
 | team-orchestrator-overlay | 713 | root/leader SessionStart, when Team mode is active for the session |
 

@@ -21,7 +21,7 @@ import {
 
 import { join, dirname, relative, basename, isAbsolute, sep, win32 } from "path";
 
-import { constants, existsSync, type Stats } from "fs";
+import { constants, existsSync, lstatSync, type Stats } from "fs";
 import { spawnSync } from "child_process";
 import { createInterface } from "readline/promises";
 import { homedir } from "os";
@@ -144,6 +144,7 @@ import {
 	isOmxGeneratedAgentsMd,
 	managedAgentsDelimiterError,
 	managedAgentsDigest,
+	managedAgentsDigestVariants,
 	isKnownPristineLegacyAgentsGuidance,
 	modelTableSectionsMatch,
 	planGuidanceChange,
@@ -187,6 +188,7 @@ import {
 } from "./plugin-marketplace.js";
 import { resolveCodexHookFeatureSupportForCli } from "./codex-feature-probe.js";
 import { getExplicitSkillDefinition } from "../hooks/keyword-registry.js";
+import { shellQuote } from "./resume-hint.js";
 
 async function resolveStatusLinePresetForSetup(
 	projectRoot: string,
@@ -354,7 +356,6 @@ const REQUIRED_AGENTS_MARKER_REFERENCES = [
 	"GUIDANCE:SPECIALIST-ROUTING",
 	"GUIDANCE:VERIFYSEQ",
 	"MODELS",
-	"RUNTIME",
 ] as const;
 const TEAM_MARKER_REFERENCE = "TEAM:WORKER";
 const AGENT_ROLE_SECTIONS = ["agent_catalog", "model_routing", "specialist_routing"] as const;
@@ -477,7 +478,6 @@ export function renderAgentsTemplate(
 		["plugin-skills-user", installMode === "plugin" && scope === "user" ? null : ""],
 		["plugin-skills-project", installMode === "plugin" && scope === "project" ? null : ""],
 		["worker-marker", team ? null : ""],
-		["pane", team ? null : ""],
 		["routing", team ? null : ""],
 		["executor", team ? null : ""],
 		["worker", team ? null : ""],
@@ -2750,6 +2750,15 @@ async function ensureBackup(
 	return true;
 }
 
+function pathEntryExists(path: string): boolean {
+	try {
+		lstatSync(path);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function moveExistingAgentsToDeterministicBackup(
 	destinationPath: string,
 	options: Pick<SetupOptions, "dryRun" | "verbose">,
@@ -2760,7 +2769,7 @@ async function moveExistingAgentsToDeterministicBackup(
 	let backupPath = join(dirname(destinationPath), backupBaseName);
 	let suffix = 1;
 
-	while (existsSync(backupPath)) {
+	while (pathEntryExists(backupPath)) {
 		backupPath = join(dirname(destinationPath), `${backupBaseName}${suffix}`);
 		suffix += 1;
 	}
@@ -6032,10 +6041,12 @@ export async function setup(options: SetupOptions = {}): Promise<void> {
 						canApplyManagedModelRefresh = managedRefreshContent !== existing;
 						// A preserved policy or wrapper differs from the bare template even
 						// when current. Don't fall through to a forced full-file overwrite.
-						const existingManagedDigest = managedAgentsDigest(existing);
+						const existingManagedDigests = managedAgentsDigestVariants(existing);
+						const rewrittenManagedDigest = managedAgentsDigest(rewritten);
 						const generatedGuidanceCurrent =
-							existingManagedDigest !== undefined &&
-							existingManagedDigest === managedAgentsDigest(rewritten);
+							existingManagedDigests !== undefined &&
+							rewrittenManagedDigest !== undefined &&
+							existingManagedDigests.includes(rewrittenManagedDigest);
 						managedTeamRefreshUnchanged =
 							!canApplyManagedModelRefresh &&
 							(!teamModeEnabled(resolvedTeamMode) || generatedGuidanceCurrent);
@@ -6896,9 +6907,9 @@ async function matchesPlannedFileSnapshot(
 
 function agentsConflictBackupPath(agentsMdDst: string): string {
 	const base = `${agentsMdDst}.bak`;
-	if (!existsSync(base)) return base;
+	if (!pathEntryExists(base)) return base;
 	let suffix = 1;
-	while (existsSync(`${base}.${suffix}`)) suffix += 1;
+	while (pathEntryExists(`${base}.${suffix}`)) suffix += 1;
 	return `${base}.${suffix}`;
 }
 
@@ -6977,7 +6988,7 @@ async function backupAgentsEditsBeforeForcedRefresh(
 	console.log(
 		`  Backed up local AGENTS.md edits to ${backupPath} before refreshing with --force.`,
 	);
-	console.log(`  Recover local edits with: cp ${backupPath} ${agentsMdDst}`);
+	console.log(`  Recover local edits with: cp ${shellQuote(backupPath)} ${shellQuote(agentsMdDst)}`);
 }
 
 async function adoptUnchangedAgentsGuidanceBaseline(

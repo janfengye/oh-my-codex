@@ -13,6 +13,7 @@ import {
   isOmxGeneratedAgentsMd,
   managedAgentsDelimiterError,
   managedAgentsDigest,
+  modelTableSectionsMatch,
   OMX_AGENTS_CONTRACT_HEADING,
   OMX_GENERATED_AGENTS_MARKER,
   extractUserOmxPolicyBlocks,
@@ -173,8 +174,6 @@ describe('agents-md helpers', () => {
       '<!-- OMX:GUIDANCE:VERIFYSEQ:START -->',
       'verification guidance',
       '<!-- OMX:GUIDANCE:VERIFYSEQ:END -->',
-      '<!-- OMX:RUNTIME:START -->',
-      '<!-- OMX:RUNTIME:END -->',
       OMX_MODELS_START_MARKER,
       'model table',
       OMX_MODELS_END_MARKER,
@@ -206,8 +205,6 @@ describe('agents-md helpers', () => {
       '<!-- OMX:GUIDANCE:VERIFYSEQ:START -->',
       'verification guidance',
       '<!-- OMX:GUIDANCE:VERIFYSEQ:END -->',
-      '<!-- OMX:RUNTIME:START -->',
-      '<!-- OMX:RUNTIME:END -->',
       OMX_MODELS_START_MARKER,
       OMX_MODELS_END_MARKER,
     ].join('\n');
@@ -345,6 +342,71 @@ describe('agents-md helpers', () => {
     assert.equal(parseAgentsGuidanceRecord(legacy), 'invalid');
   });
 
+  it('matches legacy and versioned baselines when a padded policy block sits between adjacent generated lines', () => {
+    const generated = [
+      OMX_MANAGED_AGENTS_START_MARKER,
+      OMX_GENERATED_AGENTS_MARKER,
+      '# Managed guidance',
+      'First adjacent line.',
+      'Second adjacent line.',
+      OMX_MANAGED_AGENTS_END_MARKER,
+      '',
+    ].join('\n');
+    const policyBlock = [
+      OMX_USER_POLICY_START_MARKER,
+      'Keep durable operator guidance.',
+      OMX_USER_POLICY_END_MARKER,
+    ].join('\n');
+    const withPolicy = generated.replace(
+      'First adjacent line.\nSecond adjacent line.',
+      `First adjacent line.\n\n${policyBlock}\n\nSecond adjacent line.`,
+    );
+    assert.notEqual(withPolicy, generated);
+
+    const legacyDigest = managedAgentsDigest(generated);
+    assert.ok(legacyDigest);
+    const legacyRecord = parseAgentsGuidanceRecord(
+      JSON.stringify({ version: 1, sha256: legacyDigest }),
+      'project',
+    );
+    assert.notEqual(legacyRecord, 'invalid');
+    if (legacyRecord === 'invalid') return;
+    assert.equal(
+      guidanceSectionsMatch(classifyAgentsFile(withPolicy), legacyRecord),
+      true,
+    );
+    assert.notEqual(
+      planGuidanceChange({
+        operation: 'refresh',
+        existing: withPolicy,
+        incoming: generated,
+        record: legacyRecord,
+        scope: 'project',
+      }).action,
+      'conflict',
+    );
+    assert.equal(
+      planGuidanceChange({
+        operation: 'uninstall',
+        existing: withPolicy,
+        record: legacyRecord,
+        scope: 'project',
+      }).action,
+      'remove',
+    );
+
+    const versionedRecord = parseAgentsGuidanceRecord(
+      serializeAgentsGuidanceRecord(generated, 'project') ?? '',
+      'project',
+    );
+    assert.notEqual(versionedRecord, 'invalid');
+    if (versionedRecord === 'invalid') return;
+    assert.equal(
+      guidanceSectionsMatch(classifyAgentsFile(withPolicy), versionedRecord),
+      true,
+    );
+  });
+
   it('requires the generated marker for versioned ownership', () => {
     const withoutGeneratedMarker = [
       '# oh-my-codex - Intelligent Multi-Agent Orchestration',
@@ -352,8 +414,6 @@ describe('agents-md helpers', () => {
       '<!-- OMX:GUIDANCE:OPERATING:END -->',
       '<!-- OMX:GUIDANCE:VERIFYSEQ:START -->',
       '<!-- OMX:GUIDANCE:VERIFYSEQ:END -->',
-      '<!-- OMX:RUNTIME:START -->',
-      '<!-- OMX:RUNTIME:END -->',
       OMX_MODELS_START_MARKER,
       OMX_MODELS_END_MARKER,
     ].join('\n');
@@ -799,6 +859,45 @@ describe('agents-md helpers', () => {
         managedAgentsDigest(generated),
       );
     }
+  });
+
+  it('matches a managed baseline with six whitespace-padded policy blocks', () => {
+    const generated = [
+      OMX_MANAGED_AGENTS_START_MARKER,
+      ...Array.from({ length: 6 }, (_, index) => [
+        `Section ${index}`,
+        `Body ${index}.`,
+      ]).flat(),
+      OMX_MANAGED_AGENTS_END_MARKER,
+      '',
+    ].join('\n');
+    const record = parseAgentsGuidanceRecord(
+      serializeAgentsGuidanceRecord(generated, 'project') ?? '',
+      'project',
+    );
+    assert.notEqual(record, 'invalid');
+    if (record === 'invalid') return;
+
+    let withPolicies = generated;
+    for (let index = 0; index < 6; index += 1) {
+      const policyBlock = [
+        OMX_USER_POLICY_START_MARKER,
+        `Keep durable operator rule ${index}.`,
+        OMX_USER_POLICY_END_MARKER,
+      ].join('\n');
+      const needle = `Section ${index}\nBody ${index}.`;
+      assert.ok(withPolicies.includes(needle));
+      withPolicies = withPolicies.replace(
+        needle,
+        `Section ${index}\n \n${policyBlock}\n \nBody ${index}.`,
+      );
+    }
+
+    assert.notEqual(withPolicies, generated);
+    assert.equal(
+      guidanceSectionsMatch(classifyAgentsFile(withPolicies), record),
+      true,
+    );
   });
 
   it('ignores fenced marker examples when classifying managed boundaries and policy', () => {
@@ -1508,6 +1607,42 @@ describe('agents-md helpers', () => {
     });
     assert.equal(plan.action, 'write');
     assert.equal(plan.reason, 'refresh');
+  })
+
+  it('treats config-derived provider prose in a model table as generated metadata', () => {
+    const table = (providerNote: string) => [
+      OMX_GENERATED_AGENTS_MARKER,
+      OMX_MODELS_START_MARKER,
+      '## Model Capability Table',
+      '',
+      providerNote,
+      '',
+      '| Role | Tier | Model | Reasoning Effort | Use Case |',
+      '| --- | --- | --- | --- | --- |',
+      '| planner | frontier | `gpt-a` | medium | Task sequencing |',
+      OMX_MODELS_END_MARKER,
+    ].join('\n')
+    const builtin = table(
+      'Auto-generated by `omx setup` from the current `config.toml` plus OMX model overrides. Precedence per role: `.omx-config.json` `agentModels[role]` > tier env var (`OMX_DEFAULT_FRONTIER_MODEL`, `OMX_DEFAULT_STANDARD_MODEL` or `OMX_DEFAULT_SPARK_MODEL`) > built-in tier default. The `config.toml` root model is the leader (main session) model only and does not affect agent tiers.',
+    )
+    const custom = table(
+      'Auto-generated by `omx setup`. Native roles inherit the custom provider’s effective model unless pinned by `.omx-config.json` `agentModels[role]`. Tiers describe roles, not model selection.',
+    )
+
+    assert.equal(modelTableSectionsMatch(builtin, custom), true)
+    assert.equal(
+      modelTableSectionsMatch(builtin, custom.replace('Tiers describe roles', 'Tiers describe edited roles')),
+      false,
+    )
+    const plan = planGuidanceChange({
+      operation: 'refresh',
+      existing: builtin,
+      incoming: custom,
+      record: 'missing',
+      scope: 'project',
+    })
+    assert.equal(plan.action, 'write')
+    assert.equal(plan.reason, 'refresh')
   })
 
   it('reports legacy refresh conflicts when a recordless file is not pristine', () => {

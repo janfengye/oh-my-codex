@@ -2,6 +2,117 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.28.15] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: frames session-context compaction guidance for the next compaction, corrects the #4795 historical baseline revision and reduction delta, ignores transcript trigger history in dispatch draft checks, reuses the runtime compatibility preflight across dispatch ticks, and shows ownership baseline state in guidance inspect text without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Session-context compaction guidance now frames the instruction for the next context compaction (#4912; #4863).
+- The progressive-guidance historical baseline now cites the correct #4795 revision, starting byte count, and reduction delta (#4913; #4524).
+- Dispatch draft detection now ignores echoed transcript trigger history outside the active composer (#4914; #4330).
+- The runtime bridge now reuses the compatibility preflight and default bridge per state/environment across dispatch ticks (#4916; #4326).
+- Guidance inspect text now shows ownership baseline state and record columns (#4917; #4578).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.14...v0.28.15
+
+## [0.28.14] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: aligns the progressive-guidance baseline revision with its measurement, skips the Ralph steer lock when progress is fresh, constrains native leaf guards on AGENTS.md duties, adds the current instruction delivery matrix, ignores scrollback trigger history in worker draft checks, skips dangling AGENTS.md backup symlinks, and defines clean Silver Rule context for `fork_turns` without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- The progressive-guidance measurement baseline now cites the revision and date matching the measured template (#4905; #4524).
+- The notify watcher now skips creating the Ralph steer lock when progress is fresh (#4906; #4326).
+- Native leaf subagent guards now constrain AGENTS.md ask-the-user and orchestration duties (#4907; #4863).
+- The current instruction delivery matrix is now documented in `docs/guidance-schema.md` (#4909; #4863).
+- Team worker draft checks now ignore scrollback trigger history outside the active composer (#4910; #4330).
+- Setup now treats dangling AGENTS.md backup symlinks as existing entries when choosing backup paths (#4911; #4578).
+- The leader Silver Rule now defines clean context for `fork_turns` and keeps the reviewer reference unambiguous (#4908; #4863).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.13...v0.28.14
+
+## [0.28.13] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: reuses the cached active-team pane probe across idle watcher cycles, removes the unused runtime-overlay contract and maintainer path, updates the progressive-guidance baseline for current template compaction, matches baselines with six padded policy blocks, and guards code simplifier composer sends without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- The notify fallback watcher now reuses the cached active-team pane probe across idle cycles (#4899; #4326).
+- The unused runtime-overlay contract and maintainer path are now removed (#4898; #4863).
+- The progressive-guidance measurement baseline now accounts for current template compaction (#4900; #4524).
+- Managed baseline matching now accepts six padded policy blocks (#4902; #4578).
+- Code simplifier composer sends are now guarded before logging the trigger (#4901; #4330).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.12...v0.28.13
+
+## [0.28.12] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: syncs the progressive-guidance measurement baseline after template edits, shell-quotes the AGENTS.md backup recovery command, skips unchanged deferred dispatch request writes, withholds the leader-only Ralph gate and launch appendix from child sessions, and queues busy leader idle reminders with Tab without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Progressive-guidance measurement baseline is now kept in sync after template edits (#4891; #4524).
+- AGENTS.md backup recovery command is now shell-quoted (#4892; #4578).
+- The notify watcher now skips unchanged deferred dispatch request writes (#4893; #4326).
+- Leader-only Ralph gate and launch appendix are now withheld from child sessions (#4894; #4863).
+- Busy leader idle reminders are now queued with Tab (#4895; #4330).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.11...v0.28.12
+
+## [0.28.11] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: keeps progressive-guidance measurement baseline docs and tests in sync, matches legacy guidance baselines with padded adjacent policy blocks, consolidates AGENTS delegation and verification statements, honors adaptive poll intervals for authority health, documents opt-in shared registry stdio setup with Claude-Mem, and keeps queue-first Tab on dispatch retries without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Progressive-guidance measurement baseline docs and tests are now kept in sync (#4883; #4524).
+- Legacy guidance baseline matching now accepts padded adjacent policy blocks (#4885; #4578).
+- AGENTS guidance now uses single delegation and verification statements (#4886; #4863).
+- The authority-health watcher now honors the adaptive poll interval (#4887; #4326).
+- Opt-in shared registry stdio setup with Claude-Mem is now documented (#4888).
+- Queue-first Tab behavior is now kept on dispatch retries (#4889; #4330).
+
+### Contributors
+
+Thanks to Bellman and AJ Green.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.10...v0.28.11
+
+## [0.28.10] - 2026-12-24
+
+Patch release per owner directives 2026-12-16: fixes AGENTS ask-boundary rendering, unchanged leader nudge bookkeeping writes in the notify watcher, root-only SessionStart fragment delivery to Team workers, CRLF handling in Team paste composer payloads, and pristine model-table provider-note drift without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- AGENTS renders now share a single ask boundary across managed and legacy guidance surfaces (#4878; #4863).
+- The notify watcher now skips unchanged leader nudge bookkeeping writes (#4879; #4326).
+- Root-only `SessionStart` fragments are now withheld from Team workers (#4880; #4524).
+- Team paste composer payloads now collapse CRLF line endings (#4881; #4330).
+- Pristine model-table provider-note drift is now refreshed (#4882; #4578).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.9...v0.28.10
+
 ## [0.28.9] - 2026-12-24
 
 Patch release per owner directives 2026-12-16: fixes progressive-guidance measurement documentation, lock-free canonical team reads in the notify watcher, CR/LF handling in guarded tmux literal composer payloads, padded policy block handling in pristine legacy guidance checks, and Team orchestrator overlay delivery to native subagents without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.

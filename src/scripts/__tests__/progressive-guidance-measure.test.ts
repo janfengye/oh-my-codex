@@ -530,9 +530,18 @@ describe('progressive guidance offline measurement', () => {
         pid: process.pid,
         cwd: leaderCwd,
       });
+      process.env.TMUX = '1';
+      process.env.TMUX_PANE = paneId;
+      process.env.OMX_TEAM_INTERNAL_WORKER = `${teamName}/${workerName}`;
+      process.env.OMX_TEAM_WORKER = `${teamName}/${workerName}`;
+      process.env.OMX_TEAM_STATE_ROOT = stateRoot;
+      process.env.OMX_TEAM_LEADER_CWD = leaderCwd;
+
+      const leaderAppendix = 'LEADER_ONLY_WORKER_LAUNCH_APPENDIX';
       await writeSessionLaunchContext(leaderCwd, leaderSessionId, {
         version: 1,
         dirtyWorktree: true,
+        launchAppendix: leaderAppendix,
       });
       await syncCanonicalSkillStateForMode({
         cwd: leaderCwd,
@@ -541,13 +550,43 @@ describe('progressive guidance offline measurement', () => {
         sessionId: leaderSessionId,
         currentPhase: 'executing',
       });
-
-      process.env.TMUX = '1';
-      process.env.TMUX_PANE = paneId;
-      process.env.OMX_TEAM_INTERNAL_WORKER = `${teamName}/${workerName}`;
-      process.env.OMX_TEAM_WORKER = `${teamName}/${workerName}`;
-      process.env.OMX_TEAM_STATE_ROOT = stateRoot;
-      process.env.OMX_TEAM_LEADER_CWD = leaderCwd;
+      await syncCanonicalSkillStateForMode({
+        cwd: leaderCwd,
+        mode: 'ralph',
+        active: true,
+        sessionId: leaderSessionId,
+        currentPhase: 'starting',
+      });
+      await writeFile(join(workerCwd, 'worker-dirty.txt'), 'worker change\n');
+      await writeFile(join(workerCwd, 'project-memory.json'), JSON.stringify({
+        techStack: 'WORKER_VISIBLE_MEMORY',
+        directives: [{
+          directive: 'Worker standing directive',
+          priority: 'high',
+          timestamp: new Date().toISOString(),
+        }],
+      }));
+      await mkdir(join(workerCwd, '.omx'), { recursive: true });
+      await writeFile(join(workerCwd, '.omx', 'notepad.md'), '## PRIORITY\nWORKER_VISIBLE_PRIORITY\n');
+      await writeSessionLaunchContext(workerCwd, 'worker-native-1', {
+        version: 1,
+        dirtyWorktree: true,
+        launchAppendix: leaderAppendix,
+      });
+      await syncCanonicalSkillStateForMode({
+        cwd: workerCwd,
+        mode: 'team',
+        active: true,
+        sessionId: 'worker-native-1',
+        currentPhase: 'executing',
+      });
+      await syncCanonicalSkillStateForMode({
+        cwd: workerCwd,
+        mode: 'ralph',
+        active: true,
+        sessionId: 'worker-native-1',
+        currentPhase: 'starting',
+      });
 
       const workerResult = await dispatchCodexNativeHook(
         { hook_event_name: 'SessionStart', cwd: workerCwd, session_id: 'worker-native-1' },
@@ -557,6 +596,12 @@ describe('progressive guidance offline measurement', () => {
         (workerResult.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
           ?.hookSpecificOutput?.additionalContext ?? '',
       );
+      assert.match(workerContext, /\[Project memory\]/);
+      assert.match(workerContext, /WORKER_VISIBLE_MEMORY/);
+      assert.match(workerContext, /\[Priority notes\]/);
+      assert.match(workerContext, /WORKER_VISIBLE_PRIORITY/);
+      assert.match(workerContext, /\*\*Standing Directives:\*\*/);
+      assert.match(workerContext, /Worker standing directive/);
       const teamOrchestratorOverlay = await readTeamOrchestratorOverlay();
       const observations = [
         {
@@ -589,12 +634,22 @@ describe('progressive guidance offline measurement', () => {
       assert.equal(
         observations.find((entry) => entry.id === 'dirty-worktree-guidance')?.delivered,
         false,
-        'leader launch-context is session-scoped and is not delivered to a Team-worker SessionStart',
+        'dirty-worktree guidance is scoped to root/leader SessionStart and is not delivered to a Team-worker SessionStart even with worker-scoped launch state',
       );
       assert.equal(
         observations.find((entry) => entry.id === 'team-orchestrator-overlay')?.delivered,
         false,
-        'leader active Team state is session-scoped and is not delivered to a Team-worker SessionStart',
+        'Team orchestrator overlay is scoped to root/leader SessionStart and is not delivered to a Team-worker SessionStart even with worker-scoped Team state',
+      );
+      assert.equal(
+        workerContext.includes(leaderAppendix),
+        false,
+        'leader launch appendix is scoped to root/leader SessionStart and is not delivered to a Team-worker SessionStart',
+      );
+      assert.equal(
+        workerContext.includes('Ralph Ralplan-First Gate'),
+        false,
+        'Ralph planning gate is scoped to root/leader SessionStart and is not delivered to a Team-worker SessionStart',
       );
 
       const result = runMeasure();
@@ -621,5 +676,214 @@ describe('progressive guidance offline measurement', () => {
       }
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('keeps the RESULTS.md baseline aligned with the current measurement', () => {
+    const result = runMeasure();
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout) as {
+      template: { bytes: number; lines: number; sha256: string };
+      renders: Array<{
+        scope: string;
+        installMode: string;
+        teamMode: string;
+        renderedBytes: number;
+        generatedModelTableBytes: number;
+        productionOutputBytes: number;
+      }>;
+      modules: Array<{ id: string; bytes: number }>;
+      sessionContext: {
+        fixedFragments: Array<{ id: string; bytes: number }>;
+      };
+      targets: {
+        canonicalBootstrap: { measuredBytes: number };
+      };
+    };
+    const results = readFileSync(
+      join(repoRoot, 'scripts', 'progressive-guidance', 'RESULTS.md'),
+      'utf8',
+    );
+    const comma = (value: number): string => value.toLocaleString('en-US');
+
+    const baseline = results.match(
+      /- `templates\/AGENTS\.md`: \*\*([\d,]+) bytes\*\* \(([\d.]+) KB\), (\d+) lines, sha256\n  `([0-9a-f]{64})`\./,
+    );
+    assert.ok(baseline, 'RESULTS.md must record the canonical template baseline');
+    assert.equal(comma(report.template.bytes), baseline[1]);
+    assert.equal((report.template.bytes / 1000).toFixed(3), baseline[2]);
+    assert.equal(report.template.lines, Number(baseline[3]));
+    assert.equal(report.template.sha256, baseline[4]);
+
+    const baselineRevision = results.match(
+      /^## Baseline \(`dev` `([0-9a-f]{40})`, (\d{4}-\d{2}-\d{2})\)$/m,
+    );
+    assert.ok(baselineRevision, 'RESULTS.md must record the baseline dev revision and date');
+    const shallowCheck = spawnSync('git', ['rev-parse', '--is-shallow-repository'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    const gitAvailable = !shallowCheck.error && shallowCheck.status === 0;
+    const isShallow = gitAvailable && shallowCheck.stdout.trim() === 'true';
+    if (gitAvailable && !isShallow) {
+      const baselineTemplate = spawnSync(
+        'git',
+        ['show', `${baselineRevision[1]}:templates/AGENTS.md`],
+        { cwd: repoRoot, timeout: 10_000, maxBuffer: 10 * 1024 * 1024 },
+      );
+      assert.equal(
+        baselineTemplate.status,
+        0,
+        `RESULTS.md baseline revision ${baselineRevision[1]} must contain templates/AGENTS.md`,
+      );
+      const templateBytes = baselineTemplate.stdout as Buffer;
+      assert.equal(
+        templateBytes.byteLength,
+        report.template.bytes,
+        'RESULTS.md baseline revision template bytes must match the measured template',
+      );
+      assert.equal(
+        createHash('sha256').update(templateBytes).digest('hex'),
+        report.template.sha256,
+        'RESULTS.md baseline revision template sha256 must match the measured template',
+      );
+      const baselineDate = spawnSync(
+        'git',
+        ['show', '-s', '--format=%cs', baselineRevision[1]],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 10_000 },
+      );
+      assert.equal(baselineDate.status, 0, `RESULTS.md baseline revision ${baselineRevision[1]} must exist`);
+      assert.equal(
+        baselineDate.stdout.trim(),
+        baselineRevision[2],
+        'RESULTS.md baseline date must match the baseline revision date',
+      );
+    }
+
+    const baselineReduction = results.match(
+      /- #4795 reduced the canonical template from ([\d,]+) bytes at\n  `([0-9a-f]{40})` by ([\d,]+) bytes \((-?[\d.]+)%\) and moved\n  Team model-resolution, composition and pipeline detail into\n  `docs\/shared\/agent-tiers\.md` and the installed Team skill\. Later compactions\n  \(#4886, #4878, #4898\) bring the current baseline to ([\d,]+) bytes, ([\d,]+) bytes\n  \((-?[\d.]+)%\) below that revision\./,
+    );
+    assert.ok(baselineReduction, 'RESULTS.md must record the #4795 reduction and the current baseline delta from that revision');
+    const sourceBytes = Number(baselineReduction[1].replaceAll(',', ''));
+    const historicalReductionBytes = Number(baselineReduction[3].replaceAll(',', ''));
+    assert.equal(
+      (-(historicalReductionBytes / sourceBytes) * 100).toFixed(1),
+      baselineReduction[4],
+      'RESULTS.md #4795 reduction percentage must match its recorded bytes',
+    );
+    assert.equal(comma(report.template.bytes), baselineReduction[5]);
+    const currentReductionBytes = sourceBytes - report.template.bytes;
+    assert.equal(
+      comma(currentReductionBytes),
+      baselineReduction[6],
+      'RESULTS.md current baseline reduction must match the measured template',
+    );
+    assert.equal(
+      (-(currentReductionBytes / sourceBytes) * 100).toFixed(1),
+      baselineReduction[7],
+      'RESULTS.md current baseline reduction percentage must match the measured template',
+    );
+
+    if (gitAvailable && !isShallow) {
+      const sourceRevision = baselineReduction[2];
+      const compactCommit = spawnSync(
+        'git',
+        ['log', '-1', '--format=%H', '--fixed-strings', '--grep=(#4795)'],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 10_000 },
+      );
+      assert.equal(compactCommit.status, 0, 'git log must find the #4795 commit');
+      const compactSha = compactCommit.stdout.trim();
+      assert.match(compactSha, /^[0-9a-f]{40}$/);
+      const compactParent = spawnSync(
+        'git',
+        ['show', '-s', '--format=%P', compactSha],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 10_000 },
+      );
+      assert.equal(compactParent.status, 0, `#4795 commit ${compactSha} must exist`);
+      assert.equal(
+        compactParent.stdout.trim().split(/\s+/)[0],
+        sourceRevision,
+        'RESULTS.md #4795 reduction source revision must be the #4795 parent',
+      );
+      const sourceTemplate = spawnSync(
+        'git',
+        ['show', `${sourceRevision}:templates/AGENTS.md`],
+        { cwd: repoRoot, timeout: 10_000, maxBuffer: 10 * 1024 * 1024 },
+      );
+      assert.equal(
+        sourceTemplate.status,
+        0,
+        `RESULTS.md #4795 source revision ${sourceRevision} must contain templates/AGENTS.md`,
+      );
+      assert.equal(
+        (sourceTemplate.stdout as Buffer).byteLength,
+        sourceBytes,
+        'RESULTS.md #4795 reduction source bytes must match the source revision template',
+      );
+      const compactTemplate = spawnSync(
+        'git',
+        ['show', `${compactSha}:templates/AGENTS.md`],
+        { cwd: repoRoot, timeout: 10_000, maxBuffer: 10 * 1024 * 1024 },
+      );
+      assert.equal(
+        compactTemplate.status,
+        0,
+        `#4795 commit ${compactSha} must contain templates/AGENTS.md`,
+      );
+      assert.equal(
+        (compactTemplate.stdout as Buffer).byteLength,
+        sourceBytes - historicalReductionBytes,
+        'RESULTS.md #4795 reduction bytes must match the #4795 commit template',
+      );
+    }
+
+    const canonicalTarget = results.match(
+      /\| Canonical bootstrap template \| 15–18 KB \(15,000–18,000 B\) \| ([\d,]+) B \|/,
+    );
+    assert.ok(canonicalTarget, 'RESULTS.md must record the canonical bootstrap target');
+    assert.equal(comma(report.targets.canonicalBootstrap.measuredBytes), canonicalTarget[1]);
+    assert.ok(
+      results.includes(
+        `**Not met** — ${comma(report.template.bytes - 18_000)} B above the 18 KB upper bound`,
+      ),
+      'RESULTS.md canonical target prose must match the measured template size',
+    );
+
+    for (const module of report.modules) {
+      const row = results.match(new RegExp(`^\\| ${module.id} \\| ([\\d,]+) \\|`, 'm'));
+      assert.ok(row, `RESULTS.md is missing module row ${module.id}`);
+      assert.equal(row[1], comma(module.bytes), `RESULTS.md module row stale for ${module.id}`);
+    }
+
+    for (const entry of report.renders) {
+      const row = results.match(
+        new RegExp(
+          `^\\| ${entry.scope} \\| ${entry.installMode} \\| ${entry.teamMode} \\| ([\\d,]+) \\| ([\\d,]+) \\| ([\\d,]+) \\|`,
+          'm',
+        ),
+      );
+      assert.ok(row, `RESULTS.md is missing render row for ${entry.scope}/${entry.installMode}/${entry.teamMode}`);
+      assert.equal(row[1], comma(entry.renderedBytes), `rendered bytes stale for ${entry.scope}/${entry.installMode}/${entry.teamMode}`);
+      assert.equal(row[2], comma(entry.generatedModelTableBytes), `model-table bytes stale for ${entry.scope}/${entry.installMode}/${entry.teamMode}`);
+      assert.equal(row[3], comma(entry.productionOutputBytes), `output bytes stale for ${entry.scope}/${entry.installMode}/${entry.teamMode}`);
+    }
+
+    for (const fragment of report.sessionContext.fixedFragments) {
+      const row = results.match(new RegExp(`^\\| ${fragment.id} \\| ([\\d,]+) \\|`, 'm'));
+      assert.ok(row, `RESULTS.md is missing SessionStart fragment row ${fragment.id}`);
+      assert.equal(row[1], comma(fragment.bytes), `RESULTS.md fragment bytes stale for ${fragment.id}`);
+    }
+
+    const renderedRange = results.match(
+      /For context, the production render before the generated marker\/model table is\n([\d,]+)–([\d,]+) B \(inside the 15–18 KB range for rendered outputs\), but the\ncanonical template itself is ([\d,]+) B and the full production output with the\nmodel table is ([\d,]+)–([\d,]+) B\./,
+    );
+    assert.ok(renderedRange, 'RESULTS.md must record the production render and output ranges');
+    const renderedBytes = report.renders.map((entry) => entry.renderedBytes);
+    const outputBytes = report.renders.map((entry) => entry.productionOutputBytes);
+    assert.equal(renderedRange[1], comma(Math.min(...renderedBytes)));
+    assert.equal(renderedRange[2], comma(Math.max(...renderedBytes)));
+    assert.equal(renderedRange[3], comma(report.template.bytes));
+    assert.equal(renderedRange[4], comma(Math.min(...outputBytes)));
+    assert.equal(renderedRange[5], comma(Math.max(...outputBytes)));
   });
 });

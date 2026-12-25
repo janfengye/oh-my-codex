@@ -696,6 +696,25 @@ async function resolveActiveRalphState(): Promise<ActiveModeResult> {
   return resolveActiveModeState('ralph');
 }
 
+const ACTIVE_TEAM_PANE_PROBE_CACHE_TTL_MS = 5_000;
+const activeTeamPaneProbeCache = new Map<string, { checkedAt: number; status: { alive: boolean; paneCount: number } }>();
+
+async function probeActiveTeamPaneStatus(
+  tmuxSession: string,
+  workerPaneIds: string[],
+): Promise<{ alive: boolean; paneCount: number }> {
+  const key = `${tmuxSession}\0${workerPaneIds.join('\0')}`;
+  const now = Date.now();
+  for (const [cachedKey, entry] of activeTeamPaneProbeCache) {
+    if (now - entry.checkedAt >= ACTIVE_TEAM_PANE_PROBE_CACHE_TTL_MS) activeTeamPaneProbeCache.delete(cachedKey);
+  }
+  const cached = activeTeamPaneProbeCache.get(key);
+  if (cached) return cached.status;
+  const status = await checkWorkerPanesAlive(tmuxSession, workerPaneIds as any);
+  activeTeamPaneProbeCache.set(key, { checkedAt: Date.now(), status });
+  return status;
+}
+
 async function resolveActiveTeamState(): Promise<ActiveTeamResult> {
   const candidateDirs: string[] = [];
   let currentSessionId = '';
@@ -750,7 +769,7 @@ async function resolveActiveTeamState(): Promise<ActiveTeamResult> {
     const workerPaneIds: string[] = workers
       .map((worker) => safeString(worker?.pane_id).trim())
       .filter(Boolean);
-    const paneStatus = await checkWorkerPanesAlive(tmuxSession, workerPaneIds as any);
+    const paneStatus = await probeActiveTeamPaneStatus(tmuxSession, workerPaneIds);
     if (!paneStatus.alive) continue;
 
     return {
@@ -784,7 +803,7 @@ async function resolveActiveTeamState(): Promise<ActiveTeamResult> {
     const workerPaneIds: string[] = workers
       .map((worker) => safeString(worker?.pane_id).trim())
       .filter(Boolean);
-    const paneStatus = await checkWorkerPanesAlive(tmuxSession, workerPaneIds as any);
+    const paneStatus = await probeActiveTeamPaneStatus(tmuxSession, workerPaneIds);
     if (!paneStatus.alive) continue;
 
     return {
@@ -1129,7 +1148,12 @@ async function resolveAuthorityPrimaryWatcherHealth(now = Date.now()): Promise<A
   }
 
   const lastTickMs = parseIsoMillis(lastTickAt);
-  const primaryPollMs = Math.max(50, asNumber(persistedState.poll_ms as string | number | undefined, 250));
+  // Idle adaptive polling stretches the primary's cycle up to effective_poll_ms;
+  // judging freshness by the base poll interval marks a healthy idle watcher stale.
+  const primaryPollMs = Math.max(50, asNumber(
+    (persistedState.effective_poll_ms ?? persistedState.poll_ms) as string | number | undefined,
+    250,
+  ));
   const thresholdMs = Math.max(1_000, primaryPollMs * 4);
   if (lastTickMs === null) {
     return createAuthorityBackoffState('tick_invalid', {
@@ -1198,6 +1222,17 @@ async function runRalphContinueSteerTick(): Promise<void> {
     if (!sharedBeforeLock && initialCooldown.reason === 'startup_cooldown') {
       lastRalphContinueSteer.cooldown_anchor_at = initialCooldown.anchorIso;
     }
+    return;
+  }
+
+  // Read-only progress gating does not need the cross-watcher send lock.
+  // Checking it first avoids creating and unlinking the lock every idle tick
+  // while a fresh HUD progress signal already rules out a steer.
+  const progressBeforeLock = await readRalphProgressGate(activeRalph.state, Date.now());
+  if (!progressBeforeLock.allow) {
+    lastRalphContinueSteer.last_reason = progressBeforeLock.reason;
+    lastRalphContinueSteer.subagent_session_id = progressBeforeLock.subagent_session_id ?? lastRalphContinueSteer.subagent_session_id;
+    lastRalphContinueSteer.active_subagent_thread_ids = progressBeforeLock.active_subagent_thread_ids ?? [];
     return;
   }
 

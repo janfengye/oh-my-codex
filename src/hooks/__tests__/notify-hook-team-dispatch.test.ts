@@ -701,6 +701,50 @@ describe('notify-hook team dispatch consumer', () => {
     }
   });
 
+  it('does not rewrite unchanged deferred leader-fixed request state on repeated drain ticks', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
+    try {
+      await initTeamState('alpha', 'task', 'executor', 1, cwd);
+      const msg = await sendDirectMessage('alpha', 'worker-1', 'leader-fixed', 'hello leader', cwd);
+      const queued = await enqueueDispatchRequest('alpha', {
+        kind: 'mailbox',
+        to_worker: 'leader-fixed',
+        message_id: msg.message_id,
+        trigger_message: 'check leader mailbox',
+      }, cwd);
+
+      const modulePath = new URL('../../../dist/scripts/notify-hook/team-dispatch.js', import.meta.url).pathname;
+      const mod = await import(pathToFileURL(modulePath).href);
+      await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5, injector: async () => ({ ok: true, reason: 'injected_for_test' }) });
+
+      const dispatchDir = join(cwd, '.omx', 'state', 'team', 'alpha', 'dispatch');
+      const requestsPath = join(dispatchDir, 'requests.json');
+      const issueCooldownPath = join(dispatchDir, 'issue-cooldown.json');
+      const triggerCooldownPath = join(dispatchDir, 'trigger-cooldown.json');
+      const firstRequests = await readFile(requestsPath, 'utf-8');
+      const firstRequest = (JSON.parse(firstRequests) as Array<{ request_id: string; updated_at?: string; last_reason?: string }>)
+        .find((entry) => entry.request_id === queued.request.request_id);
+      assert.equal(firstRequest?.last_reason, 'leader_pane_missing_deferred');
+      assert.ok(firstRequest?.updated_at);
+      const before = await Promise.all([requestsPath, issueCooldownPath, triggerCooldownPath].map((path) => stat(path)));
+      await sleep(20);
+
+      const second = await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5, injector: async () => ({ ok: true, reason: 'injected_for_test' }) });
+      assert.equal(second.skipped, 1);
+
+      const secondRequest = (JSON.parse(await readFile(requestsPath, 'utf-8')) as Array<{ request_id: string; updated_at?: string }>)
+        .find((entry) => entry.request_id === queued.request.request_id);
+      assert.equal(secondRequest?.updated_at, firstRequest.updated_at, 'an unchanged deferred request must keep its updated_at');
+      const after = await Promise.all([requestsPath, issueCooldownPath, triggerCooldownPath].map((path) => stat(path)));
+      for (let index = 0; index < before.length; index += 1) {
+        assert.equal(after[index]!.ino, before[index]!.ino, `steady-state tick must not rewrite ${[requestsPath, issueCooldownPath, triggerCooldownPath][index]}`);
+        assert.equal(after[index]!.mtimeMs, before[index]!.mtimeMs);
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('invokes omx-runtime exec-scoped via shared bridge fallback', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
     const fakeBinDir = join(cwd, 'fake-bin');
@@ -2599,6 +2643,63 @@ exit 0
     }
   });
 
+  it('keeps queue-first Tab before submit-only retries for leader-fixed dispatch', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
+    const fakeBinDir = join(cwd, 'fake-bin');
+    const tmuxLogPath = join(cwd, 'tmux.log');
+    const captureFile = join(cwd, 'capture.txt');
+    const previousPath = process.env.PATH;
+    try {
+      await mkdir(fakeBinDir, { recursive: true });
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await chmod(join(fakeBinDir, 'tmux'), 0o755);
+      await writeFile(captureFile, '› ready\n... ping ...');
+      process.env.PATH = `${fakeBinDir}:${previousPath || ''}`;
+      process.env.OMX_TEST_CAPTURE_FILE = captureFile;
+
+      await initTeamState('alpha', 'task', 'executor', 1, cwd);
+      const config = await readTeamConfig('alpha', cwd);
+      assert.ok(config);
+      if (!config) throw new Error('missing team config');
+      config.leader_pane_id = '%99';
+      config.leader_pane_pid = 9999;
+      bindCanonicalTeamPaneAuthority(config);
+      await saveTeamConfig(config, cwd);
+      const queued = await enqueueDispatchRequest('alpha', {
+        kind: 'inbox',
+        to_worker: 'leader-fixed',
+        trigger_message: 'ping',
+      }, cwd);
+
+      const modulePath = new URL('../../../dist/scripts/notify-hook/team-dispatch.js', import.meta.url).pathname;
+      const mod = await import(pathToFileURL(modulePath).href);
+      const result = await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5 });
+
+      assert.equal(result.processed, 0);
+      const request = await readDispatchRequest('alpha', queued.request.request_id, cwd);
+      assert.equal(request?.status, 'pending');
+      assert.equal(request?.last_reason, 'tmux_send_keys_unconfirmed');
+
+      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
+      const retryTabMatches = tmuxLog.match(/send-keys -t %99 Tab/g) || [];
+      assert.equal(
+        retryTabMatches.length,
+        4,
+        `queue-first leader dispatch must send Tab on the initial attempt and each submit-only retry:\n${tmuxLog}`,
+      );
+      assert.doesNotMatch(
+        tmuxLog,
+        /send-keys -t %99 Enter\nsend-keys -t %99 Enter\nsend-keys -t %99 Enter/,
+        'each submit-only retry must lead with Tab instead of running Enters together',
+      );
+    } finally {
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
+      delete process.env.OMX_TEST_CAPTURE_FILE;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('retypes on every retry when trigger is not in narrow input area', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
     const fakeBinDir = join(cwd, 'fake-bin');
@@ -2717,6 +2818,58 @@ exit 0
       else delete process.env.PATH;
       delete process.env.OMX_TEST_CAPTURE_SEQUENCE_FILE;
       delete process.env.OMX_TEST_CAPTURE_COUNTER_FILE;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms active worker task when trigger text is only transcript history above an empty composer', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-hook-team-dispatch-'));
+    const fakeBinDir = join(cwd, 'fake-bin');
+    const tmuxLogPath = join(cwd, 'tmux.log');
+    const captureFile = join(cwd, 'capture.txt');
+    const previousPath = process.env.PATH;
+    try {
+      await mkdir(fakeBinDir, { recursive: true });
+      await writeFile(join(fakeBinDir, 'tmux'), buildFakeTmux(tmuxLogPath));
+      await chmod(join(fakeBinDir, 'tmux'), 0o755);
+      await writeFile(captureFile, [
+        '• Working... (esc to interrupt)',
+        '› check inbox',
+        '›',
+      ].join('\n'));
+      process.env.PATH = `${fakeBinDir}:${previousPath || ''}`;
+      process.env.OMX_TEST_CAPTURE_FILE = captureFile;
+
+      await initTeamState('alpha', 'task', 'executor', 1, cwd);
+      const config = await readTeamConfig('alpha', cwd);
+      assert.ok(config?.workers[0]);
+      if (!config?.workers[0]) throw new Error('missing worker');
+      config.workers[0].pane_id = '%42';
+      config.workers[0].pid = 4242;
+      bindCanonicalTeamPaneAuthority(config);
+      await saveTeamConfig(config, cwd);
+      const queued = await enqueueDispatchRequest('alpha', {
+        kind: 'inbox',
+        to_worker: 'worker-1',
+        worker_index: 1,
+        pane_id: '%42',
+        trigger_message: 'check inbox',
+      }, cwd);
+
+      const modulePath = new URL('../../../dist/scripts/notify-hook/team-dispatch.js', import.meta.url).pathname;
+      const mod = await import(pathToFileURL(modulePath).href);
+      const result = await mod.drainPendingTeamDispatch({ cwd, maxPerTick: 5 });
+      assert.equal(result.processed, 1, 'transcript history must not block active-task confirmation');
+
+      const request = await readDispatchRequest('alpha', queued.request.request_id, cwd);
+      assert.equal(request?.status, 'delivered');
+      const tmuxLog = await readFile(tmuxLogPath, 'utf8');
+      const enterCount = (tmuxLog.match(/send-keys -t %42 Enter/g) || []).length;
+      assert.equal(enterCount, 2, `expected only the initial submit presses without retry duplication:\n${tmuxLog}`);
+    } finally {
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
+      delete process.env.OMX_TEST_CAPTURE_FILE;
       await rm(cwd, { recursive: true, force: true });
     }
   });
