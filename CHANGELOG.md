@@ -2,6 +2,70 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.29.2] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: refreshes the progressive-guidance baseline revisions and sources, hardens legacy AGENTS.md model-table merging, reduces notify watcher state reads, keeps session search snippets UTF-16 safe, withholds the active subagent summary from subagent children, settles tmux text before Hermes submit keys, and records the accepted composer boundary without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Progressive-guidance baseline revisions and measured-source assertions now track the latest measured sources and Team-worker delivery changes (#4930, #4932, #4939; #4524, #4863).
+- Merging legacy AGENTS.md now preserves deleted legacy model-table row edits and detects legacy model-table use-case edits instead of overwriting or missing them (#4933, #4941; #4578).
+- The notify fallback watcher now reuses the interactive gate result within a cycle and reads `session.json` once per idle cycle (#4934, #4942; #4326).
+- Queue-first busy worker-stop handling now sends a queue-first leader nudge when a Codex worker stops (#4935; #4330).
+- Session search snippets now walk context by code point so emoji and other surrogate-pair characters stay intact (#4936).
+- Session-context native hooks now withhold the active subagent summary from subagent children so the `[Subagents]` marker stays leader-only (#4940; #4863).
+- The Hermes bridge now waits for tmux text to settle before sending submit keys (#4944).
+
+### Documentation
+
+- Recorded the accepted composer boundary and marked the #4330 research notes as historical (#4938).
+
+### Contributors
+
+Thanks to Bellman and Oscar.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.1...v0.29.2
+
+## [0.29.1] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: aligns the progressive-guidance baseline with its measured sources, withholds shared context from Team workers, caches already-nudged stalled HUD turns, sends one Enter after queue-first Tab, and preserves model-table edits when merging legacy AGENTS.md without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- The progressive-guidance baseline now cites the measured source revision and includes `src/scripts/codex-native-hook.ts` in the measured sources (#4925; #4524).
+- Session-context guidance now withholds shared context from Team workers as well as native subagents (#4926; #4863).
+- The notify fallback watcher now caches the already-nudged result for stalled HUD turns instead of repeating state and config reads on every idle tick (#4927; #4326).
+- Queue-first notify-hook sends now press Enter once after the queued Tab when the leader is busy (#4928; #4330).
+- Merging legacy AGENTS.md now preserves local model-table edits by treating mismatched legacy model tables as a conflict instead of overwriting them (#4929; #4578).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.0...v0.29.1
+
+## [0.29.0] - 2026-12-25
+
+Minor release per owner directives (decide version from actual change content, not conventional-commit prefix): adds exact native subagent final-output references and the user-facing `omx subagents output` helper (#4823; #4244), so this release requires a minor bump from `0.28.15` to `0.29.0`.
+
+### Added
+
+- Native subagent tracking now records exact final-output references from Codex rollout files, verified by sha256, and the new `omx subagents output <thread-id> [--turn <turn-id>]` command prints the exact final report of a completed native subagent turn (#4823; #4244).
+
+### Fixed
+
+- Session-context shared memory, priority notes, and wiki context are withheld from native subagents (#4919; #4863).
+- The progressive-guidance baseline now cites the source revision matching the measured template (#4920; #4524).
+- The notify watcher now keeps terminal dispatch requests idle (#4921; #4326).
+- Guidance inspect now warns on non-object setup preferences instead of treating them as an object (#4922; #4578).
+- Notify-hook dispatch is now queue-first when a Codex worker is busy (#4923; #4330).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.28.15...v0.29.0
+
 ## [0.28.15] - 2026-12-25
 
 Patch release per owner directives 2026-12-16: frames session-context compaction guidance for the next compaction, corrects the #4795 historical baseline revision and reduction delta, ignores transcript trigger history in dispatch draft checks, reuses the runtime compatibility preflight across dispatch ticks, and shows ownership baseline state in guidance inspect text without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.

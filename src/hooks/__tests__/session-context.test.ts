@@ -642,7 +642,7 @@ describe("native SessionStart session context", () => {
     }
   });
 
-  it("withholds leader-only ralph gate and launch appendix from native explorer children", async () => {
+  it("withholds leader-only context, memory, ralph gate and launch appendix from native explorer children", async () => {
     const cwd = await makeTempDir();
     try {
       const rootSessionId = "root-native";
@@ -654,7 +654,7 @@ describe("native SessionStart session context", () => {
       await writeFile(
         join(cwd, ".omx", "project-memory.json"),
         JSON.stringify({
-          techStack: "CHILD_VISIBLE_MEMORY",
+          techStack: "ROOT_VISIBLE_MEMORY",
           directives: [{
             directive: "Keep leader scope",
             priority: "high",
@@ -664,7 +664,12 @@ describe("native SessionStart session context", () => {
       );
       await writeFile(
         join(cwd, ".omx", "notepad.md"),
-        "## PRIORITY\nCHILD_VISIBLE_PRIORITY\n",
+        "## PRIORITY\nROOT_VISIBLE_PRIORITY\n",
+      );
+      await mkdir(join(cwd, ".omx", "wiki"), { recursive: true });
+      await writeFile(
+        join(cwd, ".omx", "wiki", "legacy.md"),
+        "# Legacy wiki page\n",
       );
       const appendix = "LEADER_ONLY_LAUNCH_APPENDIX";
       await writeSessionLaunchContext(cwd, rootSessionId, {
@@ -677,6 +682,11 @@ describe("native SessionStart session context", () => {
       assert.ok(rootContext.includes(appendix));
       assert.match(rootContext, /\*\*Ralph Ralplan-First Gate:\*\*/);
       assert.match(rootContext, /\*\*Orchestration Mode:\*\* team/);
+      assert.match(rootContext, /\[Project memory\]/);
+      assert.match(rootContext, /ROOT_VISIBLE_MEMORY/);
+      assert.match(rootContext, /\[Priority notes\]/);
+      assert.match(rootContext, /ROOT_VISIBLE_PRIORITY/);
+      assert.match(rootContext, /\[OMX Wiki:/);
 
       const transcriptPath = join(cwd, "agent-child.jsonl");
       await writeFile(
@@ -711,14 +721,67 @@ describe("native SessionStart session context", () => {
       assert.match(childContext, /\*\*Native Subagent Routing:\*\*/);
       assert.match(childContext, /\*\*Standing Directives:\*\*/);
       assert.match(childContext, /Keep leader scope/);
-      assert.match(childContext, /\[Project memory\]/);
-      assert.match(childContext, /CHILD_VISIBLE_MEMORY/);
-      assert.match(childContext, /\[Priority notes\]/);
-      assert.match(childContext, /CHILD_VISIBLE_PRIORITY/);
+      assert.equal(childContext.includes("[Project memory]"), false);
+      assert.equal(childContext.includes("ROOT_VISIBLE_MEMORY"), false);
+      assert.equal(childContext.includes("[Priority notes]"), false);
+      assert.equal(childContext.includes("ROOT_VISIBLE_PRIORITY"), false);
+      assert.equal(childContext.includes("[OMX Wiki:"), false);
+      assert.equal(
+        childContext.includes("Before spawning a native subagent or assigning a Team worker, put the relevant project memory"),
+        false,
+      );
       assert.equal(childContext.includes(appendix), false);
       assert.equal(childContext.includes("Ralph Ralplan-First Gate"), false);
       assert.equal(childContext.includes("**Orchestration Mode:** team"), false);
       assert.equal(childContext.includes(DIRTY_WORKTREE_GUIDANCE), false);
+      assert.match(
+        rootContext,
+        /Before spawning a native subagent or assigning a Team worker, put the relevant project memory, priority notes, and wiki facts in the brief or task; native subagents and Team workers do not receive those automatically\./,
+      );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("withholds leader-only active subagent summary from native children", async () => {
+    const cwd = await makeTempDir();
+    try {
+      const rootSessionId = "root-native";
+      await sessionContext(cwd, rootSessionId, "startup");
+      const transcriptPath = join(cwd, "agent-child.jsonl");
+      await writeFile(
+        transcriptPath,
+        `${JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "child-native",
+            source: {
+              subagent: {
+                thread_spawn: { parent_thread_id: rootSessionId, agent_role: "explorer" },
+              },
+            },
+          },
+        })}\n`,
+      );
+      const childResult = await dispatchCodexNativeHook(
+        {
+          hook_event_name: "SessionStart",
+          cwd,
+          session_id: "child-native",
+          source: "startup",
+          transcript_path: transcriptPath,
+        },
+        { cwd, sessionOwnerPid: process.pid },
+      );
+      const childContext = String(
+        (childResult.outputJson as { hookSpecificOutput?: { additionalContext?: string } } | null)
+          ?.hookSpecificOutput?.additionalContext ?? "",
+      );
+      assert.match(childContext, /\*\*Native Subagent Routing:\*\*/);
+      assert.equal(childContext.includes("[Subagents]"), false);
+
+      const leaderContext = await sessionContext(cwd, rootSessionId, "resume");
+      assert.match(leaderContext, /\[Subagents\]\n- active subagent threads: 1/);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
