@@ -893,7 +893,7 @@ function parseRalphContinuePaneBinding(state: Record<string, unknown> | null): R
 }
 
 function ralphInputAuthorityCondition(binding: RalphContinuePaneBinding): string {
-  return `#{&&:#{==:#{pane_id},${binding.paneId}},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},${binding.panePid}},#{&&:#{==:#{session_name},${binding.sessionName}},#{&&:#{==:#{session_id},${binding.sessionId}},#{&&:#{==:#{window_id},${binding.windowId}},#{&&:#{==:#{${OMX_RALPH_PANE_OWNER_OPTION}},${binding.paneOwnerId}},#{&&:#{==:#{pane_current_command},${binding.paneCurrentCommand}},#{==:#{pane_start_command},${binding.paneStartCommand}}}}}}}}}`;
+  return `#{&&:#{==:#{pane_id},${binding.paneId}},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},${binding.panePid}},#{&&:#{==:#{session_name},${binding.sessionName}},#{&&:#{==:#{session_id},${binding.sessionId}},#{&&:#{==:#{window_id},${binding.windowId}},#{&&:#{==:#{${OMX_RALPH_PANE_OWNER_OPTION}},${binding.paneOwnerId}},#{&&:#{==:#{pane_current_command},${binding.paneCurrentCommand}},#{==:#{pane_start_command},${binding.paneStartCommand}}}}}}}}}}`;
 }
 
 async function emitRalphContinueSteer(binding: RalphContinuePaneBinding, message: string): Promise<void> {
@@ -2125,7 +2125,10 @@ async function pollFiles(): Promise<number> {
   return processedCount;
 }
 
-async function runLeaderNudgeTick(cycleScope?: CycleSessionScope): Promise<boolean> {
+async function runLeaderNudgeTick(
+  cycleScope?: CycleSessionScope,
+  preComputedRootDeepInterviewActive?: boolean,
+): Promise<boolean> {
   const startedIso = new Date().toISOString();
   const leaderOnly = safeString(process.env.OMX_TEAM_WORKER || '').trim() === '';
   const staleThresholdMs = resolveLeaderStalenessThresholdMs();
@@ -2158,12 +2161,17 @@ async function runLeaderNudgeTick(cycleScope?: CycleSessionScope): Promise<boole
   }
 
   try {
-    const preComputedLeaderStale = await isLeaderStale(stateDir, staleThresholdMs, Date.now());
+    const preComputedLeaderStale = await isLeaderStale(stateDir, staleThresholdMs, Date.now(), cycleScope?.scopedDirs);
     await maybeNudgeTeamLeader({
       cwd,
       stateDir,
       logsDir,
       preComputedLeaderStale,
+      ...(cycleScope ? {
+        preComputedSessionState: cycleScope.session,
+        preComputedScopedStateDirs: cycleScope.scopedDirs,
+      } : {}),
+      ...(typeof preComputedRootDeepInterviewActive === 'boolean' ? { preComputedRootDeepInterviewActive } : {}),
       preComputedWorkerPaneStatus: activeTeam.tmux_session
         ? {
           teamName: activeTeam.team_name,
@@ -2259,8 +2267,13 @@ async function runDispatchDrainTick(): Promise<boolean> {
   }
 }
 
-async function shouldSuppressInteractiveFallbackTicks(cycleScope?: CycleSessionScope): Promise<boolean> {
-  const [deepInterviewStateActive, deepInterviewInputLockActive] = await Promise.all([
+interface InteractiveFallbackGate {
+  suppressed: boolean;
+  rootDeepInterviewStateActive: boolean;
+}
+
+async function resolveInteractiveFallbackGate(cycleScope?: CycleSessionScope): Promise<InteractiveFallbackGate> {
+  const [rootDeepInterviewStateActive, deepInterviewInputLockActive] = await Promise.all([
     isDeepInterviewStateActive(stateDir, undefined),
     isDeepInterviewInputLockActive(
       stateDir,
@@ -2268,19 +2281,23 @@ async function shouldSuppressInteractiveFallbackTicks(cycleScope?: CycleSessionS
       cycleScope ? { candidateDirs: cycleScope.scopedDirs } : undefined,
     ),
   ]);
-  return deepInterviewStateActive || deepInterviewInputLockActive;
+  return {
+    suppressed: rootDeepInterviewStateActive || deepInterviewInputLockActive,
+    rootDeepInterviewStateActive,
+  };
 }
 
 async function pumpTeamControlPlaneTick(cycleScope?: CycleSessionScope): Promise<CycleActivitySummary> {
   const dispatchActive = await runDispatchDrainTick();
-  if (await shouldSuppressInteractiveFallbackTicks(cycleScope)) {
+  const interactiveGate = await resolveInteractiveFallbackGate(cycleScope);
+  if (interactiveGate.suppressed) {
     return {
       active: dispatchActive,
       reason: dispatchActive ? 'dispatch_drain' : 'deep_interview_locked',
       interactive_suppressed: true,
     };
   }
-  const leaderActive = await runLeaderNudgeTick(cycleScope);
+  const leaderActive = await runLeaderNudgeTick(cycleScope, interactiveGate.rootDeepInterviewStateActive);
   await runFallbackAutoNudgeTick(cycleScope);
   const autoNudgeActive = lastFallbackAutoNudge.last_reason === 'sent';
   if (dispatchActive) return { active: true, reason: 'dispatch_drain' };

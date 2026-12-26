@@ -2,6 +2,107 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.30.0] - 2026-12-26
+
+Minor release per owner directives 2026-12-16: adds status-aware CLI next steps for session-pointer conflicts, links the fixed evaluation corpus to static render evidence, prepends validated Slack mentions, keeps latest trace entries on tied timestamps, and reuses the deep-interview gate in active-team leader nudge.
+
+### Added
+
+- CLI launch, resume, detached-leader, and `omx auth` hotswap session-pointer aborts now print bounded status-aware next steps for stale-dead, live owner, non-runtime-owner, malformed, identity-indeterminate, foreign-cwd, and uncertain pointers while preserving pointer evidence; `stale-dead` is now surfaced as an unusable pointer status (#4973; #4966).
+
+### Fixed
+
+- Slack webhook notifications now prepend a validated configured mention (`<!here>`, `<!channel>`, `<!everyone>`, or `<@USER_ID>`) to the message text and ignore invalid mentions (#4971).
+- Trace-server `readLogFiles` now retains the latest entries when timestamps tie instead of dropping the newest tied entry (#4972).
+- The notify fallback watcher now reuses the deep-interview gate result computed in a cycle for the active-team leader nudge instead of re-reading the gate state, so a root deep-interview suppresses the leader nudge for that cycle (#4970; #4326).
+
+### Documentation
+
+- Progressive-guidance offline measurement now links each fixed evaluation corpus scenario to its fixture setup profile's production render, checking required invariants statically, mapping expected guidance layers to rendered layer bytes, and reporting static delivery totals in report schema version 6 with a RESULTS.md evidence table; L3 runtime and live metrics remain unobserved (#4969; #4524).
+
+### Contributors
+
+Thanks to Bellman and zhengqiuyang.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.6...v0.30.0
+
+## [0.29.6] - 2026-12-26
+
+Patch release per owner directives 2026-12-16: reports production-rendered progressive-guidance candidate layer budgets for every setup profile, reads worker status once per leader nudge cycle, and refreshes the progressive-guidance baseline revision without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- The notify hook leader nudge now derives all-workers-idle from the team progress snapshot instead of reading each worker's `status.json` separately, so each worker status is read once per idle active-team cycle (#4964; #4326).
+
+### Documentation
+
+- Progressive-guidance offline measurement now partitions each production `renderAgentsTemplate` output through the existing module parser and candidate layer assignment, reporting rendered L0/L1/L2/operator budgets, canonical deltas, and provisional range evidence for all eight setup profiles (report schema version 5); rendered L0 is inside 5–8 KB for six of eight profiles and rendered L0+L1 is inside 8–12 KB for all eight, while live trials remain unobserved (#4965; #4524).
+- Refreshed the progressive-guidance baseline revision in `RESULTS.md` to match the measured source after the legacy model-table migration change (#4963; #4578).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.5...v0.29.6
+
+## [0.29.5] - 2026-12-26
+
+Patch release per owner directives 2026-12-16: reports the offline candidate layer budget for progressive guidance, preserves legacy four-column model-table heading and role edits in recordless AGENTS.md files, and reuses the watcher cycle session scope for active-team leader nudge without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Refreshing recordless legacy four-column model-table-only AGENTS.md files now treats edited headings, separator rows, and role rows as local-edit conflicts instead of migrating them as stale generated content, while normalizing the legacy provider note and ignoring narrow placeholder tables (#4960; #4578; refs #4523).
+- The notify fallback watcher now reuses its cycle session scope for the active-team leader nudge, deep-interview gate, and HUD staleness check instead of re-reading `session.json` and rescoping state directories within an idle cycle (#4961; #4326).
+
+### Documentation
+
+- Progressive-guidance offline measurement now assigns every canonical template module to a proposed candidate layer, reports exact L0/L1/L2/operator byte totals and target estimates (report schema version 4), and records that neither provisional target is reachable by whole-module relocation alone (#4959; #4524).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.4...v0.29.5
+
+## [0.29.4] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: coordinates disposable runtime CODEX_HOME cleanup with managed Codex daemon shutdown and verified updater termination, pins the progressive-guidance evaluation corpus and records per-setup-profile static totals, accepts pane-id leader owners in HUD mutation authority, and preserves edited four-column legacy model-table headers without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Disposable runtime CODEX_HOME cleanup now stops the managed Codex app-server daemon with a home-scoped CODEX_HOME, terminates verified leftover daemon/updater processes under the runtime home release tree, and retries transient Windows removal errors (#4953; refs #4945).
+- HUD mutation authority now accepts canonical tmux pane IDs as leader owner IDs in addition to alphanumeric owner IDs (#4957; #4326).
+- Refreshing recordless legacy model-table-only AGENTS.md files now treats edited four-column model-table headers as local-edit conflicts instead of migrating them as stale content, while ignoring narrow placeholder model tables (#4956; #4578).
+
+### Documentation
+
+- Progressive-guidance offline measurement now validates a pinned fixed evaluation corpus fixture and records per-setup-profile static byte totals while keeping live trials unobserved (#4954; #4524).
+
+### Contributors
+
+Thanks to Bellman.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.3...v0.29.4
+
+## [0.29.3] - 2026-12-25
+
+Patch release per owner directives 2026-12-16: measures progressive-guidance worker instruction composition, reuses runtime authority probes in team dispatch, preserves edited legacy model-table headers, balances the Ralph pane authority format, counts mirrored session-search hits once, and keeps Windows runtime CODEX_HOME socket paths under SUN_LEN without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.
+
+### Fixed
+
+- Progressive-guidance static measurement now covers production single-workspace worker instruction composition and a duplicate-scope fixture (#4947; #4524).
+- Team dispatch in the notify fallback watcher now reuses the runtime authority result within an idle cycle instead of probing runtime authority files repeatedly (#4948; #4326).
+- Refreshing a recordless legacy model-table-only AGENTS.md now treats an edited model-table header as a local-edit conflict to preserve instead of migrating it as stale generated content (#4950; #4578).
+- The notify fallback watcher now emits a balanced Ralph pane authority tmux format expression (#4943; #4937).
+- Session search now counts mirrored event and response hits once before applying the result limit, pairing message content, ordered images, and message phase while preserving distinct attachments and repeated real messages (#4951).
+- Windows runtime CODEX_HOME selection now keeps the managed app-server control socket under the 108-byte SUN_LEN limit, falling back to short temporary runtime homes and reporting a clear error when no candidate fits (#4952; #4946).
+
+### Contributors
+
+Thanks to Bellman and wufei-png.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.2...v0.29.3
+
 ## [0.29.2] - 2026-12-25
 
 Patch release per owner directives 2026-12-16: refreshes the progressive-guidance baseline revisions and sources, hardens legacy AGENTS.md model-table merging, reduces notify watcher state reads, keeps session search snippets UTF-16 safe, withholds the active subagent summary from subagent children, settles tmux text before Hermes submit keys, and records the accepted composer boundary without adding a new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability.

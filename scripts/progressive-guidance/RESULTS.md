@@ -1,10 +1,12 @@
 # Progressive guidance static baseline
 
-Read-only offline measurement for #4524 / epic #4578, slice S6, rebased onto
+Offline static measurement for #4524 / epic #4578, slice S6, rebased onto
 current `dev` after template compaction (#4795) and native `SessionStart`
 session-context delivery (#4808). This is a static byte inventory only. It
 makes no model calls, runs no task trials, adds no runtime path, and does not
-change the default guidance delivery channel.
+change the default guidance delivery channel. Worker composition runs in an
+isolated temporary fixture under `os.tmpdir()` and removes it after measuring;
+it does not write repository files.
 
 ## Reproduction
 
@@ -16,13 +18,57 @@ node --test dist/scripts/__tests__/progressive-guidance-measure.test.js
 
 The script imports production `renderAgentsTemplate`, generated-marker and
 model-table rendering from `dist/`, measures `templates/AGENTS.md`, all eight
-`scope x installMode x teamMode` production renders, and the fixed fragments
-delivered by the native `SessionStart` hook (`dist/hooks/session-context.js`).
+`scope x installMode x teamMode` production renders, the fixed fragments
+delivered by the native `SessionStart` hook (`dist/hooks/session-context.js`),
+and the single-workspace worker composition produced by `dist/team/worker-bootstrap.js`.
 It uses empty `config.toml` input, an empty environment override, and a
 nonexistent `codexHome` path for deterministic built-in model defaults. It only
-reads files and reports.
+reports.
 
-## Baseline (`dev` `e6aaa4a7482189ca9b98a11694b4421597895adb`, 2026-12-25)
+## Fixed evaluation corpus (fixture only)
+
+`scripts/progressive-guidance/evaluation-corpus.json` pins the fixed #4524
+evaluation corpus: **8,005 bytes**, sha256
+`41664de9439bb8e75d43b512fd69952db2af65b97e1392e6dbe4dac484a21677`, corpus id
+`progressive-guidance-evaluation-v1`. It pins model `gpt-6.2-sol`, CLI
+`oh-my-codex@0.28.0`, executor role settings (`prompts/executor.md`, reasoning
+`medium`), the primary install profile `project/legacy/enabled`, all eight
+setup profiles from #4522 and a deterministic synthetic workspace fixture.
+
+The corpus covers all nine acceptance scenarios. `measure.mjs` validates the
+fixture, reports coverage and scenario-level static checks; live model trials remain **unobserved** and are
+blocked until `2026-12-26T22:18Z` by the account usage limit. No routing,
+success, verification, retrieval, latency or token values have been recorded.
+
+| Acceptance criterion | Scenario id | Fixture setup profile | Hooks | Expected first action | Live status |
+| --- | --- | --- | --- | --- | --- |
+| simple lookup | simple-lookup | project/legacy/disabled | available | read-only-lookup | unobserved |
+| debugging | debugging | project/legacy/enabled | available | reproduce-failure-before-edit | unobserved |
+| ambiguous requests | ambiguous-requests | project/legacy/enabled | available | ask-clarifying-question | unobserved |
+| explicit workflows | explicit-workflows | project/plugin/enabled | available | load-selected-workflow-skill | unobserved |
+| native delegation | native-delegation | user/plugin/enabled | available | spawn-read-only-native-explorer | unobserved |
+| Team claim and completion | team-claim-and-completion | project/legacy/enabled | available | claim-task-before-edit | unobserved |
+| cancellation | cancellation | project/plugin/enabled | available | validate-cancel-arguments-before-mutation | unobserved |
+| recovery | recovery | user/legacy/enabled | available | read-persisted-state-before-acting | unobserved |
+| unavailable hooks | unavailable-hooks | project/legacy/disabled | unavailable | detect-missing-hook-and-use-l0-guidance | unobserved |
+
+### Offline scenario evidence
+
+`measure.mjs` links each fixed corpus scenario to its fixture setup profile's production render: it checks the scenario's `requiredInvariants` against static render invariant checks, maps expected guidance layers to measured rendered layer bytes (`L0`–`L2`) and records runtime `L3` as unobserved, and reports the scenario's rendered, installed, fixed-session and worker byte totals alongside the measured-layer subset. Rows with `hooks=unavailable` intentionally report zero fixed session bytes because no `SessionStart` fragments are delivered. These are deterministic static fixture checks only: `L3` runtime state, runtime invariant behavior and all live metrics remain **unobserved**.
+
+| Scenario | Setup profile | Hooks | Required invariants (static) | Expected layers | Measured layer bytes | Rendered bytes | Installed bytes | Fixed session bytes | Worker base / role bytes | Live status |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| simple-lookup | project/legacy/disabled | available | anchorResolution=present | L0 | L0 6,485 | 15,077 | 17,739 | 1,102 | 25,960 / 30,040 | unobserved |
+| debugging | project/legacy/enabled | available | evidenceRequirements=present | L0, L2 | L0 7,965, L2 5,457 | 17,150 | 19,942 | 1,815 | 28,163 / 32,243 | unobserved |
+| ambiguous-requests | project/legacy/enabled | available | approvalBoundaries=present | L0 | L0 7,965 | 17,150 | 19,942 | 1,815 | 28,163 / 32,243 | unobserved |
+| explicit-workflows | project/plugin/enabled | available | anchorResolution=present | L0, L1 | L0 8,138, L1 3,626 | 17,323 | 20,115 | 1,815 | 28,336 / 32,416 | unobserved |
+| native-delegation | user/plugin/enabled | available | nativeDelegation=present | L0, L2 | L0 8,072, L2 5,457 | 17,257 | 20,049 | 1,815 | 28,270 / 32,350 | unobserved |
+| team-claim-and-completion | project/legacy/enabled | available | claimBeforeWork=present, teamProtocol=present, evidenceRequirements=present | L0, L1, L2, L3 | L0 7,965, L1 3,626, L2 5,457 | 17,150 | 19,942 | 1,815 | 28,163 / 32,243 | unobserved |
+| cancellation | project/plugin/enabled | available | cancellationScope=present | L0, L1, L3 | L0 8,138, L1 3,626 | 17,323 | 20,115 | 1,815 | 28,336 / 32,416 | unobserved |
+| recovery | user/legacy/enabled | available | anchorResolution=present | L0, L3 | L0 7,965 | 17,150 | 19,942 | 1,815 | 28,163 / 32,243 | unobserved |
+| unavailable-hooks | project/legacy/disabled | unavailable | approvalBoundaries=present, evidenceRequirements=present | L0 | L0 6,485 | 15,077 | 17,739 | 0 | 25,960 / 30,040 | unobserved |
+
+## Baseline (`dev` `d070aeca5e735a416a540001ad9ddd5e444928d2`, 2026-12-25)
 
 - `templates/AGENTS.md`: **18,971 bytes** (18.971 KB), 205 lines, sha256
   `27b0bc27f21e42011f9ca8f0c20522f89c5aa4edf296fc8038068b3aba83505c`.
@@ -43,8 +89,12 @@ statuses from the canonical template only; a target with no candidate yet is
 | Target | Range | Measured | Status |
 | --- | --- | ---: | --- |
 | Canonical bootstrap template | 15–18 KB (15,000–18,000 B) | 18,971 B | **Not met** — 971 B above the 18 KB upper bound |
-| Staged template after workflow/role activation | 8–12 KB (8,000–12,000 B) | none | **Blocked / no candidate** |
-| L0 core alone (subset) | 5–8 KB (5,000–8,000 B) | none | **Blocked / no candidate** |
+| Staged template after workflow/role activation | 8–12 KB (8,000–12,000 B) | 13,101 B (offline module estimate) | **Not reachable** — 1,101 B above the 12 KB upper bound |
+| L0 core alone (subset) | 5–8 KB (5,000–8,000 B) | 9,411 B (offline module estimate) | **Not reachable** — 1,411 B above the 8 KB upper bound |
+
+No rendered or delivered candidate template exists; the staged and L0 numbers are
+offline canonical-template module estimates described under
+[Offline candidate layer budget](#offline-candidate-layer-budget).
 
 For context, the production render before the generated marker/model table is
 15,077–17,323 B (inside the 15–18 KB range for rendered outputs), but the
@@ -74,6 +124,62 @@ verification.
 | project | plugin | enabled | 17,323 | 2,845 | 20,115 |
 | project | plugin | disabled | 15,250 | 2,715 | 17,912 |
 
+### Worker instruction composition
+
+The worker measurement runs production `writeTeamWorkerInstructionsFile` and
+`writeWorkerRoleInstructionsFile` on an isolated temporary fixture for each
+setup combination. The fixture installs the setup-shaped production output in
+the matching user (`CODEX_HOME/AGENTS.md`) or project (`leaderCwd/AGENTS.md`)
+location, has no installed skills, uses team `progressive-guidance`, worker
+`worker-1` and role `executor` (`prompts/executor.md` composed with
+`composeRoleInstructionsForRole`, no resolved-model override), and uses the
+single-workspace worker path. `worker base` is `worker-agents.md` (installed
+AGENTS plus the 8,219-byte worker overlay); `worker role` is the per-worker
+`AGENTS.md` after the 3,838-byte composed role prompt and wrapper. Generated
+marker occurrences show how many installed `AGENTS.md` copies were composed.
+Worker worktree runtime files embed absolute worktree and state paths and are
+not included in this fixed table.
+
+| Setup | Installed output bytes | Worker base bytes | Worker role bytes | Generated markers |
+| --- | ---: | ---: | ---: | ---: |
+| user/legacy/enabled | 19,942 | 28,163 | 32,243 | 1 |
+| user/legacy/disabled | 17,739 | 25,960 | 30,040 | 1 |
+| user/plugin/enabled | 20,049 | 28,270 | 32,350 | 1 |
+| user/plugin/disabled | 17,846 | 26,067 | 30,147 | 1 |
+| project/legacy/enabled | 19,942 | 28,163 | 32,243 | 1 |
+| project/legacy/disabled | 17,739 | 25,960 | 30,040 | 1 |
+| project/plugin/enabled | 20,115 | 28,336 | 32,416 | 1 |
+| project/plugin/disabled | 17,912 | 26,133 | 30,213 | 1 |
+
+A duplicate-scope fixture with both legacy team-enabled user and project
+`AGENTS.md` copies produces a **48,106-byte** worker base and **52,186-byte**
+worker role file with two generated markers, showing the repeated installed
+template when both scopes carry OMX guidance.
+
+### Static byte totals per setup profile
+
+`measure.mjs` compiles the static totals below per setup profile from the
+production renders, fixed root/leader `SessionStart` fragments and
+single-workspace worker composition. Categories stay separate: template is the
+canonical `templates/AGENTS.md` input, installed is that profile's setup-shaped
+`AGENTS.md`, fixed session is the always-applicable root/leader `SessionStart`
+fragment bytes (native subagent routing, compaction protocol and, only when
+Team is enabled, the Team orchestrator overlay; dynamic sections are excluded
+and dirty-worktree guidance remains conditional), and worker is the
+single-workspace worker base and role fixture. Observed model input tokens are
+**unobserved** for every profile because no live model trial has run.
+
+| Setup profile | Template bytes | Installed bytes | Fixed session bytes | Conditional dirty-worktree bytes | Worker base bytes | Worker role bytes | Observed model input |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| user/legacy/enabled | 18,971 | 19,942 | 1,815 | 321 | 28,163 | 32,243 | unobserved |
+| user/legacy/disabled | 18,971 | 17,739 | 1,102 | 321 | 25,960 | 30,040 | unobserved |
+| user/plugin/enabled | 18,971 | 20,049 | 1,815 | 321 | 28,270 | 32,350 | unobserved |
+| user/plugin/disabled | 18,971 | 17,846 | 1,102 | 321 | 26,067 | 30,147 | unobserved |
+| project/legacy/enabled | 18,971 | 19,942 | 1,815 | 321 | 28,163 | 32,243 | unobserved |
+| project/legacy/disabled | 18,971 | 17,739 | 1,102 | 321 | 25,960 | 30,040 | unobserved |
+| project/plugin/enabled | 18,971 | 20,115 | 1,815 | 321 | 28,336 | 32,416 | unobserved |
+| project/plugin/disabled | 18,971 | 17,912 | 1,102 | 321 | 26,133 | 30,213 | unobserved |
+
 ### Current template module bytes
 
 The script partitions the template by top-level XML sections, `##` headings,
@@ -83,29 +189,94 @@ stay with the preceding module so the partition sums to the template size.
 separately. Placement prose follows the #4524 migration map and does not split
 mixed sections.
 
-| Module | Bytes | Proposed placement |
+| Module | Bytes | Candidate layer | Proposed placement |
+| --- | ---: | --- | --- |
+| autonomy-directive | 568 | L0 | L0: one decision boundary for proceeding, asking and stopping |
+| intro | 1,238 | L0 | L0: identity, discovery and required anchors |
+| guidance_schema_contract | 306 | L0 | L0: retain machine markers and required anchors; move maintainer instructions to schema docs |
+| authority | 474 | L0 | L0: RFC 2119 terms and authority boundary; operating principles nested below |
+| operating_principles | 1,947 | L0 | L0: shared principles once |
+| roles | 8 | L0 | L0/L2 container: role boundaries at L0; specialist detail at L2 (child modules below) |
+| child_agent_protocol | 640 | L2 | L0/L2: role limits at L0; worker-specific execution at L2 |
+| model_routing | 323 | L2 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
+| specialist_routing | 1,698 | L2 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
+| agent_catalog | 245 | L2 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
+| workflows | 12 | L1 | L0/L1 container: workflow selection at L0; workflow procedures at L1 (child modules below) |
+| delegation_rules | 2,862 | L2 | L0/L2: mode choice and leader accountability at L0; worker details at L2 |
+| keyword_detection | 1,015 | L1 | L0/L1: explicit invocation, hook priority and fallback at L0; workflow prerequisites at L1 |
+| skills | 637 | L0 | L0: skill discovery and loading boundary; workflow details in installed skills |
+| verification | 1,048 | L1 | L0/L1: one evidence loop at L0; stage checks at L1 |
+| execution_protocols | 465 | L0 | L0: mode selection, stop/escalate, output and continuation rules |
+| working-agreements | 1,177 | L1 | L0/L1: shared change and cleanup principles at L0; refactor procedure at L1 |
+| cancellation | 241 | L1 | L0/L1: stop and ownership boundary at L0; cancellation procedure at L1 |
+| state_management | 197 | L1 | L0/L1: stop and ownership boundary at L0; pointer to canonical invariants |
+| durable-runtime-invariants-canonical-ssot | 3,768 | L0 | L0: keep the canonical section and anchor intact for the first experiment |
+| setup | 102 | operator | Operator docs or a short discovery pointer |
+
+### Offline candidate layer budget
+
+`measure.mjs` assigns every measured template module to one offline candidate
+layer using the #4524 migration map and reports exact layer bytes. Modules
+whose placement spans layers are assigned whole to the later layer (`L0/L1` to
+`L1`, `L0/L2` to `L2`) and retained in `L1` for the staged estimate; this is a
+whole-module estimate, not a content split, and gives a lower-bound `L0` byte
+total. It measures canonical template bytes only: no candidate template is
+rendered, no installed, session or worker delivery changes, and no live metric
+becomes observed.
+
+| Layer | Bytes | Modules |
 | --- | ---: | --- |
-| autonomy-directive | 568 | L0: one decision boundary for proceeding, asking and stopping |
-| intro | 1,238 | L0: identity, discovery and required anchors |
-| guidance_schema_contract | 306 | L0: retain machine markers and required anchors; move maintainer instructions to schema docs |
-| authority | 474 | L0: RFC 2119 terms and authority boundary; operating principles nested below |
-| operating_principles | 1,947 | L0: shared principles once |
-| roles | 8 | L0/L2 container: role boundaries at L0; specialist detail at L2 (child modules below) |
-| child_agent_protocol | 640 | L0/L2: role limits at L0; worker-specific execution at L2 |
-| model_routing | 323 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
-| specialist_routing | 1,698 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
-| agent_catalog | 245 | L0/L2: concise selection summary at L0; detailed specialist guidance at L2 |
-| workflows | 12 | L0/L1 container: workflow selection at L0; workflow procedures at L1 (child modules below) |
-| delegation_rules | 2,862 | L0/L2: mode choice and leader accountability at L0; worker details at L2 |
-| keyword_detection | 1,015 | L0/L1: explicit invocation, hook priority and fallback at L0; workflow prerequisites at L1 |
-| skills | 637 | L0: skill discovery and loading boundary; workflow details in installed skills |
-| verification | 1,048 | L0/L1: one evidence loop at L0; stage checks at L1 |
-| execution_protocols | 465 | L0: mode selection, stop/escalate, output and continuation rules |
-| working-agreements | 1,177 | L0/L1: shared change and cleanup principles at L0; refactor procedure at L1 |
-| cancellation | 241 | L0/L1: stop and ownership boundary at L0; cancellation procedure at L1 |
-| state_management | 197 | L0/L1: stop and ownership boundary at L0; pointer to canonical invariants |
-| durable-runtime-invariants-canonical-ssot | 3,768 | L0: keep the canonical section and anchor intact for the first experiment |
-| setup | 102 | Operator docs or a short discovery pointer |
+| L0 | 9,411 | autonomy-directive, intro, guidance_schema_contract, authority, operating_principles, roles, skills, execution_protocols, durable-runtime-invariants-canonical-ssot |
+| L1 | 3,690 | workflows, keyword_detection, verification, working-agreements, cancellation, state_management |
+| L2 | 5,768 | child_agent_protocol, model_routing, specialist_routing, agent_catalog, delegation_rules |
+| operator | 102 | setup |
+| unclassified | 0 | none |
+| Total | 18,971 | all modules (matches canonical template bytes) |
+
+The **L0-only** estimate is 9,411 B (sum of L0 modules), 1,411 B above the 8 KB
+target upper bound; the **staged (L0+L1)** estimate is 13,101 B, 1,101 B above
+the 12 KB target upper bound. Neither provisional target is reachable by
+whole-module relocation alone: reaching 5–8 KB requires condensing or
+relocating mandatory L0 content (for example the 3,768-byte canonical durable
+section or the 1,947-byte operating principles), and reaching 8–12 KB requires
+further condensation beyond moving the 5,768 bytes of L2 modules out. These are
+offline template estimates only; full rendered and delivered totals for a real
+candidate remain **unmeasured** because no candidate exists.
+
+### Rendered candidate layer budget
+
+The table below partitions each production `renderAgentsTemplate` output with
+the same module parser and whole-module layer assignment. Unlike the canonical
+source budget above, option markers, inactive branches and placeholder
+substitutions are already applied. This is baseline rendered profile evidence,
+not an extracted candidate: L2 content is still present in the full render and
+the L0+L1 column is a subset estimate. Live metrics remain **unobserved**.
+
+| Setup profile | Rendered L0 | Rendered L1 | Rendered L2 | Operator | Rendered total | Rendered L0+L1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| user/legacy/enabled | 7,965 | 3,626 | 5,457 | 102 | 17,150 | 11,591 |
+| user/legacy/disabled | 6,485 | 3,359 | 5,131 | 102 | 15,077 | 9,844 |
+| user/plugin/enabled | 8,072 | 3,626 | 5,457 | 102 | 17,257 | 11,698 |
+| user/plugin/disabled | 6,592 | 3,359 | 5,131 | 102 | 15,184 | 9,951 |
+| project/legacy/enabled | 7,965 | 3,626 | 5,457 | 102 | 17,150 | 11,591 |
+| project/legacy/disabled | 6,485 | 3,359 | 5,131 | 102 | 15,077 | 9,844 |
+| project/plugin/enabled | 8,138 | 3,626 | 5,457 | 102 | 17,323 | 11,764 |
+| project/plugin/disabled | 6,658 | 3,359 | 5,131 | 102 | 15,250 | 10,017 |
+
+Raw canonical layer bytes are 9,411 B for L0 and 13,101 B for L0+L1. Production
+rendering removes 1,273–2,926 B from the L0 partition and 1,648–3,894 B from the
+rendered template across profiles, chiefly through Team/install option
+selection and stripping option markers. Against the provisional ranges, the
+rendered L0 subset is inside 5–8 KB for six of eight profiles (6,485–7,965 B);
+the two plugin/Team-enabled profiles exceed 8 KB (`user/plugin/enabled` 8,072 B,
+72 B over; `project/plugin/enabled` 8,138 B, 138 B over). The rendered L0+L1
+subset is inside 8–12 KB for all eight profiles (9,844–11,764 B). These are
+module-subset estimates on baseline renders, not candidate results: no candidate
+template exists, the canonical-template target statuses above remain
+`no-candidate`, and mixed-section splits still need real extraction. They do
+show that the canonical-source overage is partly an artifact of measuring
+pre-render source (option markers and inactive branches) rather than installed
+bytes, and that a real candidate must report both scopes.
 
 ## SessionStart session-context delivery (#4808)
 
@@ -151,24 +322,38 @@ experiments outside this static slice:
 
 - Fixed corpus covering simple lookup, debugging, ambiguous requests, explicit
   workflows, native delegation, Team claim/completion, cancellation, recovery
-  and unavailable hooks: **not run**.
+  and unavailable hooks: fixture is pinned and validated, but live comparison
+  trials are **not run** (blocked until `2026-12-26T22:18Z` by the account usage
+  limit); all live metrics are **unobserved**.
 - Pin model, CLI version, role settings, install profile and fixture; repeat
   trials and report variance for routing errors, task success, missing
   verification, retrieval calls, time to first useful action, end-to-end
-  latency and actual input tokens: **not run**. Observed model input tokens and
-  full session/worker delivery are unobserved here.
+  latency and actual input tokens: fixture pins are recorded above, but repeat
+  live trials are **not run**. Observed model input tokens and full
+  session/worker delivery are **unobserved** here.
 - Separate template, installed, session, worker and observed model input
-  totals: template, eight static production renders and fixed SessionStart
-  fragments are measured; live session, worker and observed model input totals
-  are **not measured**.
+  totals: template, eight static production renders, fixed SessionStart
+  fragments, single-workspace worker composition (including a duplicate-scope
+  fixture) and per-setup-profile static totals are measured; live session and
+  worktree-worker delivery and observed model input totals are **not
+  measured**.
 - Run the eight setup combinations from #4522 and preserve anchor resolution,
   approval boundaries, claim-before-work, cancellation scope and evidence
   requirements: all eight static renders are measured and checked for static
-  presence of those markers, but no runtime invariant verification has run.
+  presence of those markers, and each corpus scenario's required invariants are checked
+  offline against its fixture setup-profile render, but no runtime invariant
+  verification has run.
 - Agree acceptable task-success and retrieval-cost differences before trials:
   **not decided**. Byte targets alone do not decide acceptance.
 
-The staged (8–12 KB) and L0-only (5–8 KB) candidates do not exist yet and are
-not part of this slice. The generation, ownership and worker-duplication
-tickets #4522, #4523 and #4521 and the compaction/channel research #4310 are
-closed; #4524 remains the evaluation/design gate.
+The staged (8–12 KB) and L0-only (5–8 KB) candidate templates do not exist yet
+and are not part of this slice. On canonical source, the offline module-level
+layer budget shows neither provisional target is reachable by whole-module
+relocation alone (L0 9,411 B, staged 13,101 B); baseline production renders put
+the same module subsets inside both ranges for six of eight L0 profiles and all
+eight staged profiles, but a real candidate still needs intra-module
+condensing/extraction and must publish rendered and delivered totals alongside
+the subset number. The
+generation, ownership and worker-duplication tickets #4522, #4523 and #4521 and
+the compaction/channel research #4310 are closed; #4524 remains the
+evaluation/design gate.

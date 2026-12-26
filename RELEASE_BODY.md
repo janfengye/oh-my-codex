@@ -1,31 +1,29 @@
-# oh-my-codex v0.29.2
+# oh-my-codex v0.30.0
 
-Original target date: 2026-12-25
+Original target date: 2026-12-26
 
 ## Highlights
 
-- **Guidance baseline refreshed:** progressive-guidance baseline revisions and measured-source assertions now track the latest measured sources and Team-worker delivery changes (#4930, #4932, #4939; #4524, #4863).
-- **Legacy AGENTS.md model-table merges hardened:** merging legacy AGENTS.md now preserves deleted legacy model-table row edits and detects legacy model-table use-case edits instead of overwriting or missing them (#4933, #4941; #4578).
-- **Notify watcher idle-cycle work reduced:** the notify fallback watcher now reuses the interactive gate result within a cycle and reads `session.json` once per idle cycle (#4934, #4942; #4326).
-- **Queue-first busy worker-stop nudges:** queue-first busy worker-stop handling now sends a queue-first leader nudge when a Codex worker stops (#4935; #4330).
-- **Session search snippets stay UTF-16 safe:** session search snippets now walk context by code point so emoji and other surrogate-pair characters stay intact (#4936).
-- **Leader-only subagent summary:** session-context native hooks now withhold the active subagent summary from subagent children so the `[Subagents]` marker stays leader-only (#4940; #4863).
-- **Hermes tmux submit settling:** the Hermes bridge now waits for tmux text to settle before sending submit keys (#4944).
+- **Status-aware CLI next steps for session-pointer conflicts:** launch, resume, detached-leader abort, and `omx auth` hotswap paths now print bounded next-step guidance tailored to the observed session-pointer status (`stale-dead`, live owner, `non-runtime-owner`, `malformed`, `identity-indeterminate`, `foreign-cwd`, and uncertain pointers), preserving pointer and forensic bytes while guiding inspection and recovery; `stale-dead` is now carried as an unusable pointer status into abort classification (#4973; #4966).
+- **Evaluation corpus linked to static render evidence:** progressive-guidance offline measurement (`schemaVersion` 6) now links every fixed evaluation corpus scenario to its fixture setup profile's production render, checking required invariants statically, mapping expected guidance layers to measured rendered layer bytes, recording rendered/installed/fixed-session/worker byte totals, and documenting the results in `scripts/progressive-guidance/RESULTS.md`; L3 runtime state and all live metrics remain unobserved (#4969; #4524).
+- **Slack webhook mentions delivered:** configured Slack mentions (`<!here>`, `<!channel>`, `<!everyone>`, `<@USER_ID>`) are now validated and prepended to the webhook message text, while invalid mentions are ignored (#4971).
+- **Tied trace timestamps retain the newest entries:** trace-server `readLogFiles` now keeps the latest entries when timestamps tie instead of discarding the newly read tied entry (#4972).
+- **Active-team leader nudge reuses the cycle deep-interview gate:** the notify fallback watcher passes the already computed root deep-interview gate result into the active-team leader nudge so it no longer re-reads `deep-interview-state.json` within the same cycle (#4970; #4326).
 
 ## Versioning
 
-Patch bump from `0.29.1` to `0.29.2` per owner directives (decide version from actual change content, not conventional-commit prefix). Included PRs: #4930, #4932, #4933, #4934, #4935, #4936, #4938, #4939, #4940, #4941, #4942, #4944. All twelve are fixes, tests, or documentation with no new user-facing capability, configuration source, CLI surface, file/section, data source, or workflow capability, so this is a patch release.
+Minor bump from `0.29.6` to `0.30.0` per owner directives 2026-12-16 (decide version from actual change content, not the conventional-commit prefix). Included PRs: #4969, #4970, #4971, #4972, #4973. #4973 adds a new user-facing CLI capability: status-aware next-step guidance for session-pointer conflicts on CLI launch, resume, detached-leader abort, and `omx auth` hotswap paths. #4969 extends internal offline measurement reporting and documentation (`schemaVersion` 6) with no new user-facing runtime capability, configuration source, CLI surface, or workflow capability; #4970, #4971, and #4972 are fixes. Because #4973 adds a user-facing feature since the last minor `v0.29.0`, this is a minor release rather than another patch.
 
 ## Compatibility
 
-No breaking changes to existing configuration schemas, hooks, CLI commands, or runtime delivery behavior. Legacy AGENTS.md merge conflicts may now preserve deleted model-table rows and surface legacy model-table use-case edits, session search snippets no longer split surrogate pairs, subagent children no longer receive the leader-only `[Subagents]` marker, and Hermes tmux submit keys wait for text to settle.
+No breaking changes to existing configuration schemas, hooks, or CLI command syntax. Session-pointer failures now emit additional status-aware guidance on stderr without deleting or modifying pointer state. Slack webhook notifications configured with a valid mention now prepend it to the message text. Trace-server logging retains additional tied-timestamp entries. The progressive-guidance measurement report schema advances to version 6 for internal offline tooling.
 
 ## Verification
 
-`release/v0.29.2` carries `dev` `c1664b94a6e87d2d3b6755e3b1515940daa7fd18` (PRs #4930, #4932, #4933, #4934, #4935, #4936, #4938, #4939, #4940, #4941, #4942, #4944) merged on top of `main` `a31b03319115c4b044f25d44d231b62e108efe4a` (v0.29.1). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.29.2`, and `RELEASE_BODY.md` carries the v0.29.2 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.29.2.md`.
+`release/v0.30.0` carries `dev` `a504db8352ddc6830dc98c7ab01a66c963017917` (PRs #4969, #4970, #4971, #4972, #4973) merged on top of `main` `7f1fe962499c16c20c0adc2a11d19775505bb20e` (v0.29.6). Version sync is checked with `node dist/scripts/check-version-sync.js --tag v0.30.0`, and `RELEASE_BODY.md` carries the v0.30.0 heading validated by `generate-release-body`. Release checks and publication are verified separately by the release workflow; see `docs/qa/release-readiness-0.30.0.md`.
 
 ## Contributors
 
-Thanks to Bellman and Oscar.
+Thanks to Bellman and zhengqiuyang.
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.1...v0.29.2
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.29.6...v0.30.0
