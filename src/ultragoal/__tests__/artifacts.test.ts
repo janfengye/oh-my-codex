@@ -42,6 +42,52 @@ async function withTempRepo<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   }
 }
 
+type ScheduledTask = { promise: Promise<void>; cancel: () => void };
+
+function scheduleDelayedAction(delayMs: number, action: () => void | Promise<void>): ScheduledTask {
+  let timer: NodeJS.Timeout | undefined;
+  let settled = false;
+  let resolveTask!: () => void;
+  let rejectTask!: (error: unknown) => void;
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveTask = resolve;
+    rejectTask = reject;
+  });
+  // Callers always await the task before restoring test state; mark rejections
+  // handled so a failure before that await cannot surface as an unhandled rejection.
+  void promise.catch(() => undefined);
+  const succeed = (): void => {
+    if (settled) return;
+    settled = true;
+    resolveTask();
+  };
+  const fail = (error: unknown): void => {
+    if (settled) return;
+    settled = true;
+    rejectTask(error);
+  };
+  timer = setTimeout(() => {
+    timer = undefined;
+    void Promise.resolve().then(action).then(succeed, fail);
+  }, delayMs);
+  return {
+    promise,
+    cancel: () => {
+      if (timer === undefined) return;
+      clearTimeout(timer);
+      timer = undefined;
+      succeed();
+    },
+  };
+}
+
+async function awaitScheduledTasks(tasks: ScheduledTask[]): Promise<void> {
+  for (const task of tasks) task.cancel();
+  const results = await Promise.allSettled(tasks.map((task) => task.promise));
+  const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (failure) throw failure.reason;
+}
+
 function cleanQualityGate(): object {
   return {
     aiSlopCleaner: { status: 'passed', evidence: 'ai-slop-cleaner ran on changed files' },
@@ -761,6 +807,78 @@ describe('ultragoal artifacts', () => {
 
       const ledger = await readFile(join(cwd, '.omx/ultragoal/ledger.jsonl'), 'utf-8');
       assert.match(ledger, /"event":"goal_added"/);
+    });
+  });
+
+  it('threads tokenBudget through createUltragoalPlan and per-story addUltragoalGoal', async () => {
+    await withTempRepo(async (cwd) => {
+      const created = await createUltragoalPlan(cwd, {
+        brief: 'budgeted per-story plan',
+        codexGoalMode: 'per_story',
+        goals: [{ title: 'Build', objective: 'Build the package.' }],
+        tokenBudget: 6400,
+      });
+      assert.equal(created.goals[0]?.tokenBudget, 6400);
+
+      const added = await addUltragoalGoal(cwd, {
+        title: 'Test',
+        objective: 'Run the tests.',
+        tokenBudget: 3200,
+      });
+      assert.equal(added.plan.goals[0]?.tokenBudget, 6400);
+      assert.equal(added.goal.tokenBudget, 3200);
+
+      const reloaded = await readUltragoalPlan(cwd);
+      assert.deepEqual(reloaded.goals.map((goal) => goal.tokenBudget), [6400, 3200]);
+      const next = await startNextUltragoal(cwd);
+      const instruction = buildCodexGoalInstruction(next.goal!, next.plan);
+      assert.match(instruction, /"token_budget": 6400/);
+    });
+  });
+
+  it('stores one aggregate plan tokenBudget and rejects add-goal budgets or ambiguous per-story plans', async () => {
+    await withTempRepo(async (cwd) => {
+      const created = await createUltragoalPlan(cwd, {
+        brief: '- First milestone\n- Second milestone',
+        tokenBudget: 9000,
+      });
+      assert.equal(created.tokenBudget, 9000);
+      assert.equal(created.goals.length, 2);
+      assert.equal(created.goals.every((goal) => goal.tokenBudget === undefined), true);
+
+      const next = await startNextUltragoal(cwd);
+      const instruction = buildCodexGoalInstruction(next.goal!, next.plan);
+      assert.equal((instruction.match(/token_budget/g) ?? []).length, 1);
+      assert.match(instruction, /"token_budget": 9000/);
+
+      const before = await readFile(join(cwd, '.omx/ultragoal/goals.json'), 'utf-8');
+      await assert.rejects(
+        () => addUltragoalGoal(cwd, { title: 'Later', objective: 'Later work.', tokenBudget: 100 }),
+        /aggregate ultragoal plan/,
+      );
+      assert.equal(await readFile(join(cwd, '.omx/ultragoal/goals.json'), 'utf-8'), before);
+    });
+
+    await withTempRepo(async (cwd) => {
+      await assert.rejects(
+        () => createUltragoalPlan(cwd, {
+          brief: '- First milestone\n- Second milestone',
+          codexGoalMode: 'per_story',
+          tokenBudget: 100,
+        }),
+        /per-story plan with 2 stories.*individually/,
+      );
+      assert.equal(existsSync(join(cwd, '.omx/ultragoal/goals.json')), false);
+    });
+
+    await withTempRepo(async (cwd) => {
+      for (const tokenBudget of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+        await assert.rejects(
+          () => createUltragoalPlan(cwd, { brief: '- First milestone', tokenBudget }),
+          /tokenBudget must be a positive safe integer/,
+        );
+      }
+      assert.equal(existsSync(join(cwd, '.omx/ultragoal/goals.json')), false);
     });
   });
 
@@ -2132,6 +2250,28 @@ describe('ultragoal artifacts', () => {
     });
   });
 
+  for (const kind of ['split_subgoal', 'mark_blocked_superseded'] as const) {
+    it(`${kind} keeps child budgets out of the aggregate create_goal payload`, async () => {
+      await withTempRepo(async (cwd) => {
+        const plan = await createUltragoalPlan(cwd, { brief: '- Parent' });
+        const result = await steerUltragoal(cwd, {
+          kind, source: 'finding', targetGoalId: plan.goals[0].id,
+          evidence: 'Two independent steps.', rationale: 'Track their budgets separately.',
+          childGoals: [
+            { title: 'Build', objective: 'Build the package.', tokenBudget: 1 },
+            { title: 'Test', objective: 'Run the tests.', tokenBudget: Number.MAX_SAFE_INTEGER },
+          ],
+        });
+        assert.equal(result.accepted, true);
+        const next = await startNextUltragoal(cwd);
+        assert.deepEqual(next.plan.goals.slice(1).map(goal => goal.tokenBudget), [1, Number.MAX_SAFE_INTEGER]);
+        const instruction = buildCodexGoalInstruction(next.goal!, next.plan);
+        const payload = instruction.split('create_goal payload:\n')[1].split('\n\n')[0];
+        assert.deepEqual(JSON.parse(payload), { objective: plan.codexObjective });
+      });
+    });
+  }
+
   it('rejects weakening steering and records rejected audit evidence', async () => {
     await withTempRepo(async (cwd) => {
       const plan = await createUltragoalPlan(cwd, {
@@ -3170,8 +3310,12 @@ describe('ultragoal artifacts', () => {
 
         process.env.OMX_SESSION_ID = 'sess-compat';
         await writeFile(lockPath, 'held');
-        setTimeout(() => { void rm(lockPath, { force: true }); }, 25);
-        await addUltragoalGoal(cwd, { title: 'Stable compatibility authority', objective: 'Mutation proceeds.' });
+        const stableCompatRelease = scheduleDelayedAction(25, () => rm(lockPath, { force: true }));
+        try {
+          await addUltragoalGoal(cwd, { title: 'Stable compatibility authority', objective: 'Mutation proceeds.' });
+        } finally {
+          await awaitScheduledTasks([stableCompatRelease]);
+        }
 
         await writeFile(pointerPath, pointer('sess-compat'));
         await addUltragoalGoal(cwd, { title: 'Stable resolved authority', objective: 'Mutation proceeds.' });
@@ -3186,14 +3330,27 @@ describe('ultragoal artifacts', () => {
           const beforeGoals = await readFile(goalsPath, 'utf-8');
           const beforeLedger = await readFile(ledgerPath, 'utf-8');
           await writeFile(lockPath, 'held');
-          setTimeout(() => { void change(); }, 20);
-          setTimeout(() => { void rm(lockPath, { force: true }); }, 45);
-          await assert.rejects(
-            () => addUltragoalGoal(cwd, { title: kind, objective: 'Must not persist.' }),
-            UltragoalError,
+          const mutation = addUltragoalGoal(cwd, { title: kind, objective: 'Must not persist.' });
+          const rejection = assert.rejects(
+            mutation,
+            (error: unknown) => {
+              assert.ok(error instanceof UltragoalError);
+              assert.match(String(error), /drift while waiting for the mutation lock/);
+              return true;
+            },
           );
-          assert.equal(await readFile(goalsPath, 'utf-8'), beforeGoals);
-          assert.equal(await readFile(ledgerPath, 'utf-8'), beforeLedger);
+          // The mutation has already entered its pre-lock authority check; give
+          // it time to block on the held lock before changing authority, and keep
+          // every scheduled callback tracked so env changes cannot outlive it.
+          const authorityChange = scheduleDelayedAction(50, change);
+          const lockRelease = scheduleDelayedAction(100, () => rm(lockPath, { force: true }));
+          try {
+            await rejection;
+            assert.equal(await readFile(goalsPath, 'utf-8'), beforeGoals);
+            assert.equal(await readFile(ledgerPath, 'utf-8'), beforeLedger);
+          } finally {
+            await awaitScheduledTasks([authorityChange, lockRelease]);
+          }
         }
       } finally {
         await rm(lockPath, { force: true });
