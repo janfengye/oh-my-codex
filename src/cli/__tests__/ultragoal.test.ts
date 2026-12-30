@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   LEADER_CONDUCTOR_BLOCK,
+  LEADER_CONDUCTOR_COMPLETE_GUIDANCE,
   NATIVE_SUBAGENT_SUPPORT_BLOCKER_FILE,
   buildRoleRoutingUnavailableGuidance,
   buildUnsupportedNativeSubagentGuidance,
@@ -327,6 +328,7 @@ describe('cli/ultragoal', () => {
 
       const defaultGuidance = await capture(() => ultragoalCommand(['complete-goals']));
       assert.equal(defaultGuidance.stdout.join('\n').includes(LEADER_CONDUCTOR_BLOCK), true);
+      assert.equal(defaultGuidance.stdout.join('\n').includes(LEADER_CONDUCTOR_COMPLETE_GUIDANCE), true);
 
       const stateDir = join(cwd, '.omx/state');
       const unsupportedEvidence = {
@@ -344,7 +346,8 @@ describe('cli/ultragoal', () => {
       const unsupportedGuidance = await capture(() => ultragoalCommand(['complete-goals']));
       const unsupportedOutput = unsupportedGuidance.stdout.join('\n');
       assert.equal(unsupportedOutput.includes(buildUnsupportedNativeSubagentGuidance(unsupportedEvidence)), true);
-      assert.equal(unsupportedOutput.includes(LEADER_CONDUCTOR_BLOCK), false);
+      assert.equal(unsupportedOutput.includes(LEADER_CONDUCTOR_BLOCK), true);
+      assert.equal(unsupportedOutput.includes(LEADER_CONDUCTOR_COMPLETE_GUIDANCE), true);
 
       await rm(join(stateDir, NATIVE_SUBAGENT_SUPPORT_BLOCKER_FILE));
       const sessionId = 'sess-ultragoal-role-routing';
@@ -373,7 +376,8 @@ describe('cli/ultragoal', () => {
         const roleRoutingGuidance = await capture(() => ultragoalCommand(['complete-goals']));
         const roleRoutingOutput = roleRoutingGuidance.stdout.join('\n');
         assert.equal(roleRoutingOutput.includes(buildRoleRoutingUnavailableGuidance(expectedRoleRoutingSupport)), true);
-        assert.equal(roleRoutingOutput.includes(LEADER_CONDUCTOR_BLOCK), false);
+        assert.equal(roleRoutingOutput.includes(LEADER_CONDUCTOR_BLOCK), true);
+        assert.equal(roleRoutingOutput.includes(LEADER_CONDUCTOR_COMPLETE_GUIDANCE), true);
         assert.equal(roleRoutingOutput.includes(buildUnsupportedNativeSubagentGuidance(unsupportedEvidence)), false);
         assert.match(roleRoutingOutput, /When adapted Ralplan authority is requested, run `omx ralplan preflight --json` and stop on `unsupported_documented_leader_proof`/);
         assert.match(roleRoutingOutput, /Ordinary native sessions and ordinary work remain under their own workflow gates/);
@@ -1252,28 +1256,41 @@ describe('cli/ultragoal', () => {
     });
   });
 
-  it('rejects null get_goal snapshots for completion without mutating OMX progress', async () => {
+  it('keeps final work open on repeated null readbacks without recommending replacement', async () => {
     await withCwd(async (cwd) => {
       await capture(() => ultragoalCommand(['create-goals', '--brief', '- First milestone']));
       await capture(() => ultragoalCommand(['complete-goals']));
-
-      const rejected = await capture(() => ultragoalCommand([
-        'checkpoint',
-        '--goal-id', 'G001-first-milestone',
-        '--status', 'complete',
-        '--evidence', 'tests passed',
-        '--codex-goal-json', '{"goal":null}',
-        '--json',
-      ]));
-
-      assert.equal(rejected.exitCode, 1);
-      assert.match(rejected.stderr.join('\n'), /no active goal\/null/);
-      assert.match(rejected.stderr.join('\n'), /call create_goal/);
-      assert.match(rejected.stderr.join('\n'), /do not mark complete from OMX state alone/);
-
-      const plan = JSON.parse(await readFile(join(cwd, '.omx/ultragoal/goals.json'), 'utf-8')) as { activeGoalId?: string; goals: Array<{ status: string }> };
+      const readState = () => Promise.all(['goals.json', 'ledger.jsonl'].map(file =>
+        readFile(join(cwd, '.omx/ultragoal', file), 'utf-8')));
+      const before = await readState();
+      const plan = JSON.parse(before[0]);
       assert.equal(plan.activeGoalId, 'G001-first-milestone');
       assert.equal(plan.goals[0].status, 'in_progress');
+      const empty = { goal: null };
+      const stale = JSON.stringify({ goal: { objective: plan.codexObjective, status: 'complete' } });
+      for (const input of [empty, { structuredContent: empty, content: stale }, { content: JSON.stringify(empty) }]) {
+        const rejected = await capture(() => ultragoalCommand([
+          'checkpoint', '--goal-id', plan.activeGoalId, '--status', 'complete',
+          '--evidence', 'tests passed', '--strict', '--quality-gate-json', cleanQualityGate(),
+          '--codex-goal-json', JSON.stringify(input), '--json',
+        ]));
+        assert.equal(rejected.exitCode, 1);
+        const message = rejected.stderr.join('\n');
+        assert.match(message, /get_goal returned null/);
+        assert.match(message, /fresh get_goal.*original goal/i);
+        assert.match(message, /do not create or clear/i);
+        assert.doesNotMatch(message, /call create_goal|\/goal clear/);
+        assert.deepEqual(await readState(), before);
+      }
+      const retry = ['checkpoint', '--goal-id', plan.activeGoalId, '--status', 'complete', '--strict',
+        '--evidence', 'tests passed', '--codex-goal-json', JSON.stringify({ goal: { objective: plan.codexObjective, status: 'complete' } })];
+      const missingGate = await capture(() => ultragoalCommand(retry));
+      assert.equal(missingGate.exitCode, 1);
+      assert.match(missingGate.stderr.join(' '), /quality-gate-json/);
+      assert.deepEqual(await readState(), before);
+      const verified = await capture(() => ultragoalCommand([...retry, '--quality-gate-json', cleanQualityGate()]));
+      assert.equal(verified.exitCode, undefined);
+      assert.equal(JSON.parse((await readState())[0]).aggregateCompletion.status, 'complete');
     });
   });
 

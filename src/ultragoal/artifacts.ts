@@ -11,16 +11,22 @@ import type { ResolvedStateScope } from '../mcp/state-paths.js';
 import {
   formatCodexGoalReconciliation,
   buildCompletedCodexGoalRemediation,
+  isExplicitNullGoalReadback,
   parseCodexGoalSnapshot,
   reconcileCodexGoalSnapshot,
 } from '../goal-workflows/codex-goal-snapshot.js';
 import {
-  LEADER_CONDUCTOR_BLOCK,
+  LEADER_CONDUCTOR_COMPLETE_GUIDANCE,
+  buildAutopilotUnsupportedNativeCapabilityGuidance,
   buildAutopilotUnsupportedNativeGuidance,
+  buildRoleRoutingUnavailableCapabilityGuidance,
   buildRoleRoutingUnavailableGuidance,
+  buildUnsupportedNativeCapabilityGuidance,
   buildUnsupportedNativeSubagentGuidance,
   type NativeSubagentSupportEvidence,
 } from '../leader/contract.js';
+import { readConductorConfig } from '../config/conductor.js';
+import { resolveCodexHomeForLaunch } from '../cli/codex-home.js';
 import { findGitLayout } from '../utils/git-layout.js';
 
 export const ULTRAGOAL_DIR = '.omx/ultragoal';
@@ -270,6 +276,7 @@ export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOption
 }
 
 export interface CodexGoalInstructionOptions {
+  cwd?: string;
   nativeSubagentSupport?: NativeSubagentSupportEvidence;
   autopilotSupervised?: boolean;
   capacityBlocked?: boolean;
@@ -1830,11 +1837,20 @@ export async function startNextUltragoal(cwd: string, options: StartNextOptions 
   });
 }
 
+export const MISSING_GOAL_READBACK = 'Completion unverified: get_goal returned null.';
+export const GOAL_READBACK_RECOVERY = 'If get_goal returns null after update_goal, do not create or clear a goal or substitute the update response. Preserve the plan, ledger and evidence. Report the missing readback and stop. Retry only with a fresh get_goal snapshot showing the original goal as complete.';
+
 export async function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan> {
   return withUltragoalMutationLock(cwd, async () => {
-  const plan = await readUltragoalPlanUnderLock(cwd);
+  const plan = await readUltragoalPlanFile(cwd);
   const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
   if (!goal) throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
+  // Reject an empty terminal read before even a legacy objective migration writes state.
+  if (options.status === 'complete' && isExplicitNullGoalReadback(options.codexGoal)
+    && (codexGoalMode(plan) === 'per_story' || (!options.allowActiveFinalCodexGoal && isFinalRunCompletionCandidate(plan, goal)))) {
+    throw new UltragoalError(`${MISSING_GOAL_READBACK} ${GOAL_READBACK_RECOVERY}`);
+  }
+  await migrateAggregateObjectiveUnderLock(cwd, plan);
   if (plan.aggregateCompletion?.status === 'complete' && options.status !== 'complete') {
     throw new UltragoalError(`Cannot record a ${options.status} checkpoint for ${goal.id} after the aggregate ultragoal plan is complete; the terminal aggregate receipt is immutable.`);
   }
@@ -2209,14 +2225,28 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
 }
 
 export function codexGoalConductorGuidance(options: CodexGoalInstructionOptions, finalStory = true): string {
+  const codexHomeOverride = resolveCodexHomeForLaunch(options.cwd ?? process.cwd(), process.env);
+  const conductorEnabled = readConductorConfig(codexHomeOverride).enabled;
+  const conductorGuidance = conductorEnabled ? LEADER_CONDUCTOR_COMPLETE_GUIDANCE : '';
   if (options.nativeSubagentSupport?.status === 'role_routing_unavailable') {
-    return buildRoleRoutingUnavailableGuidance(options.nativeSubagentSupport);
+    return [
+      conductorGuidance,
+      conductorEnabled
+        ? buildRoleRoutingUnavailableGuidance(options.nativeSubagentSupport)
+        : buildRoleRoutingUnavailableCapabilityGuidance(options.nativeSubagentSupport),
+    ].filter(Boolean).join('\n\n');
   }
   if (options.nativeSubagentSupport?.status === 'unsupported') {
-    return [
-      options.autopilotSupervised
+    const unsupportedGuidance = conductorEnabled
+      ? options.autopilotSupervised
         ? buildAutopilotUnsupportedNativeGuidance(options.nativeSubagentSupport)
-        : buildUnsupportedNativeSubagentGuidance(options.nativeSubagentSupport),
+        : buildUnsupportedNativeSubagentGuidance(options.nativeSubagentSupport)
+      : options.autopilotSupervised
+        ? buildAutopilotUnsupportedNativeCapabilityGuidance(options.nativeSubagentSupport)
+        : buildUnsupportedNativeCapabilityGuidance(options.nativeSubagentSupport);
+    return [
+      conductorGuidance,
+      unsupportedGuidance,
       !options.autopilotSupervised
         ? 'Native independent review unavailable: do not treat final review as clean, do not call update_goal for clean completion, and use omx ultragoal record-review-blockers to create a non-clean blocker for the missing native independent review.'
         : finalStory
@@ -2224,16 +2254,25 @@ export function codexGoalConductorGuidance(options: CodexGoalInstructionOptions,
           : null,
     ].filter(Boolean).join('\n');
   }
+  if (!conductorGuidance) return '';
   return [
-    LEADER_CONDUCTOR_BLOCK,
+    conductorGuidance,
     'Native capability: under ordinary native support with inherited permissions, delegated performer lanes may implement, mutate, and report bounded work directly through the native result surface; ordinary native reporting is completion, not a separate authority grant.',
   ].join('\n');
 }
 
 function autopilotExecutorHandoff(options: CodexGoalInstructionOptions): string | null {
   if (!options.autopilotSupervised) return null;
+  const codexHomeOverride = resolveCodexHomeForLaunch(options.cwd ?? process.cwd(), process.env);
   const support = options.nativeSubagentSupport;
   const teamHandoff = 'If this story is already assigned to an active Team, confirm the exact Team identity and assignment using the Team protocol and continue with its assigned worker(s); do not dispatch a redundant native executor. Use one performer lane per story; task text or labels alone do not establish Team authority.';
+  if (!readConductorConfig(codexHomeOverride).enabled) {
+    if (!options.capacityBlocked) return null;
+    return [
+      teamHandoff,
+      'Otherwise, native agent capacity is currently exhausted. Wait for capacity to return or resume on a supported surface. Do not call multi_agent_v1.close_agent after native subagent capacity/support failures; stale native handles can hang the turn.',
+    ].join('\n');
+  }
   if (support?.status === 'unsupported' || support?.status === 'role_routing_unavailable') {
     return [teamHandoff, 'Otherwise, Autopilot executor handoff: BLOCKED for product edits: native typed executor delegation is unavailable. Do not implement in Main; use a supported surface with the installed executor role and resume. Read-only and Main-owned metadata work may continue.'].join('\n');
   }
@@ -2274,7 +2313,8 @@ function buildPerStoryCodexGoalInstruction(goal: UltragoalItem, plan: UltragoalP
     `Goal: ${goal.id} — ${goal.title}`,
     '',
     'Codex goal integration constraints:',
-    '- First call get_goal. If no active goal exists, call create_goal with the payload below.',
+    '- First call get_goal. At initial setup only, if this story has never had a goal and none exists, call create_goal with the payload below.',
+    `- ${GOAL_READBACK_RECOVERY}`,
     `- If get_goal reports status complete before create_goal, do not call create_goal over it. ${buildCompletedCodexGoalRemediation('Ultragoal preflight')}`,
     '- If a different active Codex goal exists, finish/checkpoint that goal before starting this ultragoal.',
     '- Ultragoal cannot call /goal clear from the model/shell tool surface. For another per-story goal in the same session/thread after a completed Codex goal, manually run /goal clear in the Codex UI before creating the next goal.',
@@ -2335,7 +2375,8 @@ function buildAggregateCodexGoalInstruction(goal: UltragoalItem, plan: Ultragoal
     '',
     'Codex goal integration constraints:',
     '- Codex goal = the whole ultragoal run; OMX G001/G002/etc. = ledger stories.',
-    '- First call get_goal. If no active goal exists, call create_goal with the aggregate payload below.',
+    '- First call get_goal. At initial setup only, if this run has never had a goal and none exists, call create_goal with the aggregate payload below.',
+    finalStory ? `- ${GOAL_READBACK_RECOVERY}` : null,
     '- If get_goal reports the same aggregate objective as active, continue this OMX story without creating a new Codex goal.',
     `- If get_goal reports status complete before create_goal, do not call create_goal over it. ${buildCompletedCodexGoalRemediation('Ultragoal preflight')}`,
     '- If a different active or incomplete Codex goal exists, finish/checkpoint that goal before starting this ultragoal; do not replace hidden Codex state from the shell.',

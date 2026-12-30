@@ -2,6 +2,91 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.33.0] - 2026-12-30
+
+Minor release with a Conductor configuration option and updated Conductor guidance since v0.32.4.
+
+### Added
+
+- **Conductor guidance can be turned off:** a new `conductor.enabled` option in the active `.omx-config.json` turns injected Conductor guidance off. Conductor is strict by default; only an explicit boolean `false` opts out, and a missing, malformed, or non-boolean value leaves it enabled. Setting it to `false` omits the Conductor contract and reuse guidance from Ultragoal instructions, Autopilot activation guidance, Ralph instructions, and persisted-subagent SessionStart guidance (including the Silver Rule). The option is meant for environments where native agent spawning or role routing is unavailable or detected incorrectly (#5067).
+
+### Changed
+
+- **Exact Conductor contract and independent review ownership:** the Golden Rule now reads as the core delegation contract: Main never makes code changes directly, always delegates to specialized agents, and guides, reviews, and orchestrates. Main does not review or self-review; it delegates product edits to specialized performers, routes broad repository, issue, pull-request, and commit discovery to `explore`, and coordinates independent reviews. Main keeps orchestration, transport, and ledger writes. Repair review rules are explicit: re-review only an authorized repair with ownership and scope confirmed, reuse first-round reviewer lanes for authorized same-scope source-only repairs when available, evaluate changed source with new evidence, keep unresolved requests open, and check a clean replacement for newly introduced CRITICAL/HIGH regressions (#5067).
+- **Recovery and replacement order:** a saved agent marked Unavailable after restart or a network error is retried once before one replacement for the same verified assignment, and the Leader is used for delegated work only if that replacement still fails. Required independent reviewers start clean and are never substituted by the Leader or author. SessionStart persisted-subagent guidance follows this order, and concise capability guidance replaces the Conductor contract when the option is off (#5067).
+- **Saved-agent list follows the display limit when native continuation is unavailable:** SessionStart guidance for unavailable native continuation now lists saved agents up to the configured display limit, plus a count of omitted available ids, instead of listing every saved agent. Unavailable agents stay listed (#5067).
+
+### Compatibility
+
+- No action is needed for existing setups. Conductor guidance stays on, with the updated wording above, unless the active `.omx-config.json` explicitly sets `"conductor": { "enabled": false }`. To turn it off, add `"conductor": { "enabled": false }` to the active `.omx-config.json`.
+- Turning it off only omits the injected Conductor contract and reuse guidance. Sandbox, approval, cross-session ownership, and privileged-operation boundaries stay in force, as do active workflow phases, role authenticity, review-evidence requirements, and the Ultragoal final quality gate. Native capability and recovery guidance still tells the agent when native subagents are unavailable. Missing, malformed, or non-boolean values leave Conductor enabled.
+
+### Documentation and chores
+
+- Added the contact address to the README (#5074).
+- Added a gajae-way cross-link banner to the README (#5075).
+- Brought the v0.32.4 release back into `dev` and set the base version to 0.32.5 (#5073).
+- Documented the `conductor` option in the `.omx-config.json` reference and updated the canonical `AGENTS.md` templates (#5067).
+- Added and updated tests for the conductor option, exact guidance text, recovery order, persisted-subagent SessionStart guidance, and the saved-agent display limit (#5067).
+
+### Contributors
+
+Thanks to Bellman and @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.32.4...v0.33.0
+
+## [0.32.4] - 2026-12-30
+
+Patch release with three fixes since v0.32.3.
+
+### Fixed
+
+- **Leader reuses saved subagents for follow-up work:** under the Silver Rule, a follow-up on the same verified assignment (at minimum the same agent type and scope) reuses or resumes the assigned saved subagent whenever the host can continue that exact agent, before spawning a replacement. After a restart or network error (HTTP 4XX), each verified saved agent marked Unavailable is retried once before replacement; if the subagent capacity limit is full, confirmed stale or completed subagents are closed before retrying creation. Required first-round reviewers still start on a clean context (V1 `fork_context=false`, V2 `fork_turns="none"`). SessionStart reopen guidance lists and retries Unavailable saved subagents and applies the same replacement fallback (#5040).
+- **Leader delegates research and reviews:** the Conductor Golden Rule now states that the Main agent performs no broad searches across repository code or issue/PR/commit history and no reviews itself, delegating bounded research to `explore` and reviews to independent reviewer lanes; Conductor is the Leader's delegation contract rather than a separate workflow phase. Canonical `AGENTS.md` templates and specialist-routing guidance direct broad research across GitHub issues/PRs/reviews/commits, local issue trackers, or local VCS history into one bounded `explore` pass requesting concise verbatim evidence excerpts, permalinks or exact IDs, commit hashes, and repo-relative path:line refs (#5040).
+- **Wiki search keeps Vietnamese words whole:** the wiki query tokenizer now treats Latin Extended Additional (`U+1E00`-`U+1EFF`) as Latin letters, so Vietnamese words with stacked diacritics such as `cấu hình bảo mật` remain single tokens and no longer split into fragments that false-match unrelated pages (#5070).
+- **Saved-subagent display cap follows Codex config:** the session-start saved-subagent reopen list now uses the subagent limit from Codex `config.toml` instead of a fixed 12. The V2 `[features.multi_agent_v2].max_concurrent_threads_per_session` setting takes precedence and excludes the root thread; otherwise `[agents].max_concurrent_threads_per_session` or `[agents].max_threads` is used. An absent or invalid setting falls back to 12, with a warning in the session-start context when the config cannot be read or parsed. Agents marked Unavailable are always listed, even beyond the cap, and zero capacity is preserved (#5071).
+
+### Compatibility
+
+- No action is needed. The saved-subagent list now follows the subagent limit already set in Codex `config.toml` (the default remains 12 when the setting is absent or invalid); there are no other changes to OMX configuration, hooks or command syntax.
+
+### Tests and chores
+
+- Brought the v0.32.3 release back into `dev` and set the version to 0.32.4 (#5069).
+- Added tests for Vietnamese wiki tokenization, the Codex subagent display limit, and reopened saved-subagent session guidance (#5040, #5070, #5071).
+
+### Contributors
+
+Thanks to Bellman, @ahad-hossin, and @iqdoctor.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.32.3...v0.32.4
+
+## [0.32.3] - 2026-12-29
+
+Patch release with one Ultragoal fix and an AGENTS template clarification since v0.32.2.
+
+### Fixed
+
+- **Completion stays pending after an empty goal readback:** an Ultragoal completion checkpoint now rejects an explicit `get_goal` null readback before migrating a legacy plan, and reports `Completion unverified: get_goal returned null.` instead of suggesting a new goal. Goal creation is reserved for initial setup, and the Stop hook gives the null-readback recovery guidance once per paired checkpoint (#5064).
+
+### Documentation
+
+- Clarified setup authorization and scope in the canonical `AGENTS.md` templates: run `omx setup --scope project` or `omx setup --scope user` when the task authorizes setup, and run `omx doctor` from the environment where OMX will launch (#5063).
+
+### Compatibility
+
+- No action is needed. There are no other changes to configuration, hooks or command syntax.
+
+### Tests and chores
+
+- Brought the v0.32.2 release back into `dev` and set the version to 0.32.3 (#5061).
+
+### Contributors
+
+Thanks to Bellman and @ev78394.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.32.2...v0.32.3
+
 ## [0.32.2] - 2026-12-29
 
 Patch release with one OpenClaw config fix since v0.32.1.
