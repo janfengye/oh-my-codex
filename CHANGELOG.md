@@ -2,6 +2,89 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.34.1] - 2026-12-30
+
+Patch release with a state scope fix for chats that share a workspace since v0.34.0.
+
+### Fixed
+
+- **Implicit state writes stay in the calling chat when chats share a workspace:** when several chats share one workspace, a state write that does not name a session could follow the workspace `session.json` pointer into another live chat's session state. Chats that share a workspace no longer write into the wrong chat's state. The implicit writable scope now checks `CODEX_SESSION_ID` and then `SESSION_ID` when `OMX_SESSION_ID` is unset. If the id differs from the live session or a known alias and the calling chat has a valid `session-owner.json`, writes go to that chat's own session state. When there is no owner record, the live session scope is used as before. When an owner record is present but cannot be verified (malformed, mismatched id/cwd, or not pointing at its own `sessions/<id>` directory), the write fails closed with a `sessionBindingMismatch` error that names the environment selector instead of writing into another chat's state (#5089, #5091; reported by @hetingyi).
+
+### Compatibility
+
+- No action is needed. There are no configuration, hook or command syntax changes; no new options and no migration.
+
+### Tests and chores
+
+- Brought the v0.34.0 release back into `dev` and set the base version to 0.34.1 (#5090).
+- Added tests for verified owner-scope selection, absent and unverifiable owner records, and `CODEX_SESSION_ID` alias mapping for implicit writes (#5091).
+
+### Contributors
+
+Thanks to @hetingyi.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.34.0...v0.34.1
+
+## [0.34.0] - 2026-12-30
+
+Minor release with a state lock namespace inspection command and fixes since v0.33.1.
+
+### Added
+
+- **Inspect the macOS state lock namespace:** `omx state locks inspect [--json]` is a new read-only command that reports the existing `.omx-state-locks` namespace and its `.identity.json` marker without taking a lease or creating either path. It distinguishes an absent or valid namespace from incomplete publication, unsafe ownership or type, a malformed or oversized marker, an identity mismatch, a legacy marker at risk after reboot or without enough boot evidence, unstable observations, unavailable APFS evidence, and platforms other than macOS. It exits 1 when the reported status is a failure. Run it from the directory where a state write was refused, with the same state-root selectors (#5086 by @kasparsj, for #5085).
+- **`omx doctor` reports the state lock namespace on macOS:** doctor now adds a `State lock namespace` check on macOS using the same read-only inspection. On macOS, doctor can now exit 1 where it exited 0 before when this check fails. Inspection never repairs or deletes anything: it does not take a lease, initialize the namespace or marker, or modify either path. The macOS refusal error for a changed or mismatched lock namespace now points to `omx state locks inspect --json` and reminds you to preserve the namespace and marker together (#5086 by @kasparsj, for #5085).
+
+### Fixed
+
+- **`omx resume --codex-home <path>` checks the selected Codex home:** when `omx resume --codex-home <path>` launches Codex, the missing-SessionStart-hook readiness warning now inspects the Codex home chosen by `--codex-home` instead of the default home (#5087, #4524).
+
+### Compatibility
+
+- On macOS, `omx doctor` now includes a `State lock namespace` check and can exit 1 where it exited 0 before when the namespace or marker is incomplete, mismatched, malformed, unsafe, unstable, or unavailable. On platforms other than macOS, `omx state locks inspect` reports `unsupported` with a warning and exits 0, and doctor does not add a lock namespace check.
+- Inspection never repairs or deletes anything. `omx state locks inspect` and the doctor check only read existing paths; they do not take a lease, initialize or repair the namespace or marker, or remove either path. When inspection reports a failure, preserve the namespace and marker together.
+- No configuration or hook syntax changes are needed for existing setups.
+
+### Documentation and chores
+
+- Documented `omx state locks inspect` and the macOS state lock namespace path in the troubleshooting guide (#5086).
+- Brought the v0.33.1 release back into `dev` and set the base version to 0.33.2 (#5084).
+- Added CLI and unit tests for lock namespace inspection, doctor output, marker classification, and the `resume --codex-home` SessionStart hook check (#5086, #5087).
+- Updated the native session context warning tests for the selected `--codex-home` (#5087).
+
+### Contributors
+
+Thanks to @kasparsj.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.33.1...v0.34.0
+
+## [0.33.1] - 2026-12-30
+
+Patch release with four fixes since v0.33.0.
+
+### Fixed
+
+- **Idle team workers can stop after a verified recovery:** a team worker that failed a task earlier can now end its turn after completing a later task and recovering. The Stop hook correlates terminal task versions against the team's failure and completion events; the worker must have no current task or claim, and the failed task must no longer be in its assigned list. Missing evidence or outstanding work still blocks Stop. The failure remains in task history and continues to block dependent tasks (#5043).
+- **Worker auto-checkpoint handles tracked and non-ASCII paths:** the team worker auto-checkpoint now reads exact paths from `git status --porcelain=v1 -z`, preserving leading whitespace and unquoted paths. Edits to already tracked files checkpoint as expected, paths with quoted names such as non-ASCII names are committed, rename and copy targets are read from NUL-separated records, and the `AGENTS.md` protection applies when it is the only changed file (#5080).
+- **Ultragoal Stop no longer repeats the same null-read prompt:** when the latest `get_goal` returns null and there is no checkpoint, an explicit non-completion report can use the paired readback once; rewording the report during an active Stop continuation does not repeat the message. A new read or turn can trigger it again, and a null result never proves completion. Resource links beside a null result are accepted, while embedded resources or ambiguous goal operations still require proof (#5078).
+- **Stop recognizes combined-modifier completion claims:** claims such as "The goal is now complete.", "is already complete", "has now been", and a leading "Now" are treated as completion claims, so Stop still requires `get_goal` snapshot reconciliation instead of treating them as explicit non-completion reports (#5079, #5081).
+
+### Compatibility
+
+- No action is needed. There are no configuration, hook or command syntax changes; no new options and no migration.
+
+### Tests and chores
+
+- Brought the v0.33.0 release back into `dev` and set the base version to 0.33.1 (#5077).
+- Updated the native hook documentation for idle worker Stop after a prior failure and for the Ultragoal null-read Stop behavior (#5043, #5078).
+- Refreshed the measured progressive-guidance source fingerprints for the updated Stop hook (#5043, #5078, #5081).
+- Added tests for idle worker Stop after recovery, exact `git status` path handling, null-read Stop behavior, and combined-modifier completion claims (#5043, #5080, #5078, #5081).
+
+### Contributors
+
+Thanks to @Check4068, @ev78394, and @iskhakovzak.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.33.0...v0.33.1
+
 ## [0.33.0] - 2026-12-30
 
 Minor release with a Conductor configuration option and updated Conductor guidance since v0.32.4.
