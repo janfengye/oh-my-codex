@@ -2,6 +2,63 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.36.0] - 2026-12-31
+
+Minor release with an Ultragoal goal-tool check before a story starts and fixes since v0.35.1.
+
+### Added
+
+- **`--goal-tools-confirmed` for `omx ultragoal complete-goals`:** when goals were turned on at launch (for example with `--enable goals`) but the Codex config still sets `[features].goals = false`, pass `--goal-tools-confirmed` after confirming `get_goal`, `create_goal`, and `update_goal` are callable. The option skips the config check for that command (#5125, for #5122).
+
+### Fixed
+
+- **`omx ultragoal complete-goals` stops before starting or resuming a story when Codex goals are disabled:** the command now reads the effective Codex config (user config first, then trusted project layers from the project root down to the working directory, with trusted project config overriding user config) and exits 1 when `[features].goals = false`. On exit nothing is written: `goals.json` and `ledger.jsonl` stay byte-identical, no story is marked `in_progress`, and an already `in_progress` story is not reset. Missing, unreadable, or malformed config does not block. The error names the config file to fix and tells you to set `[features].goals = true`, refresh the chat with `/goal` or start a new session, then rerun; it also mentions `--goal-tools-confirmed` (#5125, reported by @zhusha483611-glitch for #5122).
+- **Leader guidance retries an unavailable saved agent up to two times:** after a restart or an HTTP 4XX network error, the Silver Rule guidance now allows up to two retries of a saved agent marked Unavailable before creating a replacement, instead of one (#5123 by @iqdoctor).
+
+### Compatibility
+
+- Users whose effective Codex config sets `[features].goals = false` will now see an error from `omx ultragoal complete-goals`, and no story starts or resumes. To fix it, set `[features].goals = true` in the config file named by the error, refresh the chat with `/goal` or start a new session, then rerun. If this session enabled goals at launch (for example with `--enable goals`) and all three goal tools are callable, rerun with `--goal-tools-confirmed` instead.
+- Codex 0.176.0 and newer defer the goal tools by default (`features.defer_goal_tools`). This check only blocks on an explicit `[features].goals = false`; it cannot see the model tool list or whether the tools are deferred. The deferred-tools case is handled by the Ultragoal skill instruction, not by a CLI error: the skill tells the agent to confirm `get_goal`, `create_goal`, and `update_goal` are callable, through `tool_search` if they are deferred, before running `complete-goals`, and not to run it when a tool is missing. Setting `[features].defer_goal_tools = false` makes the tools direct.
+- Missing or unreadable Codex config does not block, and trusted project config overrides user config.
+- Leader guidance now permits up to two retries of a saved agent marked Unavailable after a restart or HTTP 4XX error before creating a replacement. No configuration change is needed.
+
+### Documentation and chores
+
+- Ultragoal reference and skill instructions now tell the agent to confirm the three native goal tools are callable (through `tool_search` when deferred) before running `complete-goals`, and to enable `[features].goals = true` or pass `--goal-tools-confirmed` when appropriate (#5125).
+- Added tests for goal-tool capability resolution, config trust and layer precedence, blocking without artifact changes, retry and resume with the option, missing or unparsable config, and optional worker checkpoint reasons (#5123, #5124, #5125).
+- Brought the v0.35.1 release back into `dev` and bumped the base version to 0.35.2 (#5121).
+
+### Contributors
+
+Thanks to @zhusha483611-glitch for reporting issue #5122, and to @iqdoctor for #5123 and #5124.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.35.1...v0.36.0
+
+## [0.35.1] - 2026-12-31
+
+Patch release with a guidance schema link fix for dev-channel installs since v0.35.0.
+
+### Fixed
+
+- **Dev-channel installs link the generated AGENTS.md guidance schema to their installed commit:** a dev install (`omx update --dev` or a dev build) now writes the guidance schema link with the installed commit's full 40-character SHA instead of `v<version>`, so the link opens before the next version is tagged. Stable installs keep the `v<version>` link. `omx update --dev` records the full commit SHA; `omx update` passes the channel and revision to its setup refresh so generated guidance picks up the right link, and refreshes setup when a dev install switches to stable. `omx doctor` still prints the 12-character revision in the dev version. If no full commit SHA can be verified, the link falls back to `v<version>` (#5118, reported by @ev78394, for #5116).
+
+### Compatibility
+
+- Dev-channel installs point the guidance schema link at their installed commit SHA instead of `v<version>`; stable installs keep the `v<version>` link. If the full commit SHA cannot be verified, the link falls back to `v<version>`. No configuration change is needed.
+- Generated AGENTS.md files pick up the commit-based guidance schema link when regenerated by `omx setup` or `omx agents init` after a dev update; existing files keep their current line until regenerated.
+- `omx doctor` continues to print the 12-character revision in the dev version.
+
+### Tests and chores
+
+- Brought the v0.35.0 release back into `dev` and set the base version to 0.35.1 (#5119).
+- Added tests for dev and stable guidance schema references, revision expansion and fallback, dev update revision recording and setup refresh, and the 12-character doctor display; refreshed progressive-guidance measurements.
+
+### Contributors
+
+Thanks to @ev78394 for reporting issue #5116.
+
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-codex/compare/v0.35.0...v0.35.1
+
 ## [0.35.0] - 2026-12-31
 
 Minor release with per-call Throng model selection, a GitLab-backed Throng `--via-mise` download, and fixes since v0.34.2.
